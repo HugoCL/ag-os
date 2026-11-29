@@ -25,7 +25,7 @@ pnpm skills:check
 
 Run `node scripts/audited-store.mjs` after installing dependencies. The script starts a local kernel, drives `agos`, and prints the audit events. It removes its state when it exits.
 
-To use your own state, run `pnpm --filter @ag-os/kernel start --dev-local-owner` in one terminal and `pnpm agos --help` in another. Both commands use `AGOS_STATE_DIR` (default `~/.agos`) and `AGOS_PORT` (default `8740`). With `pnpm agos bundle upload`, pass paths relative to the repository root, with the entry file first. To upload from a different directory, run `/path/to/ag-os/packages/cli/src/agos.ts bundle upload <entry> [other files...]` from that directory.
+To use your own state, run `pnpm --filter @ag-os/kernel start --dev-local-owner` in one terminal and `pnpm agos --help` in another. Both commands use `AGOS_STATE_DIR` (default `~/.agos`) and `AGOS_PORT` (default `8740`). A relative `AGOS_STATE_DIR` starts at the repository root, regardless of where you run either command. With `pnpm agos bundle upload`, pass paths relative to the repository root, with the entry file first. To upload from a different directory, run `/path/to/ag-os/packages/cli/src/agos.ts bundle upload <entry> [other files...]` from that directory.
 
 ## License
 
