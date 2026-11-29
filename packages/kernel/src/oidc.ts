@@ -155,6 +155,7 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
     return value && API_TOKEN.test(value) ? value : undefined;
   };
   const issuer = client.serverMetadata().issuer;
+  store.reconcileAdminSeeds(org, issuer, config.admins);
   const authenticate = ({ kind, value }: Credential) => store.authenticate(org, issuer, kind, value);
 
   async function handle(request: IncomingMessage, response: ServerResponse) {

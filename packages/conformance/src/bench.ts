@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createContainerDriver } from "../../driver-container/src/driver.ts";
 import { createIsolateDriver } from "../../driver-isolate/src/driver.ts";
+import { policyBounds } from "../../kernel/src/policy.ts";
 import { startLocalOwner } from "../../kernel/src/server.ts";
 import { DEFAULT_LIMITS, LOCAL_HEALTH_PATH, localOwnerConfig, type Runtime } from "../../protocol/src/index.ts";
 import { session, sqliteSession } from "./fixture.ts";
@@ -60,7 +61,9 @@ const makeDriver =
   target === "isolate"
     ? (options: { sandbox: boolean; workDir: string }) => createIsolateDriver({ runtime, ...options })
     : (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options });
-const unthrottled = { runtime: target, kernelOptions: { limits: { maxCallsPerSecond: 100_000 } } };
+const bounds = policyBounds({});
+bounds.maximum.maxCallsPerSecond = 100_000;
+const unthrottled = { runtime: target, storeOptions: { bounds } };
 const coreBench = session(makeDriver, true, unthrottled);
 const sqlite = sqliteSession(makeDriver, unthrottled);
 const bench = session(makeDriver, true, { runtime: target });

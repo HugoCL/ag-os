@@ -359,14 +359,14 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
           limits: {
             workspaceProcesses: 2,
             hostProcesses: 3,
-            workspaceBundleBytes: 2048,
+            workspaceBundleBytes: 6000,
             minFreeDiskFraction: 0.1,
           },
           freeDiskFraction: () => freeFraction,
         },
       });
       try {
-        const ws1 = limited.workspace;
+        const ws1 = limited.store.createWorkspace(limited.org, "Bundles");
         const ws2 = limited.store.createWorkspace(limited.org, "Segundo");
         const b1 = limited.store.uploadBundle(
           limited.org,
@@ -379,7 +379,7 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
             limited.store.uploadBundle(
               limited.org,
               "b.js",
-              [{ path: "b.js", bytes: new Uint8Array(600).fill(2) }],
+              [{ path: "b.js", bytes: new Uint8Array(4501).fill(2) }],
               ws1.id,
             ),
           ),

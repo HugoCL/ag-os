@@ -12,6 +12,7 @@ export const KV_LIST_PAGE_BYTES = 256 * 1024;
 export type ResourceRef = { org: OrgId; id: string };
 
 type ControlMethod = {
+  read?: true;
   addsData?: boolean;
   args(args: JsonValue[]): boolean;
   result(value: JsonValue): boolean;
@@ -28,6 +29,7 @@ const isKey = (value: JsonValue | undefined): value is string =>
 const kv: ResourceType = {
   methods: {
     get: {
+      read: true,
       args: (args) => args.length === 1 && isKey(args[0]),
       result: () => true,
       run(db, resource, [key]) {
@@ -74,6 +76,7 @@ const kv: ResourceType = {
     },
     /** `list()` or `list(after)` returns `{ keys, next }`; pass `next` back for the following page until it is null. */
     list: {
+      read: true,
       args: (args) => args.length === 0 || (args.length === 1 && isKey(args[0])),
       result: (value) =>
         typeof value === "object" &&

@@ -92,12 +92,14 @@ export function frameFrom(value: unknown): Frame {
 
 export function encodeFrame(frame: Frame, maxBytes = MAX_FRAME_BYTES): string {
   const line = `${JSON.stringify(frameFrom(frame))}\n`;
-  if (Buffer.byteLength(line) > maxBytes) throw new ProtocolViolation("Trama demasiado grande.");
+  if (Buffer.byteLength(line) > Math.min(MAX_FRAME_BYTES, maxBytes))
+    throw new ProtocolViolation("Trama demasiado grande.");
   return line;
 }
 
 export function decodeFrame(line: string, maxBytes = MAX_FRAME_BYTES): Frame {
-  if (Buffer.byteLength(line) > maxBytes) throw new ProtocolViolation("Trama demasiado grande.");
+  if (Buffer.byteLength(line) > Math.min(MAX_FRAME_BYTES, maxBytes))
+    throw new ProtocolViolation("Trama demasiado grande.");
   let value: unknown;
   try {
     value = JSON.parse(line);
@@ -117,7 +119,7 @@ export class FrameReader {
   #pendingBytes = 0;
 
   constructor(maxBytes = MAX_FRAME_BYTES) {
-    this.#maxBytes = maxBytes;
+    this.#maxBytes = Math.min(MAX_FRAME_BYTES, maxBytes);
   }
 
   get pendingBytes(): number {
