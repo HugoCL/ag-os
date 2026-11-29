@@ -47,6 +47,7 @@ export type BeginTurnResult =
   | { status: "started"; chat: ChatSummary; turn: ChatTurn; history: ModelHistoryMessage[] }
   | { status: "duplicate"; chat: ChatSummary; turn: ChatTurn }
   | { status: "in_flight" }
+  | { status: "source_history_denied" }
   | { status: "not_found" };
 
 export const DEFAULT_CHAT_TITLE = "Nuevo chat";
@@ -291,6 +292,7 @@ export class ChatStore {
     requestId: string,
     prompt: string,
     sourceIds: string[] = [],
+    canSendSourceHistory = true,
   ): BeginTurnResult {
     return transaction(this.#db, () => {
       const chat = this.getChatSummary(user, chatId);
@@ -300,6 +302,7 @@ export class ChatStore {
         .prepare(`SELECT ${TURN_SELECT} FROM chat_turn WHERE org_id = ? AND chat_id = ? AND request_id = ?`)
         .get(user.orgId, chatId, requestId);
       if (existing) return { status: "duplicate", chat, turn: toTurn(existing) };
+      if (chat.externallySourced && !canSendSourceHistory) return { status: "source_history_denied" };
 
       const streaming = this.#db
         .prepare("SELECT 1 FROM chat_turn WHERE org_id = ? AND chat_id = ? AND state = 'streaming'")

@@ -1,5 +1,4 @@
 import { mkdirSync } from "node:fs";
-import { isIPv4 } from "node:net";
 import { join } from "node:path";
 import { modelConfig } from "@ag-os/agent";
 import { createContainerDriver } from "@ag-os/driver-container";
@@ -18,12 +17,6 @@ try {
   const config = localOwnerConfig();
   const model = devLocalOwner ? undefined : modelConfig();
   const sources = devLocalOwner ? undefined : sourcePolicy();
-  if (sources && model && process.env.AGOS_MCP_ALLOW_EXTERNAL_MODEL !== "1") {
-    const { hostname } = new URL(model.endpoint);
-    if (hostname !== "localhost" && hostname !== "[::1]" && !(isIPv4(hostname) && hostname.startsWith("127."))) {
-      throw new Error("Configura AGOS_MCP_ALLOW_EXTERNAL_MODEL=1 para enviar datos de fuentes a un modelo externo.");
-    }
-  }
   const options = {
     ...config,
     storeOptions: { bounds: policyBounds() },
@@ -47,6 +40,7 @@ try {
         identity: identityConfig(),
         model,
         sources,
+        allowExternalSourceModel: process.env.AGOS_MCP_ALLOW_EXTERNAL_MODEL === "1",
         apps: appGatewayConfig(),
       });
   console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${RPC_PATH}`);

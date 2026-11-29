@@ -92,6 +92,7 @@ export function createShell(
   chats: ChatStore,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
+  canSendSourceHistory: boolean,
 ) {
   const active = new Map<string, { session: string; controller: AbortController }>();
 
@@ -236,8 +237,18 @@ export function createShell(
       if (!oidc.sessionActive(session)) return response.writeHead(401).end();
       if (active.size >= maxActive) return response.writeHead(429).end();
 
-      const started = chats.beginTurn(user, chatId, parsed.requestId, parsed.prompt, parsed.sourceIds);
+      const started = chats.beginTurn(
+        user,
+        chatId,
+        parsed.requestId,
+        parsed.prompt,
+        parsed.sourceIds,
+        canSendSourceHistory,
+      );
       if (started.status === "not_found") return sendJson(response, 404, { error: "Chat no disponible." });
+      if (started.status === "source_history_denied") {
+        return sendJson(response, 403, { error: "El modelo no está autorizado para usar el historial de fuentes." });
+      }
       if (started.status === "in_flight") return sendJson(response, 409, { error: "Ya hay una respuesta en curso." });
       if (started.status === "duplicate") {
         if (
