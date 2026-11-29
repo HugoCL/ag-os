@@ -68,6 +68,7 @@ function configCapnp(includeControlNet: boolean): string {
   return `using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
+  v8Flags = ["--max-old-space-size=48", "--max-semi-space-size=2", "--optimize-for-size"],
   services = [
     ( name = "supervisor",
       worker = (
@@ -147,7 +148,7 @@ async function buildImage(workDir: string, baseImage: string): Promise<string> {
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY workerd relay.mjs supervisor.js config.capnp config-control.capnp /boundary/
 USER 65534:65534
-ENTRYPOINT ["node", "/boundary/relay.mjs"]
+ENTRYPOINT ["node", "--max-old-space-size=48", "/boundary/relay.mjs"]
 `;
   const hash = createHash("sha256")
     .update(dockerfile)

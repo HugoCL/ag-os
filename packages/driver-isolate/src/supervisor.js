@@ -130,8 +130,9 @@ export default {
         globalOutbound: control && env.NET ? env.NET : null,
       };
     });
+    let entrypoint;
     try {
-      const entrypoint = worker.getEntrypoint();
+      entrypoint = worker.getEntrypoint();
       if (action === "load") return Response.json(await entrypoint.__loaded());
       if (action === "invoke") {
         const { method, args } = await request.json();
@@ -141,6 +142,9 @@ export default {
     } catch (error) {
       const message = error instanceof Error ? error.message.slice(0, MAX_MESSAGE) : "La app falló.";
       return Response.json({ status: "error", code: "app_error", message });
+    } finally {
+      entrypoint?.[Symbol.dispose]?.();
+      worker?.[Symbol.dispose]?.();
     }
   },
 };
