@@ -121,13 +121,22 @@ try {
     health: summary(health.samples),
   };
 
+  const warmStartWs = target === "isolate" ? coreBench.store.createWorkspace(coreBench.org, "WarmStart") : undefined;
+  const warmStartAnchorApp =
+    warmStartWs !== undefined
+      ? coreBench.store.createApp(coreBench.org, "Anchor", warmStartWs.id, coreBench.bundle.id, "isolate")
+      : undefined;
+  const warmStartAnchor =
+    warmStartAnchorApp !== undefined
+      ? await coreBench.kernel.startApp(coreBench.org, warmStartAnchorApp.id)
+      : undefined;
   const results: Record<string, { median: number; p95: number; min: number; max: number; runs: number }> =
     target === "isolate"
       ? {
           dispatch: common.dispatch,
           call: common.call,
           warmWorkspaceStart: await time(20, 2, async () => {
-            const cold = await coreBench.kernel.startApp(coreBench.org, app.id);
+            const cold = await coreBench.kernel.startApp(coreBench.org, warmStartAnchorApp?.id);
             await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
             await coreBench.kernel.stopProcess(coreBench.org, cold.id);
           }),
@@ -152,6 +161,8 @@ try {
           sqlite: common.sqlite,
           health: common.health,
         };
+
+  if (warmStartAnchor) await coreBench.kernel.stopProcess(coreBench.org, warmStartAnchor.id);
 
   // Warm up /health before measuring under hostile workloads.
   await probeHealth(healthUrl, 5, 0);
@@ -248,7 +259,7 @@ try {
     5000,
   );
   await compareReads(
-    "container invoke (kv get)",
+    `${target} invoke (kv get)`,
     { auto: containerRead(warm.id), manual: containerRead(manual.id) },
     500,
   );
