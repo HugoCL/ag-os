@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 
 function keyed<T>(items: T[]) {
@@ -10,7 +11,13 @@ function keyed<T>(items: T[]) {
   });
 }
 
-export function UiSurface({ surface }: { surface: UiSurfaceV1 }) {
+export function UiSurface({
+  surface,
+  checklistItem,
+}: {
+  surface: UiSurfaceV1;
+  checklistItem?: (text: string, index: number) => ReactNode;
+}) {
   return (
     <div className="ui-surface">
       {keyed(surface.blocks).map(({ item: block, key }) => (
@@ -20,8 +27,8 @@ export function UiSurface({ surface }: { surface: UiSurfaceV1 }) {
             <p>{block.text}</p>
           ) : (
             <ul>
-              {keyed(block.items).map(({ item, key }) => (
-                <li key={key}>{item}</li>
+              {keyed(block.items).map(({ item, key }, index) => (
+                <li key={key}>{checklistItem ? checklistItem(item, index) : item}</li>
               ))}
             </ul>
           )}

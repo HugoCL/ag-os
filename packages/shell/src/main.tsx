@@ -3,6 +3,7 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { Message, MessageContent } from "./message";
 import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
 import { UiSurfacePart } from "./ui-surface-part";
@@ -43,6 +44,11 @@ function chatIdFromPath(pathname: string): string | null {
   return match?.[1] ?? null;
 }
 
+function appRoute() {
+  const path = window.location.pathname;
+  return path === "/shell/apps" ? "list" : (path.match(/^\/shell\/apps\/([A-Za-z0-9-]+)$/)?.[1] ?? null);
+}
+
 function turnsToMessages(turns: ChatTurn[]): { messages: UIMessage[]; states: Record<string, TurnState> } {
   const messages: UIMessage[] = [];
   const states: Record<string, TurnState> = {};
@@ -68,12 +74,13 @@ function turnsToMessages(turns: ChatTurn[]): { messages: UIMessage[]; states: Re
 type ThreadProps = {
   chatId: string | null;
   workspaceId: string | null;
+  appBrief: boolean;
   onChatCreated: (chat: ChatSummary) => void;
   onRefreshChats: () => void;
   onBackToChats: () => void;
 };
 
-function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBackToChats }: ThreadProps) {
+function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshChats, onBackToChats }: ThreadProps) {
   const conversation = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState("");
@@ -81,6 +88,9 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const [loadState, setLoadState] = useState<"ready" | "loading" | "denied" | "error">(chatId ? "loading" : "ready");
   const [turnStates, setTurnStates] = useState<Record<string, TurnState>>({});
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
+  const [appDrafts, setAppDrafts] = useState<AppDraft[]>([]);
+  const [draftOpen, setDraftOpen] = useState(false);
+  const appDraft = appDrafts.findLast(({ state }) => state === "previewed");
 
   const activeChatIdRef = useRef<string | null>(chatId);
   const createdChatIdRef = useRef<string | null>(null);
@@ -116,8 +126,9 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
         setLoadState("error");
         return null;
       }
-      const data = (await response.json()) as { chat: ChatSummary; turns: ChatTurn[] };
+      const data = (await response.json()) as { turns: ChatTurn[]; drafts: AppDraft[] };
       setLastTurns(data.turns);
+      setAppDrafts(data.drafts);
       const converted = turnsToMessages(data.turns);
       setTurnStates(converted.states);
       setLoadState("ready");
@@ -161,6 +172,8 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       setMessages([]);
       setTurnStates({});
       setLastTurns([]);
+      setAppDrafts([]);
+      setDraftOpen(false);
       setNotice("");
       return;
     }
@@ -189,7 +202,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       following = nearBottom();
     };
     const observer = new ResizeObserver(() => {
-      if (following) page.scrollTop = page.scrollHeight;
+      if (following && transcript.getClientRects().length) page.scrollTop = page.scrollHeight;
     });
 
     window.addEventListener("scroll", updateFollowing, { passive: true });
@@ -200,6 +213,13 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       window.removeEventListener("scroll", updateFollowing);
     };
   }, [loadState]);
+
+  useEffect(() => {
+    if (!draftOpen) return;
+    document.getElementById("app-draft-heading")?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [draftOpen]);
+
   const busy = status === "submitted" || status === "streaming";
   const lastTurn = lastTurns.at(-1);
   const lastFailedOrStopped =
@@ -291,83 +311,106 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   }
 
   return (
-    <>
-      <div className="conversation" ref={conversation}>
-        {messages.length === 0 ? (
-          <section className="empty" aria-labelledby="chat-heading">
-            <p className="eyebrow">Nuevo chat</p>
-            <h1 id="chat-heading">¿En qué puedo ayudarte?</h1>
-            <p className="muted">Escribe una pregunta o empieza con una idea.</p>
-            <div className="suggestions">
-              {suggestions.map((prompt) => (
-                <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
-                  {prompt}
-                </button>
-              ))}
-            </div>
-          </section>
-        ) : (
-          <section className="transcript" aria-label="Conversación">
-            {messages.map((message) => {
-              const state = turnStates[message.id];
-              const text = message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
-              return (
-                <Message key={message.id} from={message.role}>
-                  <div className="message-header">
-                    <p className="eyebrow">{message.role === "user" ? "Tú" : "Asistente"}</p>
-                    {state && state !== "completed" && (
-                      <span className={`turn-badge is-${state}`}>{turnStateLabel[state]}</span>
-                    )}
-                  </div>
-                  <MessageContent>
-                    {text || (state && state !== "completed" ? "Sin respuesta completa." : "")}
-                  </MessageContent>
-                  {message.role === "assistant" &&
-                    message.parts.map((part) =>
-                      part.type === "tool-displayUi" ? <UiSurfacePart key={part.toolCallId} part={part} /> : null,
-                    )}
-                </Message>
-              );
-            })}
-          </section>
+    <div className={appDraft ? `chat-layout has-draft ${draftOpen ? "draft-open" : ""}` : "chat-layout"}>
+      <div className="chat-thread">
+        <div className="conversation" ref={conversation}>
+          {messages.length === 0 ? (
+            <section className="empty" aria-labelledby="chat-heading">
+              <p className="eyebrow">Nuevo chat</p>
+              <h1 id="chat-heading">{appBrief ? "¿Qué app quieres crear?" : "¿En qué puedo ayudarte?"}</h1>
+              <p className="muted">
+                {appBrief
+                  ? "Describe la lista de tareas que necesitas."
+                  : "Escribe una pregunta o empieza con una idea."}
+              </p>
+              <div className="suggestions">
+                {(appBrief ? ["Crea una app de lista para la mudanza"] : suggestions).map((prompt) => (
+                  <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <section className="transcript" aria-label="Conversación">
+              {messages.map((message) => {
+                const state = turnStates[message.id];
+                const text = message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
+                return (
+                  <Message key={message.id} from={message.role}>
+                    <div className="message-header">
+                      <p className="eyebrow">{message.role === "user" ? "Tú" : "Asistente"}</p>
+                      {state && state !== "completed" && (
+                        <span className={`turn-badge is-${state}`}>{turnStateLabel[state]}</span>
+                      )}
+                    </div>
+                    <MessageContent>
+                      {text || (state && state !== "completed" ? "Sin respuesta completa." : "")}
+                    </MessageContent>
+                    {message.role === "assistant" &&
+                      message.parts.map((part) =>
+                        part.type === "tool-displayUi" ? <UiSurfacePart key={part.toolCallId} part={part} /> : null,
+                      )}
+                  </Message>
+                );
+              })}
+            </section>
+          )}
+        </div>
+        {appDraft && (
+          <button type="button" className="draft-open-button" onClick={() => setDraftOpen(true)}>
+            Ver app en borrador
+          </button>
         )}
+        <form className="composer" ref={composer} onSubmit={send}>
+          <label htmlFor="prompt">Tu mensaje</label>
+          <textarea
+            id="prompt"
+            value={draft}
+            maxLength={2000}
+            placeholder={appBrief && messages.length === 0 ? "Describe tu app…" : "Escribe un mensaje…"}
+            rows={2}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+          <div className="composer-actions">
+            <output>{notice}</output>
+            {canRetry && (
+              <button type="button" onClick={retry}>
+                Reintentar
+              </button>
+            )}
+            <button
+              className="primary"
+              type={busy ? "button" : "submit"}
+              aria-disabled={!busy && !draft.trim()}
+              onClick={() => {
+                if (busy) void stop();
+              }}
+            >
+              {busy ? "Detener" : "Enviar"}
+            </button>
+          </div>
+        </form>
       </div>
-      <form className="composer" ref={composer} onSubmit={send}>
-        <label htmlFor="prompt">Tu mensaje</label>
-        <textarea
-          id="prompt"
-          value={draft}
-          maxLength={2000}
-          placeholder="Escribe un mensaje…"
-          rows={2}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              event.currentTarget.form?.requestSubmit();
-            }
+      {appDraft && (
+        <AppDraftPanel
+          key={appDraft.id}
+          draft={appDraft}
+          onBack={() => setDraftOpen(false)}
+          onCancel={() => {
+            setAppDrafts((current) => current.filter(({ id }) => id !== appDraft.id));
+            setDraftOpen(false);
+            setNotice("Borrador cancelado.");
           }}
         />
-        <div className="composer-actions">
-          <output>{notice}</output>
-          {canRetry && (
-            <button type="button" onClick={retry}>
-              Reintentar
-            </button>
-          )}
-          <button
-            className="primary"
-            type={busy ? "button" : "submit"}
-            aria-disabled={!busy && !draft.trim()}
-            onClick={() => {
-              if (busy) void stop();
-            }}
-          >
-            {busy ? "Detener" : "Enviar"}
-          </button>
-        </div>
-      </form>
-    </>
+      )}
+    </div>
   );
 }
 
@@ -446,6 +489,10 @@ function Shell() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [apps, setApps] = useState<AppSummary[]>();
+  const [appsError, setAppsError] = useState(false);
+  const [activeApp, setActiveApp] = useState(appRoute);
+  const [appBrief, setAppBrief] = useState(() => window.location.search === "?createApp=1");
   const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
   const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
   const [railOpen, setRailOpen] = useState(false);
@@ -486,19 +533,37 @@ function Shell() {
   }, [session, refreshChats]);
 
   useEffect(() => {
+    if (session !== "signed-in") return;
+    const controller = new AbortController();
+    void fetch("/shell/api/apps", { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error();
+        setApps((await response.json()).apps);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setAppsError(true);
+      });
+    return () => controller.abort();
+  }, [session]);
+
+  useEffect(() => {
     const onPopState = () => {
       const id = chatIdFromPath(window.location.pathname);
       setActiveChatId(id);
       setThreadKey(id ?? `new-${Date.now()}`);
+      setActiveApp(appRoute());
+      setAppBrief(window.location.search === "?createApp=1");
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  function navigateTo(chatId: string | null) {
-    const nextPath = chatId ? `/shell/chats/${chatId}` : "/shell";
-    if (window.location.pathname !== nextPath) window.history.pushState(null, "", nextPath);
+  function navigateTo(chatId: string | null, creatingApp = false) {
+    const nextPath = chatId ? `/shell/chats/${chatId}` : creatingApp ? "/shell?createApp=1" : "/shell";
+    if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
+    setActiveApp(null);
+    setAppBrief(creatingApp);
     setThreadKey(chatId ?? `new-${Date.now()}`);
     setRailOpen(false);
   }
@@ -603,21 +668,53 @@ function Shell() {
                 </ul>
               )}
             </nav>
+            <nav className="rail-apps" aria-label="Apps">
+              <a className="eyebrow" href="/shell/apps">
+                Apps
+              </a>
+              <button type="button" onClick={() => navigateTo(null, true)}>
+                Crear app
+              </button>
+              {apps?.length ? (
+                <ul>
+                  {apps.map((app) => (
+                    <li key={app.id}>
+                      <a href={`/shell/apps/${app.id}`} aria-current={activeApp === app.id ? "page" : undefined}>
+                        {app.name}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </nav>
           </aside>
           <main>
             {logoutError && <p role="alert">No se pudo cerrar la sesión.</p>}
-            <ChatThread
-              key={threadKey}
-              chatId={activeChatId}
-              workspaceId={workspaceId}
-              onChatCreated={(chat) => {
-                window.history.pushState(null, "", `/shell/chats/${chat.id}`);
-                setActiveChatId(chat.id);
-                setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
-              }}
-              onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
-              onBackToChats={() => navigateTo(null)}
-            />
+            {activeApp === "list" ? (
+              apps ? (
+                <AppList apps={apps} onCreate={() => navigateTo(null, true)} />
+              ) : appsError ? (
+                <p role="alert">No se pudieron cargar las apps.</p>
+              ) : (
+                <p role="status">Cargando apps…</p>
+              )
+            ) : activeApp ? (
+              <RunningApp key={activeApp} id={activeApp} />
+            ) : (
+              <ChatThread
+                key={threadKey}
+                chatId={activeChatId}
+                workspaceId={workspaceId}
+                appBrief={appBrief}
+                onChatCreated={(chat) => {
+                  window.history.pushState(null, "", `/shell/chats/${chat.id}`);
+                  setActiveChatId(chat.id);
+                  setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
+                }}
+                onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
+                onBackToChats={() => navigateTo(null)}
+              />
+            )}
           </main>
         </div>
       ) : (

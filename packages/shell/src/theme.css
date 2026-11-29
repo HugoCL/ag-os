@@ -137,7 +137,8 @@ h2,
   width: 100%;
 }
 
-.rail-chats {
+.rail-chats,
+.rail-apps {
   min-height: 0;
   flex: 1;
   display: flex;
@@ -146,7 +147,13 @@ h2,
   overflow-y: auto;
 }
 
-.rail-chats ul {
+.rail-apps {
+  flex: 0 1 auto;
+  max-height: 40%;
+}
+
+.rail-chats ul,
+.rail-apps ul {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -154,7 +161,12 @@ h2,
   gap: 0.25rem;
 }
 
-.rail-chats a {
+.rail-apps ul {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.rail-chats a,
+.rail-apps a {
   display: block;
   padding: 0.45rem 0.65rem;
   border-radius: calc(var(--radius) * 0.75);
@@ -166,7 +178,9 @@ h2,
 }
 
 .rail-chats a:hover,
-.rail-chats a.is-active {
+.rail-chats a.is-active,
+.rail-apps a:hover,
+.rail-apps a[aria-current] {
   background: var(--secondary);
   font-weight: 600;
 }
@@ -188,6 +202,80 @@ main {
 
 .conversation {
   flex: 1;
+}
+
+.chat-layout,
+.chat-thread {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.chat-layout {
+  display: flex;
+}
+
+.app-draft,
+.app-view {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.app-draft {
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: var(--space);
+}
+
+.draft-back,
+.draft-open-button {
+  display: none;
+}
+
+.app-actions,
+.app-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.app-check input {
+  accent-color: var(--primary);
+}
+
+@media (min-width: 901px) {
+  main:has(.has-draft) {
+    width: min(100%, 75rem);
+  }
+  .has-draft {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(14rem, 19rem);
+    gap: var(--space);
+  }
+}
+
+@media (max-width: 900px) {
+  .app-draft {
+    display: none;
+    border: 0;
+    padding: 0;
+  }
+  .draft-open-button,
+  .draft-open .app-draft,
+  .draft-open .draft-back {
+    display: block;
+  }
+  .draft-open .chat-thread {
+    display: none;
+  }
+  .draft-open .app-draft {
+    flex: 1;
+  }
 }
 .empty {
   margin-block: clamp(1rem, 11vh, 6rem) 1.5rem;
@@ -316,8 +404,10 @@ output {
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
-  .rail-chats {
+  .rail-chats,
+  .rail-apps {
     flex: none;
+    max-height: none;
     overflow-y: visible;
   }
   .rail.is-open {
