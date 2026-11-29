@@ -8,11 +8,13 @@ Every app and every agent starts with no network, no host disk, and no credentia
 
 The kernel runs the same JavaScript bundle in a container or a workerd isolate. Apps use granted `kv` and `sqlite` resources. The kernel supports organization sign-in, approval before some writes, revocation, and a verifiable audit log.
 
-This milestone runs on one Linux host. It has no agent, model gateway, web interface, or cluster packaging.
+The repository also includes the React web Shell (`packages/shell`), the Agent adapter for one operator-configured OpenAI-compatible endpoint (`packages/agent`), read-only MCP sources, checklist app drafts, private chat snapshot sharing, and the App Gateway for published apps. It runs on one Linux host and has no Blueprint sharing, multi-provider model gateway, or cluster packaging yet.
 
-- `docs/architecture.md` has the design of the kernel and its two runtime drivers, isolates on workerd and containers.
+- `docs/architecture.md` has the design of the kernel, its two runtime drivers, and the packages in `packages/`.
+- `docs/adr/` records the design decisions, including Shell transport and agent authority (ADR 0013), the App Gateway (ADR 0014), and the generative UI catalog (ADR 0015).
 - `spikes/runtime/` has a throwaway prototype that ran the same app in both runtimes and tested that it could not escape. Its README has the results and the limits.
-- `.scratch/kernel-spine/` has the spec and the tickets for the first milestone.
+- `.scratch/kernel-spine/` holds the completed spec and tickets for the first milestone.
+- `.scratch/chat-shell/` holds the spec and tickets for the Shell, Agent, MCP sources, app drafts, sharing, and the App Gateway.
 
 ## Prove the milestone
 
@@ -34,8 +36,15 @@ Agents and people start with [`AGENTS.md`](AGENTS.md).
 
 ```sh
 pnpm install        # Node 26 or later, pnpm 11 or later
-pnpm skills:check
+pnpm check
 ```
+
+Before you run `pnpm check` or `pnpm test` on macOS or a nearly full disk, note these current platform facts:
+
+- App SQLite workers (`packages/kernel/src/sqlite.ts`, ADR 0010) set a 256 MiB data limit with `ulimit -d`, which macOS rejects. App `sqlite` state needs a Linux host today.
+- The isolate driver (`packages/driver-isolate/src/driver.ts`, ADR 0005) copies the host's `workerd` binary into a Linux container image, so it needs a Linux host of the same architecture.
+- `Store` refuses bundle uploads and writes that add app data when the data volume has less than 10% free space. Disk-backed tests in `pnpm test` fail on a volume with less than 10% free.
+- On macOS, `pnpm lint`, `pnpm typecheck`, `pnpm --filter @ag-os/shell build`, and `pnpm skills:check` run without those Linux runtime paths.
 
 ## Try the local store
 
@@ -84,14 +93,18 @@ For each alternate OIDC client, register the App's exact `https://<app origin>/.
 
 In the Shell, the owner opens **Acceso a la app**, links their account with the approved provider and activates it. When an alternate provider is unavailable, new App sign-ins are denied; Shell sign-in and the owner's **Volver al inicio de sesión principal** action still work. Removing the provider or its secret reference at the next kernel start revokes its App sessions and links but does not restore default sign-in.
 
-To enable chat at `/shell`, set these model variables on the kernel:
+To configure the Shell build, chat at `/shell`, and approved MCP sources, set these variables:
 
 | Variable | Value |
 |---|---|
 | `AGOS_MODEL_ENDPOINT` | Base URL of the approved OpenAI-compatible endpoint. Use HTTPS, or HTTP on loopback for a local model. |
 | `AGOS_MODEL_NAME` | Model name at that endpoint. |
 | `AGOS_MODEL_API_KEY` | Optional API key for the endpoint. |
-| `AGOS_MODEL_TOOLS` | Optional. Set to `display-ui` to enable generative UI with a model that supports tool calling. Leave unset for text-only chat; requests omit tools. |
+| `AGOS_MODEL_TOOLS` | Optional comma-separated tool list accepting `display-ui` for generative UI and `app-draft` for checklist app drafts and source-row drafts. Leave unset for text-only chat. A turn with selected MCP sources still sends the model the source-reading tool. |
+| `AGOS_MCP_POLICY_FILE` | Optional path to a JSON array of approved read-only MCP sources. Each entry defines `id`, `label`, an exact HTTPS `endpoint`, a read-only tool `method`, `credentialEnv`, `grants` with `orgId`, `workspaceId`, and `userId`, and an optional `disabled` boolean. The kernel re-reads the file without a restart. |
+| `AGOS_MCP_CREDENTIAL_*` | Environment variable holding the bearer token for an approved MCP source, named by that source's `credentialEnv` field. The variable name must start with `AGOS_MCP_CREDENTIAL_`. |
+| `AGOS_MCP_ALLOW_EXTERNAL_MODEL` | Optional. Set to `1` to allow sending MCP source data or source-backed chat history to a non-loopback `AGOS_MODEL_ENDPOINT`. Without it, MCP sources require a loopback model endpoint. |
+| `AGOS_SHELL_THEME` | Optional build-time theme preset ID for `pnpm --filter @ag-os/shell build`. Shipped presets in `packages/shell/presets/` are `ag-os` and `andes`. Default and unknown fallback: `ag-os`. |
 
 From a signed-in browser RPC client, call `createApiToken("terminal", 3600)` to get a token valid for one hour. Copy the `token` field when it is returned; `listApiTokens()` shows metadata only. Set `AGOS_URL` to the kernel's public HTTPS origin and provide the token in `AGOS_API_TOKEN` through your shell or secret manager. Verify with `pnpm agos identity show`. Use `pnpm agos token list` and `pnpm agos token revoke <token-id>` to manage your tokens.
 

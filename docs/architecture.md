@@ -1,6 +1,6 @@
 # ag-os architecture
 
-This document explains the design that the tickets in `.scratch/kernel-spine/` build. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. It covers the first part of ag-os, which is the kernel, its two runtime drivers, sign-in, and the audit log. The agent, the model gateway, connectors to external systems, and the web shell are not designed yet.
+This document explains the kernel design built in `.scratch/kernel-spine/`, which covers the kernel, its two runtime drivers, sign-in, and the audit log. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. The Shell, the Agent adapter, read-only MCP sources, app drafts, chat snapshot sharing, and the App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015.
 
 ## What the kernel protects
 
@@ -45,8 +45,10 @@ ag-os runs code that an agent wrote and that nobody reviewed. That code is untru
 | `packages/driver-isolate` | Runs processes as workerd dynamic workers inside a second boundary. |
 | `packages/guest` | The code that runs next to the app inside a sandbox and builds its `env`. |
 | `packages/cli` | `agos`, the command line client of the API. Every live check in the tickets drives the kernel through it. |
+| `packages/agent` | OpenAI-compatible model adapter, streaming replies, `UiSurface` and `AppSpec` schemas, and bounded tools (`displayUi`, `proposeApp`, `readApprovedSources`). |
+| `packages/shell` | The Spanish React web interface built with Vite, theme presets, chat history, source picker, draft and app views, and sharing UI. |
 
-The toolchain is small on purpose. Node 26 runs TypeScript files directly, so there is no build step. Tests use `node:test`. SQLite is `node:sqlite`. Each dependency is a supply chain risk in a security product, so a new one needs a reason in its pull request.
+The toolchain is small on purpose. Node 26 runs server and CLI TypeScript files directly with no build step. As a browser-only exception recorded in [ADR 0013](adr/0013-shell-transport-and-agent-authority.md), Vite builds the static assets for `packages/shell`, and `pnpm check` runs that build. Tests use `node:test`. SQLite is `node:sqlite`. Each dependency is a supply chain risk in a security product, so a new one needs a reason in its pull request.
 
 ## Data model
 
@@ -67,7 +69,7 @@ The kernel keeps one SQLite database for control data. Every table has an `org_i
 | `observation` | A record of what a process read. | Written with the audit event of the call. Sharing checks will read it later. |
 | `audit_event` | The append-only log. | Each row stores the hash of the previous row. |
 
-Git history for app code, blueprints, and sharing come later. A blueprint will be a bundle id.
+Git history for app code and blueprints come later. Chat, draft, share, and App Gateway tables are added by migrations for `.scratch/chat-shell/`. A blueprint will be a bundle id.
 
 Every id that arrives in an API call is checked against the caller before it is used. A filter by org on each query is not enough, because a call can name a row of another workspace.
 
@@ -205,20 +207,20 @@ The kernel sets these for every process, and a guest cannot raise them. They are
 | Capability calls of one process | 200 per second |
 | Time of one `invoke` | 30 seconds |
 | Standard error kept for one process | 1 MiB |
-| Size of one bundle file, and of one bundle | 2 MiB and 20 MiB |
+| Size of one bundle file, and of one bundle | 1 MiB and 8 MiB |
 | Running processes in one workspace | 20 |
 | Stored bundle bytes in one workspace | 200 MiB |
 | Size of one app database, with its log and temporary files | 100 MiB |
 | Time of one SQL statement, and size of one result | 5 seconds and 1 MiB |
 | Actions in `proposed` for one grant | 100 |
 | One `kv` resource | 1 MiB for one value, and 10,000 keys |
-| SQL worker threads | 4, each with a memory limit of 256 MiB |
+| SQL worker processes | 4, each with a 256 MiB data limit |
 | Running processes on the host | 200 |
 | Free space on the data volume | Under 10 percent, the kernel refuses new bundles and new app data |
 
 ## App state
 
-App state is a kernel capability, the `sqlite` resource type, and not a feature of a runtime. Each app has one SQLite file. The type has two methods. `query` is a read, and it runs so that SQLite itself refuses a statement that changes the database. `exec` is a write, so a grant can make it wait for a person. Statements run in worker threads, never on the main thread of the kernel, so that a slow statement cannot stop the kernel. An authorizer allows a fixed list of operations and denies the rest, which blocks `ATTACH` and `VACUUM INTO`. A statement has a time limit and a result size limit.
+App state is a kernel capability, the `sqlite` resource type, and not a feature of a runtime. Each app has one SQLite file. The type has two methods. `query` is a read, and it runs so that SQLite itself refuses a statement that changes the database. `exec` is a write, so a grant can make it wait for a person. Statements run in separate worker processes, never in the kernel process, so that a slow statement cannot stop the kernel. An authorizer allows a fixed list of operations and denies the rest, which blocks `ATTACH` and `VACUUM INTO`. A statement has a time limit and a result size limit.
 
 The authorizer allows these SQLite operations and denies every other one. Ticket 07 can extend the list with a decision record.
 
@@ -267,4 +269,4 @@ Ticket 02 of the kernel spine settled all five with the prototype in `spikes/iso
 
 ## Not designed yet
 
-The agent loop, the model gateway, connectors and the approval simulation, sharing and observer checks, blueprints, workflows, the context library, and the web shell. `docs/cloudflare-os.md` lists how Cloudflare OS does each one.
+A multi-provider model gateway, write connectors and approval simulation, sharing of externally sourced work with recipient checks, workflows, and the context library. The web Shell, single-endpoint Agent adapter, read-only MCP sources, chat snapshot sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. Blueprint sharing is specified there and not built yet. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.

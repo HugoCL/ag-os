@@ -25,15 +25,21 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Observation | A record of a successful capability read that names its process, grant, and resource. |
 | Audit event | One entry of the append-only log. It stores the hash of the entry before it. |
 | Audit checkpoint | The sequence and hash of an audit event, stored separately by an operator to detect a cut or rewritten log. |
-| Connector | Trusted code that talks to an external system and holds its credentials. Cloudflare OS calls it a gatekeeper. Not built yet. |
+| Connector | Trusted server code that talks to an external system and holds its credentials. Cloudflare OS calls it a gatekeeper. Today ag-os implements read-only MCP connectors for approved chat sources. |
 | Conformance suite | The escape and capability tests that every runtime driver must pass. |
 | Control | A run of the same probe with the sandbox off. It shows that the probe works, so that a blocked probe means something. |
 | Blueprint | A shareable version of the code of an app, without its data. Not built yet. |
-| Agent | A model that acts for a person with narrower grants than the person has. Not built yet. |
-| Shell | The web interface. Not built yet. |
+| Agent | Server-side code in `packages/agent` that connects an operator-configured model to a narrow kernel port. It streams chat replies and invokes bounded tools, and it cannot create an App, issue grants, or reach the database directly. |
+| Shell | The Spanish React web interface in `packages/shell`, served on the kernel's HTTP origin at `/shell`. |
 | Chat | A private conversation in a workspace. It contains ordered turns. |
 | Turn | A user's message and the attempt to produce a reply to it. |
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
 | App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
+| AppDraft | An owner-scoped draft record in the kernel that holds a validated `AppSpec` and optional source provenance in state `previewed`, `cancelled`, or `confirmed`. Confirming it compiles the spec with a trusted template into a Bundle and creates one App. |
+| UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks rendered by the trusted `UiSurface` component. In chat the model produces it through `displayUi`. Draft previews and running checklist apps build it from the `AppSpec` and the checklist state. |
 | Chat snapshot | An immutable read-only copy of eligible chat content. |
+| Share grant | A revocable record giving one named user in the same org read-only access to an immutable Chat snapshot. Unlike a Grant, which gives an App access to a Resource through a binding, a share grant grants no access to a workspace, live chat, Bundle, or process. |
 | App Gateway | The trusted HTTP entry point that checks identity and app access before serving a published App. |
+| App session | A short-lived, revocable browser session issued by the App Gateway and bound to one published App origin, user, and access policy version. Control-origin routes for the Shell and RPC never accept it. |
+| Identity link | A per-App mapping between an owner's existing ag-os user and a verified issuer and subject from an operator-approved alternate OIDC provider. It is created only after the owner signs in with both accounts and never creates a new org member or grants Shell access. |
+| Approved MCP source | An operator-configured HTTPS MCP endpoint, single read-only tool method, server-side credential variable, and explicit org, workspace, and user grant list loaded from `AGOS_MCP_POLICY_FILE`. Reading one marks the Chat as externally sourced so it cannot be shared. |
