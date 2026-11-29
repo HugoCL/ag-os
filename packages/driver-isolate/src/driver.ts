@@ -39,6 +39,8 @@ const START_MS = 30_000;
 const PING_MS = 250;
 const MAX_UNREAD_BYTES = 16 * 1024 * 1024;
 const MIN_WORKSPACE_PIDS = 256;
+/** The module that supervisor.js generates around the app. Keep this name in sync with supervisor.js. */
+const SHIM_MODULE = "__agos_entry.js";
 const NOT_RUNNING = () => new GuestError("process_stopped", "El proceso no está en ejecución.");
 
 export type IsolateDriverOptions = {
@@ -198,6 +200,12 @@ function serializeBundle(spec: ProcessSpec, control: boolean): SerializedBundle 
   const files: Record<string, string> = {};
   for (const [path, bytes] of spec.bundle.files) {
     if (bundlePath(path) !== path) throw new Error("Ruta de bundle no válida.");
+    if (path === SHIM_MODULE) {
+      throw new GuestError(
+        "invalid_bundle",
+        `El bundle no puede incluir ${SHIM_MODULE}: el runtime isolate lo reserva.`,
+      );
+    }
     const text = decoder.decode(bytes);
     files[path] = path.endsWith(".ts") ? stripTypeScriptTypes(text) : text;
   }
