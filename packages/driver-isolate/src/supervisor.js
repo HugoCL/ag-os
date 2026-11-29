@@ -116,7 +116,9 @@ export default {
       if (!response.ok) throw new Error(`no spec for ${processId}`);
       const { files, entry, bindings, control } = await response.json();
       const modules = { "__agos_entry.js": { js: entryModule(entry, bindings) } };
-      for (const [name, source] of Object.entries(files)) modules[name] = { js: source };
+      for (const [name, source] of Object.entries(files)) {
+        modules[name] = name.endsWith(".json") ? { json: JSON.parse(source) } : { js: source };
+      }
       return {
         compatibilityDate: "2026-06-01",
         compatibilityFlags: ["nodejs_compat"],
