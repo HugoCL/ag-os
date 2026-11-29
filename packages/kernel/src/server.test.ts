@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { StoreApi } from "@ag-os/protocol";
 import {
   LOCAL_AUTH_NONCE,
@@ -28,6 +31,20 @@ test("removes the owner token on shutdown", async (t) => {
   assert.equal(existsSync(tokenFile), true);
   await kernel.close();
   assert.equal(existsSync(tokenFile), false);
+});
+
+test("agos authenticates on port 10080, which Fetch blocks", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const port = 10080;
+  const kernel = await startLocalOwner({ devLocalOwner: true, dir, port });
+  t.after(() => kernel.close());
+  const cli = fileURLToPath(new URL("../../cli/src/agos.ts", import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "workspace", "list"], {
+    env: { ...process.env, AGOS_STATE_DIR: dir, AGOS_PORT: String(port) },
+    timeout: 5000,
+  });
+  assert.deepEqual(JSON.parse(stdout), []);
 });
 
 test("requires both the origin and token, and refuses relayed or reused proofs before opening Cap'n Web", async (t) => {

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { get } from "node:http";
 import { join } from "node:path";
 import type { BundleFile, StoreApi } from "@ag-os/protocol";
 import {
@@ -95,19 +97,28 @@ async function run(args: string[]) {
   const clientNonce = randomBytes(32).toString("hex");
   const host = `${LOCAL_HOST}:${port}`;
   const origin = `http://${host}`;
-  const response = await fetch(`${origin}${LOCAL_CHALLENGE_PATH}`, {
-    headers: { origin, [LOCAL_AUTH_NONCE]: clientNonce },
-    redirect: "error",
-    signal: AbortSignal.timeout(5000),
+  const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    get(
+      `${origin}${LOCAL_CHALLENGE_PATH}`,
+      {
+        agent: false,
+        headers: { origin, [LOCAL_AUTH_NONCE]: clientNonce },
+        signal: AbortSignal.timeout(5000),
+      },
+      (incoming) => {
+        incoming.resume();
+        resolve(incoming);
+      },
+    ).once("error", reject);
   }).catch(() => {
     throw new Error("No se pudo autenticar el kernel.");
   });
-  const serverNonce = response.headers.get(LOCAL_AUTH_SERVER_NONCE);
-  if (response.status !== 204 || serverNonce === null || !LOCAL_AUTH_HEX.test(serverNonce)) {
+  const serverNonce = response.headers[LOCAL_AUTH_SERVER_NONCE];
+  if (response.statusCode !== 204 || typeof serverNonce !== "string" || !LOCAL_AUTH_HEX.test(serverNonce)) {
     throw new Error("No se pudo autenticar el kernel.");
   }
   const challenge = { origin, clientNonce, serverNonce };
-  if (!matchesLocalOwnerProof(response.headers.get(LOCAL_AUTH_PROOF), localOwnerProof(token, challenge, "server"))) {
+  if (!matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, challenge, "server"))) {
     throw new Error("No se pudo autenticar el kernel.");
   }
   const socket = new WebSocket(`ws://${host}${LOCAL_RPC_PATH}`, {
