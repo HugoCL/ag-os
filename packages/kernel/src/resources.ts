@@ -11,6 +11,7 @@ export const KV_LIST_PAGE_BYTES = 256 * 1024;
 export type ResourceRef = { org: OrgId; id: string };
 
 export type ResourceMethod = {
+  addsData?: boolean;
   args(args: JsonValue[]): boolean;
   result(value: JsonValue): boolean;
   run(db: DatabaseSync, resource: ResourceRef, args: JsonValue[]): JsonValue;
@@ -34,6 +35,7 @@ const kv: ResourceType = {
       },
     },
     put: {
+      addsData: true,
       args: (args) => args.length === 2 && isKey(args[0]) && args[1] !== undefined,
       result: (value) => value === null,
       run(db, resource, [key, value]) {

@@ -11,6 +11,7 @@ import {
   LOCAL_AUTH_PROOF,
   LOCAL_AUTH_SERVER_NONCE,
   LOCAL_CHALLENGE_PATH,
+  LOCAL_HEALTH_PATH,
   LOCAL_HOST,
   LOCAL_RPC_PATH,
   localOwnerProof,
@@ -20,8 +21,8 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { WebSocketServer } from "ws";
-import { Kernel } from "./kernel.ts";
-import { Store } from "./store.ts";
+import { Kernel, type KernelOptions } from "./kernel.ts";
+import { Store, type StoreOptions } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
 const CHALLENGE_TTL_MS = 10_000;
@@ -59,8 +60,8 @@ class OwnerApi extends RpcTarget implements StoreApi, ProcessApi {
   listWorkspaces() {
     return this.#store.listWorkspaces(this.#org);
   }
-  uploadBundle(entry: unknown, files: unknown) {
-    return this.#store.uploadBundle(this.#org, entry, files);
+  uploadBundle(entry: unknown, files: unknown, workspaceId?: unknown) {
+    return this.#store.uploadBundle(this.#org, entry, files, workspaceId);
   }
   createApp(name: unknown, workspaceId: unknown, bundleId: unknown, runtime: unknown) {
     return this.#store.createApp(this.#org, name, workspaceId, bundleId, runtime);
@@ -96,6 +97,8 @@ export async function startLocalOwner(options: {
   dir: string;
   port: number;
   drivers?: { container?: () => RuntimeDriver };
+  storeOptions?: StoreOptions;
+  kernelOptions?: KernelOptions;
 }) {
   if (!options.devLocalOwner) throw new Error("El modo local requiere --dev-local-owner.");
   mkdirSync(options.dir, { mode: 0o700, recursive: true });
@@ -145,8 +148,8 @@ export async function startLocalOwner(options: {
   }
 
   try {
-    store = new Store(join(options.dir, "control.sqlite"));
-    kernel = new Kernel(store, options.drivers ?? {});
+    store = new Store(join(options.dir, "control.sqlite"), options.storeOptions);
+    kernel = new Kernel(store, options.drivers ?? {}, options.kernelOptions);
     const api = new OwnerApi(store, kernel, store.localOrg());
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -159,6 +162,11 @@ export async function startLocalOwner(options: {
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
     const challenges = new Map<string, { serverNonce: string; expires: number }>();
     server.on("request", (request, response) => {
+      if (request.method === "GET" && request.url === LOCAL_HEALTH_PATH) {
+        return response
+          .writeHead(200, { "Cache-Control": "no-store", "Content-Type": "application/json" })
+          .end('{"ok":true}');
+      }
       if (request.method !== "GET" || request.url !== LOCAL_CHALLENGE_PATH) return response.writeHead(404).end();
       if (request.headers.origin !== allowedOrigin) return response.writeHead(403).end();
       const clientNonce = request.headers[LOCAL_AUTH_NONCE];

@@ -96,4 +96,52 @@ test("stops a process, refuses later invokes, and audits a protocol violation", 
   );
   const otherOrg = store.createOrg();
   await assert.rejects(kernel.invoke(otherOrg, two.id, "get", []), { message: "Proceso no disponible." });
+  assert.equal(store.getProcess(org, two.id)?.exitReason, "protocol_violation");
+});
+
+test("enforces per-process concurrency and rate limits independently across apps", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, "control.sqlite"));
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const { driver, spawned } = fakeDriver();
+  let now = 0;
+  const kernel = new Kernel(
+    store,
+    { container: () => driver },
+    { limits: { maxConcurrentCalls: 4, maxCallsPerSecond: 6 }, clock: () => now },
+  );
+  t.after(async () => {
+    await kernel.shutdown();
+    store.close();
+  });
+  const makeApp = (name: string) => {
+    const created = store.createApp(org, name, workspace.id, bundle.id, "container");
+    const resource = store.createResource(org, workspace.id, "kv");
+    store.createGrant(org, created.id, resource.id, "NOTES", ["get", "put"]);
+    return created;
+  };
+  await kernel.startApp(org, makeApp("Hostil").id);
+  await kernel.startApp(org, makeApp("Sana").id);
+
+  // 6 concurrent calls: 4 succeed, 2 refused with too_many_concurrent_calls.
+  const burst = await Promise.all(Array.from({ length: 6 }, () => spawned[0]?.calls.call("NOTES", "get", ["k"])));
+  assert.equal(burst.filter((r) => r?.status === "done").length, 4);
+  assert.equal(burst.filter((r) => r?.status === "error" && r.code === "too_many_concurrent_calls").length, 2);
+
+  // 2 more sequential calls exhaust the 6/s bucket; the 7th is rate_limited.
+  assert.equal((await spawned[0]?.calls.call("NOTES", "get", ["k"]))?.status, "done");
+  assert.equal((await spawned[0]?.calls.call("NOTES", "get", ["k"]))?.status, "done");
+  assert.deepEqual(await spawned[0]?.calls.call("NOTES", "get", ["k"]), {
+    status: "error",
+    code: "rate_limited",
+    message: "Límite de llamadas excedido.",
+  });
+
+  // The second app has its own bucket and is unaffected.
+  assert.deepEqual(await spawned[1]?.calls.call("NOTES", "get", ["k"]), { status: "done", value: null });
+  now += 1000;
+  assert.equal((await spawned[0]?.calls.call("NOTES", "get", ["k"]))?.status, "done");
 });

@@ -5,11 +5,18 @@ import type {
   ProcessHandle,
   ProcessId,
   ProcessInfo,
+  ProcessLimits,
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
 import { DEFAULT_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { CallLimiter } from "./limits.ts";
 import type { Store } from "./store.ts";
+
+export type KernelOptions = {
+  limits?: Partial<ProcessLimits>;
+  clock?: () => number;
+};
 
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
@@ -20,12 +27,16 @@ type Running = { org: OrgId; info: ProcessInfo; handle: ProcessHandle };
 export class Kernel {
   #store: Store;
   #drivers: Partial<Record<Runtime, () => RuntimeDriver>>;
+  #limits: ProcessLimits;
+  #clock: (() => number) | undefined;
   #started = new Map<Runtime, RuntimeDriver>();
   #running = new Map<ProcessId, Running>();
 
-  constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>) {
+  constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>, options: KernelOptions = {}) {
     this.#store = store;
     this.#drivers = drivers;
+    this.#limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.#clock = options.clock;
   }
 
   #driver(runtime: Runtime): RuntimeDriver {
@@ -41,13 +52,23 @@ export class Kernel {
 
   async startApp(org: OrgId, appId: unknown): Promise<ProcessInfo> {
     const { process, runtime, bundle, bindings } = this.#store.startProcess(org, appId);
+    const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, this.#clock);
     const calls: GuestCalls = {
-      call: async (binding, method, args) => this.#store.dispatch(org, process.id, binding, method, args),
+      call: async (binding, method, args) => {
+        const slot = limiter.acquire();
+        if (!slot.ok) return { status: "error", code: slot.code, message: slot.message };
+        try {
+          await Promise.resolve();
+          return this.#store.dispatch(org, process.id, binding, method, args);
+        } finally {
+          slot.release();
+        }
+      },
     };
     let handle: ProcessHandle;
     try {
       handle = await this.#driver(runtime).spawn(
-        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: DEFAULT_LIMITS },
+        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: this.#limits },
         calls,
       );
     } catch {

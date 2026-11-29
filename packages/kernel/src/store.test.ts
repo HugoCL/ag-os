@@ -118,3 +118,107 @@ test("rolls back a mutation when the audit insert fails", (t) => {
   db.exec("DROP TRIGGER reject_audit");
   assert.equal(store.createWorkspace(org, "Taller").name, "Taller");
 });
+
+test("enforces workspace and host process limits and records process exit reason", (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, "control.sqlite"), {
+    limits: { workspaceProcesses: 2, hostProcesses: 3 },
+  });
+  t.after(() => store.close());
+
+  const org = store.createOrg();
+  const ws1 = store.createWorkspace(org, "Uno");
+  const ws2 = store.createWorkspace(org, "Dos");
+  const bundle = store.uploadBundle(org, file.path, [file]);
+  const app1 = store.createApp(org, "App1", ws1.id, bundle.id, "container");
+  const app2 = store.createApp(org, "App2", ws2.id, bundle.id, "container");
+
+  const p1 = store.startProcess(org, app1.id).process;
+  const p2 = store.startProcess(org, app1.id).process;
+  assert.equal(store.getProcess(org, p1.id)?.state, "running");
+  assert.equal(store.getProcess(org, p1.id)?.exitReason, null);
+  assert.throws(() => store.startProcess(org, app1.id), /procesos del workspace/i);
+
+  // Another workspace can still start up to the host limit (3 total).
+  const p3 = store.startProcess(org, app2.id).process;
+  assert.throws(() => store.startProcess(org, app2.id), /procesos del host/i);
+
+  // Ending a process records its exit_reason and frees both workspace and host slots.
+  store.endProcess(org, p1.id, "oom");
+  assert.deepEqual(store.getProcess(org, p1.id), {
+    id: p1.id,
+    appId: app1.id,
+    state: "stopped",
+    exitReason: "oom",
+  });
+  const p4 = store.startProcess(org, app1.id).process;
+  assert.equal(store.getProcess(org, p4.id)?.state, "running");
+  store.endProcess(org, p2.id, "stopped");
+  store.endProcess(org, p3.id, "stopped");
+  store.endProcess(org, p4.id, "stopped");
+});
+
+test("enforces workspace bundle byte limit at the exact boundary", (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, "control.sqlite"), {
+    limits: { workspaceBundleBytes: 100 },
+  });
+  t.after(() => store.close());
+
+  const org = store.createOrg();
+  const ws1 = store.createWorkspace(org, "Uno");
+  const ws2 = store.createWorkspace(org, "Dos");
+  const sixty = new Uint8Array(60).fill(1);
+  const forty = new Uint8Array(40).fill(2);
+  const one = new Uint8Array(1).fill(3);
+
+  store.uploadBundle(org, "a.js", [{ path: "a.js", bytes: sixty }], ws1.id);
+  // Exact boundary (60 + 40 = 100) succeeds.
+  store.uploadBundle(org, "b.js", [{ path: "b.js", bytes: forty }], ws1.id);
+  // Re-uploading an already-present blob adds 0 bytes and succeeds.
+  store.uploadBundle(org, "a.js", [{ path: "a.js", bytes: sixty }], ws1.id);
+  // 1 byte over (101) is refused.
+  assert.throws(
+    () => store.uploadBundle(org, "c.js", [{ path: "c.js", bytes: one }], ws1.id),
+    /bundles del workspace/i,
+  );
+  // Another workspace has its own quota.
+  store.uploadBundle(org, "c.js", [{ path: "c.js", bytes: sixty }], ws2.id);
+});
+
+test("refuses new bundles and new app data when free disk space is under the limit", (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let freeFraction = 0.1;
+  const store = new Store(join(dir, "control.sqlite"), {
+    limits: { minFreeDiskFraction: 0.1 },
+    freeDiskFraction: () => freeFraction,
+  });
+  t.after(() => store.close());
+
+  const org = store.createOrg();
+  const ws = store.createWorkspace(org, "Taller");
+  // At exact boundary (0.10), bundle upload and kv.put succeed.
+  const bundle = store.uploadBundle(org, file.path, [file], ws.id);
+  const app = store.createApp(org, "Notas", ws.id, bundle.id, "container");
+  const resource = store.createResource(org, ws.id, "kv");
+  store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"]);
+  const proc = store.startProcess(org, app.id).process;
+  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "put", ["k", "v"]), { status: "done", value: null });
+
+  // Under the limit (0.099), new bundles and kv.put are refused, while kv.get and kv.delete still work.
+  freeFraction = 0.099;
+  assert.throws(
+    () => store.uploadBundle(org, "other.js", [{ path: "other.js", bytes: Uint8Array.of(9) }], ws.id),
+    /espacio libre/i,
+  );
+  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "put", ["k2", "v2"]), {
+    status: "error",
+    code: "disk_full",
+    message: "Espacio libre insuficiente en el volumen de datos.",
+  });
+  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "get", ["k"]), { status: "done", value: "v" });
+  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "delete", ["k"]), { status: "done", value: true });
+});
