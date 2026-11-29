@@ -67,7 +67,7 @@ function crashDuringApproval(path: string, org: string, id: string, type: string
       if (sql !== "COMMIT") return result;
       const state = this.prepare("SELECT state FROM action WHERE id = ?").get(id).state;
       const kvEffect = type === "kv" && point === "effect" &&
-        state === "applying" && this.prepare("SELECT n FROM counter").get().n === 1;
+        state === "applied" && this.prepare("SELECT n FROM counter").get().n === 1;
       if (state === point || kvEffect) {
         if (point === "applying") assert.equal(this.prepare("PRAGMA synchronous").get().synchronous, 2);
         process.kill(process.pid, "SIGKILL");
@@ -122,7 +122,8 @@ for (const type of ["kv", "sqlite"] as const) {
         value: [action],
       } = await cli("list");
       assert.equal(action.id, id);
-      assert.equal(action.state, point === "approved" ? "applied" : "unknown");
+      const kvCommitted = type === "kv" && point === "effect";
+      assert.equal(action.state, point === "approved" || kvCommitted ? "applied" : "unknown");
       assert.equal(count(), point === "applying" ? 0 : 1);
       using db = new DatabaseSync(path, { readOnly: true });
       const restarted = db
@@ -134,13 +135,21 @@ for (const type of ["kv", "sqlite"] as const) {
         .prepare(`SELECT MAX(sequence) AS sequence FROM audit_event
         WHERE org_id = ? AND subject_id = ? AND kind = 'action.transition'`)
         .get(org, id);
-      assert.ok(restarted && recovered && Number(restarted.sequence) < Number(recovered.sequence));
+      assert.ok(restarted && recovered);
+      assert.ok(
+        kvCommitted
+          ? Number(recovered.sequence) < Number(restarted.sequence)
+          : Number(restarted.sequence) < Number(recovered.sequence),
+      );
       if (point === "applying") {
         const { value } = await cli("drop", id);
         assert.equal(value.state, "denied");
         assert.equal(count(), 0);
       }
-      if (point === "effect") {
+      if (kvCommitted) {
+        assert.equal((await cli("approve", id)).value.state, "applied");
+        assert.equal(count(), 1);
+      } else if (point === "effect") {
         await assert.rejects(cli("approve", id), /Transición/);
         const { value, stderr } = await cli("retry", id);
         assert.equal(value.state, "applied");
@@ -189,6 +198,23 @@ test("concurrent SQLite approvals start one effect", async (t) => {
   assert.equal(count(), 1);
   assert.equal((await store.decideAction(org, id, "approve")).state, "applied");
   assert.equal(count(), 1);
+});
+
+test("KV approval rolls back the effect when its outcome cannot commit", async (t) => {
+  const { path, store, org, id, count } = await fixture(t, "kv");
+  t.after(() => store.close());
+  using db = new DatabaseSync(path);
+  db.exec(`CREATE TRIGGER reject_outcome BEFORE INSERT ON audit_event
+    WHEN NEW.kind = 'action.transition' AND json_extract(NEW.detail, '$.to') = 'applied'
+    BEGIN SELECT RAISE(ABORT, 'outcome unavailable'); END`);
+  await assert.rejects(store.decideAction(org, id, "approve"), /outcome unavailable/);
+  assert.equal(count(), 0);
+  assert.equal(store.listActions(org)[0]?.state, "applying");
+  const outcome = db
+    .prepare(`SELECT 1 FROM audit_event WHERE kind = 'capability.call'
+      AND json_extract(detail, '$.actionId') = ? AND json_extract(detail, '$.status') = 'done'`)
+    .get(id);
+  assert.equal(outcome, undefined);
 });
 
 for (const code of ["sql_timeout", "sql_worker"]) {

@@ -728,16 +728,18 @@ export class Store {
     });
     if (!effect) return action;
     const { method, process, binding, callId, app, resource } = effect;
-    const result =
-      "sql" in method
-        ? await this.#runSql(org, app, method.sql, action.args)
-        : transaction(this.#db, () => this.#runControl(method, org, resource, action.args));
-    action.state = transaction(this.#db, () => {
+    const recordOutcome = (result: CallResult) => {
       this.#recordCall(org, process, binding, action.method, result, callId, action.id);
       if (result.status !== "error") return this.#moveAction(org, action.id, "applied", "kernel", "done");
       const state = isUnknownOutcome(result.code, callId) ? "unknown" : "failed";
       return this.#moveAction(org, action.id, state, "kernel", result.code);
-    });
+    };
+    if ("sql" in method) {
+      const result = await this.#runSql(org, app, method.sql, action.args);
+      action.state = transaction(this.#db, () => recordOutcome(result));
+    } else {
+      action.state = transaction(this.#db, () => recordOutcome(this.#runControl(method, org, resource, action.args)));
+    }
     return action;
   }
 
