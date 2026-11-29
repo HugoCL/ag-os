@@ -69,3 +69,13 @@ test("splits a stream into frames and stops a line that never ends before it fil
     { message: "Trama demasiado grande." },
   );
 });
+
+test("hello takes any entry path that a bundle accepts", () => {
+  const entry = `${"d/".repeat(200)}main.js`;
+  assert.deepEqual(decodeFrame(encodeFrame({ type: "hello", entry, bindings: [] })), {
+    type: "hello",
+    entry,
+    bindings: [],
+  });
+  assert.throws(() => encodeFrame({ type: "hello", entry: "x".repeat(1025), bindings: [] }), ProtocolViolation);
+});

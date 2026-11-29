@@ -20,6 +20,9 @@ export class ProtocolViolation extends Error {}
 
 const isId = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
 const isName = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256;
+const MAX_ENTRY_BYTES = 1024;
+const isEntry = (value: unknown) =>
+  typeof value === "string" && value.length > 0 && new TextEncoder().encode(value).length <= MAX_ENTRY_BYTES;
 const isArgs = (value: unknown): value is JsonValue[] => Array.isArray(value);
 
 function hasExactly(value: Record<string, unknown>, keys: string[]): boolean {
@@ -57,7 +60,7 @@ export function frameFrom(value: unknown): Frame {
       case "hello":
         return (
           hasExactly(frame, ["type", "entry", "bindings"]) &&
-          isName(frame.entry) &&
+          isEntry(frame.entry) &&
           Array.isArray(frame.bindings) &&
           frame.bindings.every(isName)
         );
