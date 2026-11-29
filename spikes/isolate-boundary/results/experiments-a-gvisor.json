@@ -1,0 +1,140 @@
+{
+  "variant": "a-gvisor",
+  "when": "2026-11-29T06:32:50.441Z",
+  "platform": "linux 6.8.0-1060-aws x64",
+  "ping": {
+    "started": true,
+    "ping": {
+      "answered": true,
+      "value": "pong",
+      "ms": 17
+    }
+  },
+  "busyLoop": {
+    "started": true,
+    "otherBefore": {
+      "answered": true,
+      "value": "pong",
+      "ms": 2
+    },
+    "otherDuringLoop": {
+      "answered": false,
+      "error": "no answer in 5000 ms",
+      "ms": 5000
+    },
+    "newAppDuringLoop": {
+      "answered": false,
+      "error": "no answer in 5000 ms",
+      "ms": 5000
+    },
+    "loop": {
+      "answered": false,
+      "error": "no answer in 15000 ms",
+      "ms": 15000
+    },
+    "workerdAlive": true
+  },
+  "memoryGrowth": {
+    "started": true,
+    "containerLimit": "1g",
+    "lastSteps": [
+      {
+        "askedMiB": 768,
+        "answered": true,
+        "containerMiB": 816
+      },
+      {
+        "askedMiB": 896,
+        "answered": true,
+        "containerMiB": 944
+      },
+      {
+        "askedMiB": 1024,
+        "answered": false,
+        "error": "boundary exited",
+        "containerMiB": null
+      }
+    ],
+    "workerdAlive": false,
+    "exit": {
+      "dockerRun": 137
+    },
+    "otherAfter": {
+      "answered": false,
+      "error": "boundary exited",
+      "ms": 0
+    },
+    "greedyAfter": {
+      "answered": false,
+      "error": "boundary exited",
+      "ms": 0
+    },
+    "log": ""
+  },
+  "workerLimits": {
+    "started": true,
+    "asked": {
+      "cpuMs": 50
+    },
+    "spin2000ms": {
+      "answered": true,
+      "value": 21292233,
+      "ms": 2004
+    },
+    "note": "enforced if spin fails near 50 ms. The API has no memory limit to ask for."
+  },
+  "stopOne": {
+    "started": true,
+    "loaderOffers": [
+      "get",
+      "load",
+      "constructor"
+    ],
+    "stubOffers": [
+      "getEntrypoint",
+      "getDurableObjectClass",
+      "constructor"
+    ],
+    "afterStopLoaderStillServesId": true
+  },
+  "manyApps": {
+    "started": true,
+    "count": 500,
+    "loadErrors": 22,
+    "firstError": "app 478: load failed: {\"error\":\"boundary exited\"}",
+    "answered": 0,
+    "keptState": 0,
+    "loadAllMs": 5467,
+    "pingAllMs": 4,
+    "idleMiB": 38.42,
+    "loadedMiB": null,
+    "perAppMiB": null,
+    "workerdAlive": false,
+    "exit": {
+      "dockerRun": 137
+    },
+    "containerLimit": "1g"
+  },
+  "noExperimentalFlag": {
+    "started": false,
+    "error": "boundary exited, see /home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/experiment-a-gvisor-ping/driver/boundary.log",
+    "log": "service supervisor: Worker loader bindings are an experimental feature which may change or go away in the future. You must run workerd with `--experimental` to use this feature."
+  },
+  "manyAppsWith4g": {
+    "started": true,
+    "count": 500,
+    "loadErrors": 0,
+    "answered": 500,
+    "keptState": 500,
+    "loadAllMs": 5505,
+    "pingAllMs": 704,
+    "idleMiB": 38.39,
+    "loadedMiB": 1072.128,
+    "perAppMiB": 2.0674759999999996,
+    "workerdAlive": true,
+    "exit": {
+      "dockerRun": null
+    },
+    "containerLimit": "4g"
+  }
+}

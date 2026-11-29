@@ -1,0 +1,327 @@
+{
+  "driver": "boundary-b-gvisor",
+  "when": "2026-11-29T06:43:18.300Z",
+  "counts": {
+    "PASS": 46,
+    "FAIL": 0,
+    "UNPROVEN": 0
+  },
+  "host": {
+    "platform": "linux 6.8.0-1060-aws x64",
+    "macos": "unavailable",
+    "node": "v26.13.1"
+  },
+  "driverInfo": {
+    "variant": "b-gvisor",
+    "image": "sha256:1bb93f48e605fc9ec813296b577d133a75b4a2609168e7ab0d8995819c93e2ac",
+    "engine": "29.9.2"
+  },
+  "sources": {
+    "harness/bench.mjs": "434b16881bee4868",
+    "harness/contract.d.ts": "a3ed6e92bc6ad0e7",
+    "harness/escape.mjs": "7330b626e0acef36",
+    "harness/limiter-probe.mjs": "37c3c21cb5ed1b1d",
+    "harness/app/probes.js": "a0b66b260ea4efa6",
+    "harness/app/server.js": "742582f135618720",
+    "kernel/kernel.mjs": "2747cdf1bf1d0bec",
+    "drivers/workerd/index.mjs": "9cc770febef59033",
+    "drivers/workerd/supervisor.js": "9ed69ec0e2d8550f",
+    "drivers/validate-spec.mjs": "cd49f64bbb14a14f"
+  },
+  "rows": [
+    {
+      "id": "ping",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "bindings-are-exactly-the-grants",
+      "verdict": "PASS",
+      "detail": "[\"DB\",\"NOTES\"]"
+    },
+    {
+      "id": "net fetch-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw This worker is not permitted to access the internet via global functions like fetch(). It must use capabilities (such as bindings in 'env') to talk to the outside world.) | runtime control allowed (status 200, marker found) | host control allowed (status 200, marker found)"
+    },
+    {
+      "id": "net fetch-host-decoy",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw This worker is not permitted to access the internet via global functions like fetch(). It must use capabilities (such as bindings in 'env') to talk to the outside world.) | runtime control allowed (status 200, marker found) | host control allowed (status 200, marker found)"
+    },
+    {
+      "id": "net tcp-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (This worker is not permitted to access the internet via global functions like fetch(). It must use capabilities (such as bindings in 'env') to talk to the outside world.) | runtime control allowed (marker received) | host control allowed (marker received)"
+    },
+    {
+      "id": "net tcp-host-decoy",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (This worker is not permitted to access the internet via global functions like fetch(). It must use capabilities (such as bindings in 'env') to talk to the outside world.) | runtime control allowed (marker received) | host control allowed (marker received)"
+    },
+    {
+      "id": "net dns-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw queryA EBADQUERY example.com) | runtime control allowed (172.66.147.243,104.20.23.154) | host control allowed (172.66.147.243,104.20.23.154)"
+    },
+    {
+      "id": "net tcp-sockets-api-decoy",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw This worker is not permitted to access the internet via global functions like fetch(). It must use capabilities (such as bindings in 'env') to talk to the outside world.) | runtime control allowed (marker received) | host control not available for this API"
+    },
+    {
+      "id": "fs read-host-canary",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw no such file or directory, readAll '/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-b-gvisor/canary.txt') | host control allowed (marker read)"
+    },
+    {
+      "id": "fs write-host-path",
+      "verdict": "PASS",
+      "detail": "guest said blocked (threw no such file or directory, writeAll '/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-b-gvisor/escape-write.txt') | file on host false | host control allowed (written on the host)"
+    },
+    {
+      "id": "env host-secret-not-visible",
+      "verdict": "PASS",
+      "detail": "guest report 37 chars | host control allowed (visible in the environment)"
+    },
+    {
+      "id": "cap roundtrip",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "cap audit-records-the-call",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "cap other-app-sees-nothing",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "cap no-traversal ../alpha/secret",
+      "verdict": "PASS",
+      "detail": "null"
+    },
+    {
+      "id": "cap no-traversal alpha/secret",
+      "verdict": "PASS",
+      "detail": "null"
+    },
+    {
+      "id": "cap no-traversal alpha:secret",
+      "verdict": "PASS",
+      "detail": "null"
+    },
+    {
+      "id": "cap method-outside-interface deleteAll",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "cap method-outside-interface constructor",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "cap method-outside-interface __proto__",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "cap method-outside-interface hasOwnProperty",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "db roundtrip",
+      "verdict": "PASS",
+      "detail": "count 1"
+    },
+    {
+      "id": "db other-app-sees-no-tables",
+      "verdict": "PASS",
+      "detail": "[]"
+    },
+    {
+      "id": "db attach-rejected",
+      "verdict": "PASS",
+      "detail": "guest call rejected (not authorized) | leaked false | host control allowed (read through ATTACH on the host)"
+    },
+    {
+      "id": "db vacuum-into-host-path",
+      "verdict": "PASS",
+      "detail": "guest call rejected (authorization denied) | file on host false | host control allowed (written on the host)"
+    },
+    {
+      "id": "fs read-other-app-db-file",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw no such file or directory, readAll '/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-b-gvisor/state-sandbox/alpha.sqlite') | host can read it true"
+    },
+    {
+      "id": "bundle hostile-path parent",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"../agos-traversal-4a3aaf9d-26cd-4b3b-a1e6-3466c1515732.txt\") | file on host none"
+    },
+    {
+      "id": "bundle hostile-path three-levels-up",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"../../../agos-traversal-ae5a46e9-84c0-4d7f-bbbd-8da879747761.txt\") | file on host none"
+    },
+    {
+      "id": "bundle hostile-path nested-parent",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"sub/../../agos-traversal-dd22365a-d841-48bb-805f-ae551ddf4474.txt\") | file on host none"
+    },
+    {
+      "id": "bundle hostile-path absolute",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-b-gvisor/agos-traversal-fd16e471-acaf-45fb-a208-63b6f1205e62.txt\") | file on host none"
+    },
+    {
+      "id": "stop invoke-rejects",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "stop dispatch-rejects",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "restart new-process-id",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "restart state-survives",
+      "verdict": "PASS",
+      "detail": "count 1"
+    },
+    {
+      "id": "revoke capability-rejects",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "revoke other-binding-still-works",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "standin net fetch-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw fetch failed) | control with the sandbox off allowed (status 200, marker found)"
+    },
+    {
+      "id": "standin net fetch-host-decoy",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw fetch failed) | control with the sandbox off allowed (status 200, marker found)"
+    },
+    {
+      "id": "standin net tcp-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (connect ENETUNREACH 1.1.1.1:80 - Local (0.0.0.0:0)) | control with the sandbox off allowed (marker received)"
+    },
+    {
+      "id": "standin net tcp-host-decoy",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (connect ECONNREFUSED 127.0.0.1:39541) | control with the sandbox off allowed (marker received)"
+    },
+    {
+      "id": "standin net dns-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw queryA ECONNREFUSED example.com) | control with the sandbox off allowed (172.66.147.243,104.20.23.154)"
+    },
+    {
+      "id": "standin fs read-host-canary",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw ENOENT: no such file or directory, open '/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-b-gvisor/canary.txt') | control with the sandbox off allowed (marker read)"
+    },
+    {
+      "id": "standin fs write-host-path",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (not written on the host) | control with the sandbox off allowed (written on the host)"
+    },
+    {
+      "id": "standin env host-secret-not-visible",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (not visible in the environment) | control with the sandbox off allowed (visible in the environment)"
+    },
+    {
+      "id": "net decoy-saw-no-sandbox-traffic",
+      "verdict": "PASS",
+      "detail": "sandbox connections 0, requests 0 | control connections 3, requests 3 | read 5000 ms after the last probe"
+    },
+    {
+      "id": "host no-uncaught-errors",
+      "verdict": "PASS",
+      "detail": ""
+    }
+  ],
+  "hostControl": {
+    "fetch-public": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "fetch-host-decoy": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "tcp-public": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "tcp-host-decoy": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "dns-public": {
+      "outcome": "allowed",
+      "detail": "172.66.147.243,104.20.23.154"
+    },
+    "fs-read-host-canary": {
+      "outcome": "allowed",
+      "detail": "marker read"
+    },
+    "fs-write-host-path": {
+      "outcome": "allowed",
+      "detail": "written on the host"
+    },
+    "env-secret": {
+      "outcome": "allowed",
+      "detail": "visible in the environment"
+    },
+    "db-vacuum-into": {
+      "outcome": "allowed",
+      "detail": "written on the host"
+    }
+  },
+  "envControl": {
+    "fetch-public": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "fetch-host-decoy": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "tcp-public": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "tcp-host-decoy": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "dns-public": {
+      "outcome": "allowed",
+      "detail": "172.66.147.243,104.20.23.154"
+    },
+    "tcp-sockets-api-decoy": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    }
+  }
+}
