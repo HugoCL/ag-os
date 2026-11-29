@@ -231,7 +231,6 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
       let committed = false;
       const commit = (outcome: "completed" | "cancelled" | "failed" | "interrupted", text: string) => {
         if (committed) return;
-        committed = true;
         const state =
           controller.signal.reason === "interrupted"
             ? "interrupted"
@@ -239,6 +238,7 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
               ? "cancelled"
               : outcome;
         chats.finishTurn(user.orgId, chatId, turnId, state, text.length > 0 ? text : null);
+        committed = true;
       };
 
       active.set(turnId, { session, controller });
