@@ -49,6 +49,9 @@ export type AuditKind =
   | "app_session.create"
   | "app_session.end"
   | "app_access.refused"
+  | "app_access.policy"
+  | "app_access.link"
+  | "app_access.unlink"
   | "chat_share.create"
   | "chat_share.revoke";
 export type AuditEvent = {

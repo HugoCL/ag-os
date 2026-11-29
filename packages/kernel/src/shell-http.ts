@@ -3,12 +3,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type createReply, replayReply } from "@ag-os/agent";
-import { StoreInputError } from "@ag-os/protocol";
+import { type AppId, StoreInputError, sha256 } from "@ag-os/protocol";
 import { sharedChatPath } from "./chat-shares.ts";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle } from "./chat-store.ts";
 import type { createOidc } from "./oidc.ts";
 import type { appRunner } from "./server.ts";
+import { parseSourceSelection } from "./source-rows.ts";
 import type { Store } from "./store.ts";
 
 const assets = new URL("../../shell/dist/", import.meta.url);
@@ -92,7 +93,7 @@ function parseRenameBody(input: Record<string, unknown>): string | undefined {
 
 export function createShell(
   origin: string,
-  { chats, appDrafts, chatShares: shares }: Pick<Store, "chats" | "appDrafts" | "chatShares">,
+  { chats, appDrafts, appAccess, chatShares: shares }: Pick<Store, "chats" | "appDrafts" | "appAccess" | "chatShares">,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
@@ -219,6 +220,43 @@ export function createShell(
         return sendJson(response, 200, { apps: appDrafts.apps(user) });
       }
 
+      const accessMatch = path.match(
+        /^\/shell\/api\/apps\/([A-Za-z0-9-]+)\/access(?:\/(link|complete|activate|restore|unlink))?$/,
+      );
+      if (accessMatch?.[1]) {
+        const id = accessMatch[1] as AppId;
+        const action = accessMatch[2];
+        if (request.method !== (action ? "POST" : "GET")) return response.writeHead(405).end();
+        const settings = appAccess.settings(user, id);
+        if (!settings) {
+          return appDrafts.app(user, id) && !action ? response.writeHead(204).end() : response.writeHead(404).end();
+        }
+        if (!action) return sendJson(response, 200, settings);
+        const body = await readJsonObject(request);
+        if (typeof body === "number") return response.writeHead(body).end();
+        if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+        const { provider, code, binding } = body;
+        const fields = Object.keys(body).length;
+        const bound = typeof binding === "string" && /^[0-9a-f-]{36}$/.test(binding) && sha256(session + binding);
+        if (action === "link" && fields === 2 && typeof provider === "string" && bound) {
+          const location = appAccess.startLink(user, id, provider, bound);
+          return location ? sendJson(response, 200, { location }) : response.writeHead(409).end();
+        }
+        let changed: boolean;
+        if (action === "complete" && fields === 2 && typeof code === "string" && bound) {
+          changed = appAccess.completeLink(user, id, code, bound);
+        } else if (action === "activate" && fields === 1 && typeof provider === "string") {
+          changed = appAccess.changePolicy(user, id, provider);
+        } else if (action === "unlink" && fields === 1 && typeof provider === "string") {
+          changed = appAccess.unlink(user, id, provider);
+        } else if (action === "restore" && fields === 0) {
+          changed = appAccess.changePolicy(user, id, null);
+        } else {
+          return response.writeHead(400).end();
+        }
+        return changed ? response.writeHead(204).end() : response.writeHead(409).end();
+      }
+
       const draftMatch = path.match(/^\/shell\/api\/drafts\/([A-Za-z0-9-]+)\/(cancel|confirm)$/);
       if (request.method === "POST" && draftMatch?.[1]) {
         const body = await readJsonObject(request);
@@ -227,13 +265,18 @@ export function createShell(
         if (Object.keys(body).length !== 0) return response.writeHead(400).end();
         try {
           const result =
-            draftMatch[2] === "cancel" ? appDrafts.cancel(user, draftMatch[1]) : appDrafts.confirm(user, draftMatch[1]);
+            draftMatch[2] === "cancel"
+              ? appDrafts.cancel(user, draftMatch[1])
+              : appDrafts.confirm(user, draftMatch[1], sources.resolveSelection);
           if (result === "not_found") return sendJson(response, 404, { error: "Borrador no disponible." });
           if (result === "source_restricted") {
             return sendJson(response, 409, {
               code: "source_restricted",
               error: "Este chat usó fuentes externas; no se puede crear la app.",
             });
+          }
+          if (result === "source_unavailable") {
+            return sendJson(response, 409, { code: result, error: "La selección de la fuente ya no está disponible." });
           }
           if (typeof result === "object") return sendJson(response, 200, result);
           if (draftMatch[2] === "cancel" && result === "cancelled") return response.writeHead(204).end();
@@ -248,21 +291,22 @@ export function createShell(
       if (appMatch?.[1]) {
         const method = appMatch[2] ?? "view";
         if (request.method !== (method === "view" ? "GET" : "POST")) return response.writeHead(405).end();
-        const appId = appDrafts.app(user, appMatch[1]);
-        if (!appId) return sendJson(response, 404, { error: "App no disponible." });
+        const app = appDrafts.app(user, appMatch[1]);
+        if (!app) return sendJson(response, 404, { error: "App no disponible." });
+        if (appAccess.published(user.orgId, app.id)) return response.writeHead(403).end();
         let args: (string | number | boolean)[] = [];
         if (method !== "view") {
           const body = await readJsonObject(request);
           if (typeof body === "number") return response.writeHead(body).end();
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-          if (!appDrafts.app(user, appId)) return sendJson(response, 404, { error: "App no disponible." });
+          if (!appDrafts.app(user, app.id)) return sendJson(response, 404, { error: "App no disponible." });
           if (
             method === "toggle" &&
             Object.keys(body).length === 2 &&
             typeof body.index === "number" &&
             Number.isInteger(body.index) &&
             body.index >= 0 &&
-            body.index < 20 &&
+            body.index < (app.private ? 100 : 20) &&
             typeof body.done === "boolean"
           ) {
             args = [body.index, body.done];
@@ -279,9 +323,9 @@ export function createShell(
           }
         }
         try {
-          const result = await run(user, appId, method, args, true);
+          const result = await run(user, app.id, method, args, true);
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-          return sendJson(response, 200, result);
+          return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
         } catch {
           return sendJson(response, 502, { error: "La app no pudo responder." });
         }
@@ -302,7 +346,24 @@ export function createShell(
         if (!record || !sources.authorizeReferences(user, record.workspaceId)(record)) {
           return sendJson(response, 404, { error: "Fuente no disponible." });
         }
-        return sendJson(response, 200, { label: record.label, excerpt: record.excerpt });
+        return sendJson(response, 200, {
+          label: record.label,
+          excerpt: record.excerpt,
+          rows: appDraftEnabled ? record.rows?.map((text, id) => ({ id, text })) : undefined,
+        });
+      }
+
+      const sourcedDraftMatch = path.match(/^\/shell\/api\/chats\/([A-Za-z0-9-]+)\/source-drafts$/);
+      if (request.method === "POST" && sourcedDraftMatch?.[1]) {
+        if (!appDraftEnabled) return response.writeHead(404).end();
+        const body = await readJsonObject(request);
+        if (typeof body === "number") return response.writeHead(body).end();
+        if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+        const selection = parseSourceSelection(body);
+        if (!selection) return response.writeHead(400).end();
+        const draft = appDrafts.createFromSource(user, sourcedDraftMatch[1], selection, sources.resolveSelection);
+        if (!draft) return sendJson(response, 404, { error: "Fuente no disponible." });
+        return sendJson(response, 201, { draft });
       }
 
       if (request.method === "GET" && path === "/shell/api/chats") {
@@ -329,7 +390,7 @@ export function createShell(
         if (request.method === "GET") {
           const detail = chats.getChat(user, chatId);
           if (!detail) return sendJson(response, 404, { error: "Chat no disponible." });
-          const drafts = appDrafts.list(user, chatId);
+          const drafts = appDrafts.list(user, chatId, sources.resolveSelection);
           if (!detail.chat.externallySourced) return sendJson(response, 200, { ...detail, drafts });
           const authorized = sources.authorizeReferences(user, detail.chat.workspaceId);
           const references = Map.groupBy(

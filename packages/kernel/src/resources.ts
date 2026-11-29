@@ -27,7 +27,7 @@ export type ResourceType = { methods: Readonly<Record<string, ResourceMethod>> }
 const isKey = (value: JsonValue | undefined): value is string =>
   typeof value === "string" && value.length > 0 && value.isWellFormed() && Buffer.byteLength(value) <= KV_MAX_KEY_BYTES;
 
-const kv: ResourceType = {
+export const kv = {
   methods: {
     get: {
       read: true,
@@ -107,7 +107,7 @@ const kv: ResourceType = {
       },
     },
   },
-};
+} satisfies ResourceType;
 
 const sqlArgs = (args: JsonValue[]) =>
   typeof args[0] === "string" &&

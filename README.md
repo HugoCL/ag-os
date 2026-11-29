@@ -61,12 +61,13 @@ Run `pnpm --filter @ag-os/kernel start` behind a TLS reverse proxy that forwards
 | `AGOS_CONTAINER_RUNTIME` | Docker OCI runtime for container apps and the workerd boundary. Default: `runc`. |
 | `AGOS_DEV_OIDC_HTTP` | Set `1` to allow HTTP on `127.0.0.1` for test OIDC only. Do not set it in a deployment. |
 | `AGOS_APP_ROUTES` | Optional. Comma-separated `https://<app origin>=<appId>` pairs, one exact origin per published App, never the control origin. Unset means no App Gateway listener. |
+| `AGOS_APP_PROVIDERS` | Optional JSON array of approved OIDC clients for published Apps in the installation's org. Each entry has `app` (App ID), `id`, `label`, `issuer`, `clientId`, `secretRef` (an environment variable name), and optional `tokenAuthMethod` (`client_secret_basic` or `client_secret_post`). |
 | `AGOS_APP_GATEWAY_PORT` | Loopback port of the App Gateway listener. Default: `7071`. |
 | `AGOS_APP_SESSION_TTL_SECONDS` | Optional App session lifetime, from 1 to 43,200 seconds. Default: 3,600. |
 
 Visit `/auth/login` on the public kernel origin to sign in. Open `/rpc` over WebSocket from an allowed, same-site browser origin; the browser supplies the session cookie. Sign out with `POST /auth/logout` from that origin, including credentials. The API returns the caller through `whoAmI()`, and `admin()` returns the admin object or `null`.
 
-Publish an App at its own HTTPS origin with `AGOS_APP_ROUTES`, then route that host at the TLS proxy to the App Gateway port. The proxy is the only public ingress; the kernel, the gateway, and the runtime listen privately. Opening the App sends the browser through `/auth/login` on the control origin and back with a single-use handoff that creates an App session for that origin only. Only the owner of the App's workspace gets in, checked again on every request. With Caddy:
+Publish an App at its own HTTPS origin with `AGOS_APP_ROUTES`, then route that host at the TLS proxy to the App Gateway port. The proxy is the only public ingress; the kernel, the gateway, and the runtime listen privately. By default, opening the App sends the browser through `/auth/login` on the control origin and back with a single-use handoff that creates an App session for that origin only. Only the owner of the App's workspace gets in, checked again on every request. With Caddy:
 
 ```caddyfile
 agos.example.com {
@@ -78,6 +79,10 @@ notes.apps.example.com {
 ```
 
 Rate-limit `/auth/login`, `/auth/shell/login`, and `/auth/callback` at the reverse proxy by client IP. The two login routes start the same OIDC flow; Shell sign-in returns to `/shell`. Unfinished sign-ins use a short-lived encrypted cookie, not a shared server-side pool.
+
+For each alternate OIDC client, register the App's exact `https://<app origin>/.agos/oidc/callback` at the provider. Discovery, authorization, token and signing-key endpoints must use the HTTPS origin of the configured issuer. Set the client secret in the environment variable named by `secretRef`, not in the JSON. Rate-limit new sign-ins and OIDC callbacks on app origins as well.
+
+In the Shell, the owner opens **Acceso a la app**, links their account with the approved provider and activates it. When an alternate provider is unavailable, new App sign-ins are denied; Shell sign-in and the owner's **Volver al inicio de sesión principal** action still work. Removing the provider or its secret reference at the next kernel start revokes its App sessions and links but does not restore default sign-in.
 
 To enable chat at `/shell`, set these model variables on the kernel:
 

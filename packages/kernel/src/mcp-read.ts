@@ -1,4 +1,5 @@
 import { createMCPClient } from "@ai-sdk/mcp";
+import { sourceRows } from "./source-rows.ts";
 
 const deadlineMs = 5_000;
 const maxResponseBytes = 32_768;
@@ -11,7 +12,7 @@ export type ReadConnector = (input: {
   query: string;
   signal: AbortSignal;
   allowed: () => boolean;
-}) => Promise<string>;
+}) => Promise<{ excerpt: string; rows?: string[] }>;
 
 export const readConnector: ReadConnector = async ({ endpoint, credential, method, query, signal, allowed }) => {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)]);
@@ -73,7 +74,8 @@ export const readConnector: ReadConnector = async ({ endpoint, credential, metho
     ) {
       throw new Error("Resultado no válido.");
     }
-    return excerpt;
+    const rows = sourceRows(result.structuredContent, credential);
+    return rows ? { excerpt, rows } : { excerpt };
   } finally {
     await client.close();
   }

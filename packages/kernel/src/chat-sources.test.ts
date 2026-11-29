@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createChatSources, parseSourceIds, sourcePolicy } from "./chat-sources.ts";
 import { readConnector } from "./mcp-read.ts";
+import { parseSourceSelection } from "./source-rows.ts";
 import { Store } from "./store.ts";
 
 test("source selections only accept up to two distinct IDs; policy requires exact HTTPS endpoints", (t) => {
@@ -95,7 +97,7 @@ test("configured reads require both grants and an active selection; provenance s
     assert.equal(method, "read_inventory");
     calls++;
     if (revokeWhileReading && endpoint === south.endpoint) policy(true);
-    return endpoint === north.endpoint ? "18 cajas" : "25 cajas";
+    return { excerpt: endpoint === north.endpoint ? "18 cajas" : "25 cajas" };
   });
   assert.deepEqual(sources.list(owner, workspace.id), [
     { id: "north", label: "Norte" },
@@ -218,8 +220,18 @@ test("MCP transport only calls the configured read and bounds or rejects bad rem
       signal: controller.signal,
       allowed: () => true,
     });
-  assert.equal(await read(), "18 cajas");
+  assert.equal((await read()).excerpt, "18 cajas");
   assert.deepEqual(posted, [{ name: "read_inventory", arguments: { query: "cajas" } }]);
+  const structured = {
+    content: [{ type: "text", text: "18 cajas" }],
+    structuredContent: { rows: ["  Caja 1  ", "Caja 2"], metadata: credential },
+  };
+  result = structured;
+  assert.deepEqual(await read(), { excerpt: "18 cajas", rows: ["  Caja 1  ", "Caja 2"] });
+  for (const rows of [[credential], [""], ["a".repeat(121)], ["a\n"], Array(101).fill("Caja")]) {
+    structured.structuredContent.rows = rows;
+    assert.deepEqual(await read(), { excerpt: "18 cajas" });
+  }
   for (result of [
     { isError: true, content: [{ type: "text", text: "remote error" }] },
     { content: [{ type: "text", text: credential }] },
@@ -237,4 +249,145 @@ test("MCP transport only calls the configured read and bounds or rejects bad rem
   await atTool.promise;
   controller.abort();
   await rejected;
+});
+
+test("only selected rows from the owner's completed cited result seed a permanently private app", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-source-draft-test-"));
+  const file = join(dir, "control.sqlite");
+  const policyFile = join(dir, "sources.json");
+  let store = new Store(file);
+  t.after(async () => {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const org = store.createOrg();
+  const issuer = "https://issuer.example";
+  const signIn = (subject: string) => {
+    const session = store.identity.signIn(
+      org,
+      issuer,
+      subject,
+      `${subject}@example.test`,
+      "member",
+      Date.now() + 60_000,
+    );
+    const user = store.identity.authenticate(org, issuer, "session", session);
+    assert.ok(user);
+    return user;
+  };
+  const owner = signIn("owner");
+  const neighbor = signIn("neighbor");
+  const chat = store.chats.createChat(owner, {});
+  assert.ok(chat);
+  const otherChat = store.chats.createChat(owner, { workspaceId: chat.workspaceId });
+  assert.ok(otherChat);
+  const connector = {
+    id: "inventory",
+    label: "Inventario",
+    endpoint: "https://inventory.example/mcp",
+    method: "lookup",
+    credentialEnv: "AGOS_MCP_CREDENTIAL_TEST",
+    grants: [{ orgId: org, workspaceId: chat.workspaceId, userId: owner.id }],
+  };
+  const grant = (disabled = false) => writeFileSync(policyFile, JSON.stringify([{ ...connector, disabled }]));
+  grant();
+  const policy = sourcePolicy({ AGOS_MCP_POLICY_FILE: policyFile, AGOS_MCP_CREDENTIAL_TEST: "fixture-token" });
+  const rows = Array.from({ length: 100 }, (_, i) => `Caja de prueba ${i}`);
+  let sources = createChatSources(store.chats, policy, async () => ({ excerpt: "Inventario", rows }));
+  const turn = store.chats.beginTurn(owner, chat.id, "inventory-request", "Consulta", ["inventory"]);
+  assert.equal(turn.status, "started");
+  const [read] = await sources.readTurn(
+    owner,
+    chat,
+    turn.turn.id,
+    ["inventory"],
+    "Consulta",
+    new AbortController().signal,
+    () => true,
+  );
+  assert.ok(read && "reference" in read);
+  assert.deepEqual(Object.keys(read).sort(), ["excerpt", "reference"]);
+  const resultId = read.reference.id;
+  const input = { resultId, rowIds: [99, 1] };
+  const selection = parseSourceSelection(input);
+  assert.ok(selection);
+  const create = (selected = selection, user = owner, chatId = chat.id) =>
+    store.appDrafts.createFromSource(user, chatId, selected, sources.resolveSelection);
+  assert.equal(create(), undefined, "a streaming turn is not eligible");
+  assert.ok(store.chats.finishTurn(org, chat.id, turn.turn.id, "completed", "Inventario disponible."));
+  const record = store.chats.sourceExcerpt(owner, resultId);
+  assert.ok(record);
+  for (const badRows of [[], [1, 1], [-1], [100], [1.5], ["1"], Array(101).fill(1)]) {
+    assert.equal(parseSourceSelection({ resultId, rowIds: badRows }), undefined);
+  }
+  assert.equal(parseSourceSelection({ ...input, rows: ["Inventada"] }), undefined);
+  assert.equal(create({ ...selection, resultId: "00000000-0000-0000-0000-000000000000" }), undefined);
+  assert.equal(create(selection, neighbor), undefined);
+  assert.equal(create(selection, owner, otherChat.id), undefined);
+  assert.deepEqual(store.appDrafts.list(owner, chat.id, sources.resolveSelection), []);
+  const draft = create();
+  assert.ok(draft);
+  assert.deepEqual(draft.spec.items, [rows[1], rows[99]]);
+  assert.deepEqual(store.appDrafts.apps(owner), []);
+  grant(true);
+  assert.equal(create(), undefined);
+  assert.equal(store.appDrafts.confirm(owner, draft.id, sources.resolveSelection), "source_unavailable");
+  assert.deepEqual(store.appDrafts.list(owner, chat.id, sources.resolveSelection)[0]?.spec.items, []);
+  using db = new DatabaseSync(file, { readOnly: true });
+  for (const table of ["bundle", "resource", "kv_entry", "app"]) {
+    assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count, 0);
+  }
+
+  grant();
+  await store.close();
+  store = new Store(file);
+  sources = createChatSources(store.chats, policy);
+  assert.deepEqual(store.appDrafts.list(owner, chat.id, sources.resolveSelection)[0], draft);
+  assert.equal(store.appDrafts.confirm(neighbor, draft.id, sources.resolveSelection), "not_found");
+  {
+    using fault = new DatabaseSync(file);
+    fault.exec(`CREATE TRIGGER reject_seed BEFORE INSERT ON kv_entry BEGIN SELECT RAISE(ABORT, 'fixture retry'); END`);
+    assert.throws(() => store.appDrafts.confirm(owner, draft.id, sources.resolveSelection), /fixture retry/);
+    assert.deepEqual(store.appDrafts.apps(owner), []);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM bundle").get()?.count, 0);
+    fault.exec("DROP TRIGGER reject_seed");
+  }
+  const confirmed = store.appDrafts.confirm(owner, draft.id, sources.resolveSelection);
+  assert.ok(typeof confirmed === "object");
+  const { appId } = confirmed;
+  const saved = db.prepare("SELECT value FROM kv_entry WHERE key = 'items'").get();
+  assert.deepEqual(
+    JSON.parse(saved?.value as string),
+    [rows[1], rows[99]].map((text) => ({ text, done: false })),
+  );
+  const contents = db.prepare("SELECT bytes FROM blob").get()?.bytes;
+  assert.doesNotMatch(Buffer.from(contents as Uint8Array).toString(), /Caja de prueba|Inventario/);
+  assert.deepEqual(
+    db
+      .prepare("SELECT binding, methods FROM capability_grant")
+      .all()
+      .map((row) => ({ ...row })),
+    [{ binding: "ITEMS", methods: '["get","put"]' }],
+  );
+  assert.equal(store.chats.deleteChat(owner, chat.id), "deleted");
+  grant(true);
+  await store.close();
+  store = new Store(file);
+  sources = createChatSources(store.chats, policy);
+  assert.equal(store.chats.sourceExcerpt(owner, resultId), undefined);
+  assert.deepEqual(store.appDrafts.confirm(owner, draft.id, sources.resolveSelection), confirmed);
+  assert.deepEqual(db.prepare("SELECT value FROM kv_entry WHERE key = 'items'").all(), [saved]);
+  const provenance = db.prepare("SELECT source_seed FROM app_draft WHERE app_id = ?").get(appId);
+  assert.deepEqual(JSON.parse(provenance?.source_seed as string), {
+    ...selection,
+    sourceId: "inventory",
+    sourceKey: record.sourceKey,
+    turnId: turn.turn.id,
+  });
+  assert.deepEqual(store.appDrafts.apps(owner), [{ id: appId, name: draft.spec.title, private: true }]);
+  assert.equal(store.appDrafts.app(neighbor, appId), undefined);
+  assert.throws(
+    () => store.appAccess.publish(org, new Map([["https://inventario.apps.localhost", appId]])),
+    /app privada/,
+  );
 });

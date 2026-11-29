@@ -40,7 +40,7 @@ import { ChatStore } from "./chat-store.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
-import { type ResourceMethod, resourceType } from "./resources.ts";
+import { kv, type ResourceMethod, resourceType } from "./resources.ts";
 import { type SqlMode, SqlPool } from "./sqlite.ts";
 
 const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -135,12 +135,18 @@ export class Store {
     this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
     this.chatShares = new ChatShares(this.#db, this.chats, this.#audit);
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
-    this.appDrafts = new AppDrafts(this.#db, (user, workspaceId, spec) => {
-      const { entry, files } = compileChecklist(spec);
+    this.appDrafts = new AppDrafts(this.#db, (user, workspaceId, spec, seed) => {
+      const { entry, files } = compileChecklist(spec, seed !== undefined);
       const bundle = this.uploadBundle(user, entry, files, workspaceId);
       const app = this.createApp(user, spec.title, workspaceId, bundle.id, "container");
       const resource = this.createResource(user, workspaceId, "kv");
       this.createGrant(user, app.id, resource.id, "ITEMS", ["get", "put"]);
+      if (seed) {
+        kv.methods.put.run(this.#db, { org: user.orgId, id: resource.id }, [
+          "items",
+          seed.map((text) => ({ text, done: false })),
+        ]);
+      }
       return app.id;
     });
     try {

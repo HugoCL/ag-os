@@ -16,8 +16,11 @@ export async function startIssuer(clientAuth: "client_secret_basic" | "client_se
   const codes = new Map<string, URLSearchParams>();
   let fault: BadClaim | undefined;
   let defaultEmail = "member@example.test";
+  let defaultSubject: string | undefined;
+  let requests = 0;
   let issuer = "";
   const server = createServer(async (request, response) => {
+    requests++;
     try {
       const url = new URL(request.url ?? "", issuer);
       const json = (payload: unknown) =>
@@ -84,7 +87,7 @@ export async function startIssuer(clientAuth: "client_secret_basic" | "client_se
             .setProtectedHeader({ alg: "RS256", kid: "test" })
             .setIssuer(fault === "issuer" ? "https://wrong.example.test" : issuer)
             .setAudience(fault === "audience" ? "wrong" : clientId)
-            .setSubject(email)
+            .setSubject(auth.get("test_subject") ?? defaultSubject ?? email)
             .setIssuedAt(fault === "expiration" ? Math.floor(Date.now() / 1000) - 7200 : undefined)
             .setExpirationTime(fault === "expiration" ? "-1h" : "5m")
             .sign(fault === "signature" ? otherKey.privateKey : key.privateKey);
@@ -101,12 +104,14 @@ export async function startIssuer(clientAuth: "client_secret_basic" | "client_se
   issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {
     issuer,
+    requests: () => requests,
     fault: (value: BadClaim | undefined) => {
       fault = value;
     },
     /** Who a browser without `test_email` signs in as. */
-    signInAs: (email: string) => {
+    signInAs: (email: string, subject?: string) => {
       defaultEmail = email;
+      defaultSubject = subject;
     },
     close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
   };

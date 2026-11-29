@@ -3,15 +3,22 @@ import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { UiSurface } from "./ui-surface";
 
-export type AppSummary = { id: string; name: string };
+export type AppSummary = { id: string; name: string; private?: true };
 export type AppDraft = {
   id: string;
   state: "previewed" | "cancelled" | "confirmed";
   spec: AppSpec;
   appId: string | null;
+  sourced?: true;
 };
 
-type Checklist = { title: string; items: { text: string; done: boolean }[] };
+type Checklist = { title: string; items: { text: string; done: boolean }[]; private?: true };
+type AppAccess = {
+  origin: string;
+  alternate: boolean;
+  active: string | null;
+  providers: { id: string; label: string; linked: boolean }[];
+};
 
 function checklist(title: string, items: string[]): UiSurfaceV1 {
   return { version: 1, blocks: [{ kind: "checklist", title, items }] };
@@ -39,7 +46,7 @@ export function AppDraftPanel({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmationRefused, setConfirmationRefused] = useState(false);
-  const blocked = externallySourced || confirmationRefused;
+  const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
     setPending(true);
@@ -48,7 +55,7 @@ export function AppDraftPanel({
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
       if (action === "confirm" && response.status === 409) {
         const refusal = (await response.json()) as { code?: string };
-        if (refusal.code === "source_restricted") {
+        if (refusal.code === "source_restricted" || refusal.code === "source_unavailable") {
           setConfirmationRefused(true);
           return;
         }
@@ -72,11 +79,20 @@ export function AppDraftPanel({
         App en borrador
       </h2>
       <p className="muted" role="status">
-        {blocked
-          ? "Este chat usó fuentes externas; no se puede crear la app."
-          : "Revisa la lista antes de crear la app."}
+        {draft.sourced
+          ? blocked
+            ? "La selección de la fuente ya no está disponible."
+            : "Solo estas filas se copiarán a tu app privada."
+          : blocked
+            ? "Este chat usó fuentes externas; no se puede crear la app."
+            : "Revisa la lista antes de crear la app."}
       </p>
-      <UiSurface surface={checklist(draft.spec.title, draft.spec.items)} />
+      {!(draft.sourced && blocked) && (
+        <UiSurface
+          surface={checklist(draft.spec.title, draft.spec.items)}
+          checklistItem={(text) => (draft.sourced ? <span className="source-excerpt">{text}</span> : text)}
+        />
+      )}
       <div className="app-actions">
         {!blocked && (
           <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
@@ -103,6 +119,7 @@ export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() 
           {apps.map((app) => (
             <li key={app.id}>
               <a href={`/shell/apps/${app.id}`}>{app.name}</a>
+              {app.private && <span className="muted"> · Privada</span>}
             </li>
           ))}
         </ul>
@@ -118,18 +135,28 @@ export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() 
 
 export function RunningApp({ id }: { id: string }) {
   const [view, setView] = useState<Checklist>();
+  const [access, setAccess] = useState<AppAccess>();
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
   const path = `/shell/api/apps/${id}`;
+  const limit = view?.private ? 100 : 20;
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetch(path, { signal: controller.signal })
+    void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
-        if (response.status === 404) setError("App no disponible. No tienes permiso para verla o ya no existe.");
-        else if (!response.ok) setError("No se pudo abrir la app.");
-        else setView(await response.json());
+        if (response.status === 404) {
+          setError("App no disponible. No tienes permiso para verla o ya no existe.");
+        } else if (response.status === 204) {
+          const preview = await fetch(path, { signal: controller.signal });
+          if (!preview.ok) throw new Error();
+          setView(await preview.json());
+        } else if (response.ok) {
+          setAccess(await response.json());
+        } else {
+          throw new Error();
+        }
       })
       .catch(() => {
         if (!controller.signal.aborted) setError("No se pudo abrir la app.");
@@ -156,8 +183,10 @@ export function RunningApp({ id }: { id: string }) {
     <section className="app-view" aria-labelledby="app-heading">
       <a href="/shell/apps">Volver a tus apps</a>
       <h1 id="app-heading">{view?.title ?? "App"}</h1>
+      {view?.private && <p className="muted">App privada</p>}
       {error && <p role="alert">{error}</p>}
-      {!view && !error && <p role="status">Cargando app…</p>}
+      {!view && !access && !error && <p role="status">Cargando app…</p>}
+      {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (
         <>
           <UiSurface
@@ -173,11 +202,11 @@ export function RunningApp({ id }: { id: string }) {
                   disabled={pending}
                   onChange={(event) => void mutate("toggle", { index, done: event.target.checked })}
                 />
-                {label}
+                {view.private ? <span className="source-excerpt">{label}</span> : label}
               </label>
             )}
           />
-          {view.items.length < 20 ? (
+          {view.items.length < limit ? (
             <form
               className="app-actions"
               onSubmit={(event) => {
@@ -197,10 +226,141 @@ export function RunningApp({ id }: { id: string }) {
               </button>
             </form>
           ) : (
-            <p className="muted">La lista llegó al límite de 20 tareas.</p>
+            <p className="muted">La lista llegó al límite de {limit} tareas.</p>
           )}
         </>
       )}
+    </section>
+  );
+}
+
+function AccessPanel({
+  path,
+  access,
+  onChange,
+}: {
+  path: string;
+  access: AppAccess;
+  onChange: (access: AppAccess) => void;
+}) {
+  const [selected, setSelected] = useState(access.active ?? access.providers[0]?.id ?? "");
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const provider = access.providers.find(({ id }) => id === selected);
+  const browserKey = `agos-link:${path}`;
+  const refresh = async () => {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error();
+    onChange(await response.json());
+  };
+
+  useEffect(() => {
+    const code = new URLSearchParams(window.location.hash.slice(1)).get("link");
+    if (!code) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    const [providerId, binding] = (sessionStorage.getItem(browserKey) ?? "").split(":");
+    sessionStorage.removeItem(browserKey);
+    setPending(true);
+    void post(`${path}/complete`, { code, binding })
+      .then(async (response) => {
+        if (!response.ok) throw new Error();
+        const latest = await fetch(path);
+        if (!latest.ok) throw new Error();
+        const settings = (await latest.json()) as AppAccess;
+        onChange(settings);
+        setSelected(
+          settings.providers.find(({ id, linked }) => id === providerId && linked)?.id ??
+            settings.active ??
+            settings.providers[0]?.id ??
+            "",
+        );
+        setNotice("Cuenta vinculada.");
+      })
+      .catch(() => setError("No se pudo confirmar la cuenta vinculada. Vuelve a iniciar la vinculación."))
+      .finally(() => setPending(false));
+  }, [browserKey, onChange, path]);
+
+  async function update(action: "link" | "activate" | "restore" | "unlink") {
+    setPending(true);
+    setError("");
+    setNotice("");
+    try {
+      const body: Record<string, unknown> = action === "restore" ? {} : { provider: selected };
+      if (action === "link") {
+        const binding = crypto.randomUUID();
+        sessionStorage.setItem(browserKey, `${selected}:${binding}`);
+        body.binding = binding;
+      }
+      const response = await post(`${path}/${action}`, body);
+      if (!response.ok) throw new Error();
+      if (action === "link") {
+        window.location.assign((await response.json()).location);
+        return;
+      }
+      await refresh();
+      setNotice(action === "unlink" ? "Cuenta desvinculada." : "Inicio de sesión actualizado.");
+    } catch {
+      setError("No se pudo actualizar el acceso a la app.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section aria-labelledby="app-access-heading">
+      <h2 id="app-access-heading">Acceso a la app</h2>
+      <a href={access.origin}>Abrir app</a>
+      <p>
+        Inicio de sesión:{" "}
+        {access.alternate
+          ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
+          : "Principal"}
+        .
+      </p>
+      {access.providers.length === 0 ? (
+        <p className="muted">No hay proveedores alternativos para esta app.</p>
+      ) : (
+        <>
+          <label>
+            Proveedor
+            <select value={selected} disabled={pending} onChange={(event) => setSelected(event.target.value)}>
+              {access.providers.map(({ id, label, linked }) => (
+                <option key={id} value={id}>
+                  {label}
+                  {linked ? " (vinculado)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="app-actions">
+            <button
+              type="button"
+              disabled={pending || !provider || provider.linked}
+              onClick={() => void update("link")}
+            >
+              Vincular cuenta
+            </button>
+            <button
+              type="button"
+              disabled={pending || !provider?.linked || access.active === selected}
+              onClick={() => void update("activate")}
+            >
+              Activar
+            </button>
+            <button type="button" disabled={pending || !provider?.linked} onClick={() => void update("unlink")}>
+              Desvincular
+            </button>
+          </div>
+        </>
+      )}
+      {access.alternate && (
+        <button type="button" disabled={pending} onClick={() => void update("restore")}>
+          Volver al inicio de sesión principal
+        </button>
+      )}
+      {notice && <p role="status">{notice}</p>}
+      {error && <p role="alert">{error}</p>}
     </section>
   );
 }

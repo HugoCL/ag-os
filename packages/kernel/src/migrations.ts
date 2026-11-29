@@ -346,6 +346,48 @@ const migrations = [
   `);
   },
   `
+    ALTER TABLE chat_source_result ADD COLUMN rows TEXT CHECK (json_valid(rows));
+    ALTER TABLE app_draft ADD COLUMN source_seed TEXT CHECK (json_valid(source_seed));
+  `,
+  `
+    CREATE TABLE app_access_policy (
+      org_id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      provider TEXT,
+      version INTEGER NOT NULL,
+      PRIMARY KEY (org_id, app_id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+    CREATE TABLE app_identity_link (
+      org_id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      PRIMARY KEY (org_id, app_id, provider, issuer, subject),
+      UNIQUE (org_id, app_id, provider, user_id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE TABLE app_link_attempt (
+      hash TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      publication_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      binding TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      issuer TEXT,
+      subject TEXT,
+      FOREIGN KEY (org_id, publication_id) REFERENCES app_publication(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    ALTER TABLE app_session ADD COLUMN provider TEXT;
+    ALTER TABLE app_session ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+  `,
+  `
     CREATE TABLE chat_share (
       org_id TEXT NOT NULL,
       id TEXT NOT NULL,
