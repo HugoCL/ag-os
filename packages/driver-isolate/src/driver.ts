@@ -655,13 +655,9 @@ class WorkspaceBox {
           if (!entry.alive) throw NOT_RUNNING();
           throw error;
         }
+        let result: CallResult;
         try {
-          const result = await channel.invoke(spec.processId, method, args, spec.limits.invokeMs);
-          if (result.status === "done") return result.value;
-          throw new GuestError(
-            result.status === "error" ? result.code : "app_error",
-            result.status === "error" ? result.message : "La app falló.",
-          );
+          result = await channel.invoke(spec.processId, method, args, spec.limits.invokeMs);
         } catch (error) {
           if (error instanceof GuestError && error.code === "timeout") {
             // workerd cannot cancel a single dynamic worker; restart the workspace container to end a busy loop.
@@ -671,6 +667,11 @@ class WorkspaceBox {
           }
           throw error;
         }
+        if (result.status === "done") return result.value;
+        throw new GuestError(
+          result.status === "error" ? result.code : "app_error",
+          result.status === "error" ? result.message : "La app falló.",
+        );
       },
       async stop(): Promise<void> {
         if (!entry.alive) {
