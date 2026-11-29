@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { MAX_BUNDLE_BYTES, MAX_FILE_BYTES } from "../../protocol/src/bundle.ts";
+import { policyBounds } from "./policy.ts";
 import { Store } from "./store.ts";
 
 function fixture(t: { after(fn: () => void): void }) {
@@ -20,6 +21,18 @@ function fixture(t: { after(fn: () => void): void }) {
 const bytes = Uint8Array.of(0, 255);
 const file = { path: "main.js", bytes };
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+
+test("the environment and admins cannot set memory below Docker's 6 MiB minimum", (t) => {
+  const { store, org } = fixture(t);
+  const minimum = 6 * 1024 * 1024;
+  assert.throws(
+    () => policyBounds({ AGOS_MAX_PROCESS_MEMORY_BYTES: String(minimum - 1) }),
+    /MEMORY_BYTES no es válido/,
+  );
+  assert.equal(policyBounds({ AGOS_MAX_PROCESS_MEMORY_BYTES: String(minimum) }).maximum.memoryBytes, minimum);
+  assert.throws(() => store.setLimit(org, "memoryBytes", minimum - 1), /fuera de los límites/);
+  assert.deepEqual(store.setLimit(org, "memoryBytes", minimum), { name: "memoryBytes", value: minimum });
+});
 
 test("verifies intact and rehashed chains, but rejects a cut or replaced checkpoint", (t) => {
   const { store, org, path } = fixture(t);

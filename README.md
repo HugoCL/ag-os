@@ -67,6 +67,8 @@ Use `pnpm agos --help` for the admin, observations, and audit commands. Limits a
 | `workspaceProcesses` | `AGOS_MAX_WORKSPACE_PROCESSES` | 20 |
 | `workspaceBundleBytes` | `AGOS_MAX_WORKSPACE_BUNDLE_BYTES` | 200 MiB |
 
+Process memory has a 6 MiB minimum imposed by Docker.
+
 The audit log keeps 90 days by default. `AGOS_MIN_AUDIT_RETENTION_DAYS` sets the shortest allowed retention (30 days by default). The kernel prunes at startup and once a day; `pnpm agos audit prune` applies the current policy now.
 
 Observations expire with their audit events. `pnpm agos observations list` prints the oldest 100 retained observations. Use `--after <sequence>` with the last sequence on the page to continue and `--limit <count>` to request up to 1,000 observations.

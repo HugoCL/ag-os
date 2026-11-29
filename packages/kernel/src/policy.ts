@@ -22,7 +22,18 @@ const envNames: Record<Limit, string> = {
   workspaceBundleBytes: "AGOS_MAX_WORKSPACE_BUNDLE_BYTES",
 };
 
-const minimum = (key: Limit) => (key === "cpus" ? 0.01 : key === "frameBytes" ? 256 : 1);
+const minimum = (key: Limit) => {
+  switch (key) {
+    case "memoryBytes":
+      return 6 * 1024 * 1024;
+    case "cpus":
+      return 0.01;
+    case "frameBytes":
+      return 256;
+    default:
+      return 1;
+  }
+};
 const valid = (key: Limit, value: number) =>
   Number.isFinite(value) && (key === "cpus" || Number.isSafeInteger(value)) && value >= minimum(key);
 
