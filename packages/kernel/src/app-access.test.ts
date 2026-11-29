@@ -5,6 +5,7 @@ import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { AppId, JsonValue } from "@ag-os/protocol";
 import { createAppGateway } from "./app-gateway.ts";
@@ -16,7 +17,8 @@ const NEW = "https://new-issuer.test";
 function fixture(t: TestContext, origin: string) {
   const dir = mkdtempSync(join(homedir(), ".agos-app-access-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(join(dir, "control.sqlite"));
+  const file = join(dir, "control.sqlite");
+  const store = new Store(file);
   const org = store.createOrg();
   const value = store.identity.signIn(org, OLD, "owner", "owner@example.test", "member", Date.now() + 3_600_000);
   const owner = store.identity.authenticate(org, OLD, "session", value);
@@ -34,7 +36,7 @@ function fixture(t: TestContext, origin: string) {
     assert.equal(typeof redeemed, "object");
     return (redeemed as { value: string }).value;
   };
-  return { store, org, routes, session };
+  return { file, store, org, routes, session };
 }
 
 test("an App session from a provider the kernel no longer trusts stops opening the App", (t) => {
@@ -54,7 +56,7 @@ test("a write whose App session ends while its body is still arriving never reac
   t.after(() => server.close());
   const port = (server.address() as AddressInfo).port;
   const origin = `http://notes.apps.localhost:${port}`;
-  const { store, routes, session } = fixture(t, origin);
+  const { file, store, routes, session } = fixture(t, origin);
   const calls: string[] = [];
   const gateway = createAppGateway({
     access: store.appAccess,
@@ -90,6 +92,10 @@ test("a write whose App session ends while its body is still arriving never reac
   };
   assert.equal(await add(session("a"), false), 200, "control: the same write without revocation runs");
   assert.deepEqual(calls, ["add"]);
+  const refusals = () =>
+    new DatabaseSync(file).prepare("SELECT count(*) AS n FROM audit_event WHERE kind = 'app_access.refused'").get()?.n;
+  assert.equal(refusals(), 0);
   assert.equal(await add(session("b"), true), 401);
   assert.deepEqual(calls, ["add"]);
+  assert.equal(refusals(), 1);
 });

@@ -190,8 +190,8 @@ export function createAppGateway(options: {
     const args = operation.args(writing ? await readJson(request) : null);
     if (!args) return response.writeHead(400).end();
     const current = writing ? access.authorize(origin, value) : grant;
-    if (current === "invalid") return response.writeHead(401).end();
-    if (current === "not_owner") return response.writeHead(403).end();
+    if (current === "invalid") return refuse(401, "session");
+    if (current === "not_owner") return refuse(403, "not_owner");
     let result: JsonValue;
     try {
       result = await run(current, url.pathname.slice("/.agos/api/".length), args);
