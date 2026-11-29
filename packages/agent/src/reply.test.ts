@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { test } from "node:test";
-import { modelConfig, replayReply } from "./reply.ts";
+import { createReply, modelConfig, replayReply } from "./reply.ts";
 
 function configure(endpoint: string) {
   return modelConfig({ AGOS_MODEL_ENDPOINT: endpoint, AGOS_MODEL_NAME: "test-model" });
@@ -32,7 +33,6 @@ test("rejects model endpoint queries and fragments even when empty", () => {
     assert.throws(() => configure(`https://models.example.test/v1${delimiter}`), /consulta ni fragmento/);
   }
 });
-
 test("replayReply emits a UI message stream with the saved text without calling a model", async () => {
   const response = replayReply("Respuesta guardada.");
   assert.equal(response.status, 200);
@@ -40,4 +40,29 @@ test("replayReply emits a UI message stream with the saved text without calling 
   const body = await response.text();
   assert.match(body, /"delta":"Respuesta guardada\."/);
   assert.match(body, /data: \[DONE\]/);
+});
+
+test("streams plain text from a model that rejects tool parameters when tools are not configured", async (t) => {
+  let body = "";
+  const server = createServer(async (request, response) => {
+    for await (const chunk of request) body += chunk;
+    if (Object.hasOwn(JSON.parse(body), "tools")) return response.writeHead(400).end();
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      'data: {"choices":[{"index":0,"delta":{"content":"Hola"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const config = configure(`http://127.0.0.1:${address.port}/v1`);
+  assert.ok(config);
+  const { response } = createReply(config)([{ role: "user", content: "Hola" }], AbortSignal.timeout(5000));
+  const events = await response.text();
+  assert.equal(Object.hasOwn(JSON.parse(body), "tools"), false);
+  assert.match(events, /"type":"text-delta".*"delta":"Hola"/);
 });

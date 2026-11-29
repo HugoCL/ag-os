@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "name": "Andes",
+  "fonts": {
+    "body": ["ui-rounded", "Avenir Next", "Segoe UI", "system-ui", "sans-serif"],
+    "heading": ["ui-serif", "Georgia", "serif"]
+  },
+  "scale": 1.0625,
+  "radius": 0.25,
+  "colors": {
+    "light": {
+      "background": "#f6f4ef",
+      "foreground": "#1f2a27",
+      "card": "#ffffff",
+      "mutedForeground": "#4f5b57",
+      "secondary": "#dcefe9",
+      "border": "#9aa8a2",
+      "primary": "#0f6b5f",
+      "primaryForeground": "#ffffff",
+      "ring": "#0f766e"
+    },
+    "dark": {
+      "background": "#111a18",
+      "foreground": "#ecf3f0",
+      "card": "#1b2623",
+      "mutedForeground": "#a9bab4",
+      "secondary": "#24423b",
+      "border": "#5f7871",
+      "primary": "#5fd4bd",
+      "primaryForeground": "#062520",
+      "ring": "#6ee7cf"
+    }
+  }
+}

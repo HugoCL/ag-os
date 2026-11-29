@@ -1,8 +1,12 @@
+import { defaultPreset, presets } from "virtual:ag-os-theme";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Message, MessageContent } from "./message";
+import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
+import { UiSurfacePart } from "./ui-surface-part";
+import "virtual:ag-os-theme.css";
 import "./theme.css";
 
 const loginPath = "/auth/shell/login";
@@ -292,6 +296,10 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
                   <MessageContent>
                     {text || (state && state !== "completed" ? "Sin respuesta completa." : "")}
                   </MessageContent>
+                  {message.role === "assistant" &&
+                    message.parts.map((part) =>
+                      part.type === "tool-displayUi" ? <UiSurfacePart key={part.toolCallId} part={part} /> : null,
+                    )}
                 </Message>
               );
             })}
@@ -337,7 +345,76 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   );
 }
 
+const modeLabels: Record<ThemeMode, string> = { light: "Claro", dark: "Oscuro", system: "Sistema" };
+
+function Settings({
+  ref,
+  theme,
+  onChange,
+}: {
+  ref: Ref<HTMLDialogElement>;
+  theme: ThemeSelection;
+  onChange: (theme: ThemeSelection) => void;
+}) {
+  return (
+    <dialog ref={ref} className="settings" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">Configuración</h2>
+      <fieldset>
+        <legend>Tema</legend>
+        {presets.map(({ id, name, logo }) => (
+          <label key={id} className="choice">
+            <input
+              type="radio"
+              name="preset"
+              checked={theme.preset === id}
+              onChange={() => onChange({ ...theme, preset: id })}
+            />
+            <img src={logo} alt="" width="24" height="24" />
+            {name}
+          </label>
+        ))}
+      </fieldset>
+      <fieldset>
+        <legend>Apariencia</legend>
+        {themeModes.map((mode) => (
+          <label key={mode} className="choice">
+            <input
+              type="radio"
+              name="mode"
+              checked={theme.mode === mode}
+              onChange={() => onChange({ ...theme, mode })}
+            />
+            {modeLabels[mode]}
+          </label>
+        ))}
+      </fieldset>
+      <form method="dialog">
+        <button className="primary" type="submit">
+          Listo
+        </button>
+      </form>
+    </dialog>
+  );
+}
+
 function Shell() {
+  const settings = useRef<HTMLDialogElement>(null);
+  const [theme, setTheme] = useState(() =>
+    restoreTheme(
+      () => localStorage.getItem(themeStorageKey),
+      document.documentElement,
+      presets.map(({ id }) => id),
+      defaultPreset,
+    ),
+  );
+  const brand = presets.find(({ id }) => id === theme.preset) ?? presets[0];
+  useEffect(() => {
+    document.title = `Chat · ${brand.name}`;
+  }, [brand.name]);
+  function changeTheme(next: ThemeSelection) {
+    setTheme(next);
+    saveTheme(next, (value) => localStorage.setItem(themeStorageKey, value), document.documentElement);
+  }
   const [session, setSession] = useState<"loading" | "signed-in" | "signed-out" | "error">("loading");
   const [logoutError, setLogoutError] = useState(false);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -418,15 +495,28 @@ function Shell() {
             </button>
           )}
           <span className="brand">
-            <span aria-hidden="true">✦</span> ag-os
+            <img src={brand.logo} alt="" width="32" height="32" />
+            {brand.name}
           </span>
         </div>
-        {session === "signed-in" && (
-          <button type="button" onClick={() => void signOut()}>
-            Cerrar sesión
+        <div className="header-actions">
+          <button
+            type="button"
+            onClick={() => {
+              settings.current?.showModal();
+              settings.current?.querySelector<HTMLInputElement>("input:checked")?.focus();
+            }}
+          >
+            Configuración
           </button>
-        )}
+          {session === "signed-in" && (
+            <button type="button" onClick={() => void signOut()}>
+              Cerrar sesión
+            </button>
+          )}
+        </div>
       </header>
+      <Settings ref={settings} theme={theme} onChange={changeTheme} />
       {session === "signed-in" ? (
         <div className="workspace-shell">
           <aside id="chat-rail" className={`rail ${railOpen ? "is-open" : ""}`} aria-label="Navegación">
