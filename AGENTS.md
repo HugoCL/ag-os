@@ -6,7 +6,7 @@ The product code lives in `packages/`. The repository also holds the architectur
 
 ## Start here
 
-1. Find the feature directory under `.scratch/` that still has open tickets. Every ticket in `.scratch/kernel-spine/` is done, and open work is in `.scratch/chat-shell/`.
+1. Find the feature directory under `.scratch/` that still has open tickets.
 2. Read that feature's `spec.md`. It lists the landing order, scope, and verification rules.
 3. Take the lowest numbered ticket in its `issues/` directory whose `Status:` is not `done`.
 4. Follow the phase table below.
