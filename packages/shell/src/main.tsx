@@ -5,6 +5,7 @@ import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useS
 import { createRoot } from "react-dom/client";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
+import { type SourceSelection, scopeSourceSelection } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
 import { UiSurfacePart } from "./ui-surface-part";
 import "virtual:ag-os-theme.css";
@@ -91,7 +92,12 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const [loadState, setLoadState] = useState<"ready" | "loading" | "denied" | "error">(chatId ? "loading" : "ready");
   const [turnStates, setTurnStates] = useState<Record<string, TurnState>>({});
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
-  const [selectedSources, setSelectedSources] = useState<string[]>([]);
+  const sourceWorkspaceId = chatId ? null : workspaceId;
+  const [sourceSelection, setSourceSelection] = useState<SourceSelection>({ workspaceId: sourceWorkspaceId, ids: [] });
+  const scopedSelection = scopeSourceSelection(sourceSelection, sourceWorkspaceId);
+  if (scopedSelection !== sourceSelection) setSourceSelection(scopedSelection);
+  const selectedSources = scopedSelection.ids;
+  const setSelectedSources = (ids: string[]) => setSourceSelection({ workspaceId: sourceWorkspaceId, ids });
 
   const activeChatIdRef = useRef<string | null>(chatId);
   const createdChatIdRef = useRef<string | null>(null);
