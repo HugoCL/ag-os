@@ -236,7 +236,7 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   assert.equal((await issue(previewPath, current.version, recipientEmail, "https://foreign.test")).status, 403);
   assert.equal((await issue(previewPath, current.version, "RECIPIENT@xn---test-qce2a.test")).status, 404);
   assert.equal((await issue(previewPath, current.version, "recipient@ΟΣ-TEST.test/path")).status, 404);
-  const grant = await issue(previewPath, current.version, "recipient@ΟΣ-TEST.test");
+  const grant = await issue(previewPath, current.version, " recipient@ΟΣ-TEST.test ");
   assert.equal(grant.status, 201);
   const { id } = (await grant.json()) as { id: string };
   const share = `/shell/api/shared-chats/${id}`;

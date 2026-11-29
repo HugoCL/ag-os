@@ -176,10 +176,10 @@ export function createShell(
           const body = await readJsonObject(request);
           if (typeof body === "number") return response.writeHead(body).end();
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-          const { email, version } = body;
+          const email = typeof body.email === "string" ? body.email.trim() : undefined;
+          const { version } = body;
           if (
             Object.keys(body).length !== 2 ||
-            typeof email !== "string" ||
             !email ||
             email.length > 254 ||
             !email.isWellFormed() ||

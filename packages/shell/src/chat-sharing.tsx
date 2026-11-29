@@ -75,7 +75,7 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
     if (!preview || busy) return;
     setBusy(true);
     setFailure("");
-    const email = new FormData(event.currentTarget).get("email");
+    const email = String(new FormData(event.currentTarget).get("email") ?? "").trim();
     const fallback = "No se pudo crear el enlace.";
     try {
       const response = await fetch(endpoint, {
