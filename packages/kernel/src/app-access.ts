@@ -425,10 +425,13 @@ export class AppAccess {
   endSession(origin: string, value: string) {
     const publication = this.route(origin);
     if (!publication || !API_TOKEN.test(value)) return;
-    const ended = this.#db
-      .prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ? AND hash = ? RETURNING user_id")
-      .get(publication.org, publication.id, sha256(value));
-    if (ended) this.#audit(publication.org, "app_session.end", publication.appId, { origin }, ended.user_id as UserId);
+    transaction(this.#db, () => {
+      const ended = this.#db
+        .prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ? AND hash = ? RETURNING user_id")
+        .get(publication.org, publication.id, sha256(value));
+      if (ended)
+        this.#audit(publication.org, "app_session.end", publication.appId, { origin }, ended.user_id as UserId);
+    });
   }
 
   refused(publication: Publication, reason: string, actor?: UserId) {
