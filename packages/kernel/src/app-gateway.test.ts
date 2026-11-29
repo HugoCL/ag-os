@@ -222,6 +222,7 @@ test("the App Gateway opens an App for its owner and refuses everything else bef
   assert.equal(page.status, 200);
   assert.match(page.body, /renderer\.js/);
   assert.equal(page.headers["cache-control"], "no-store");
+  assert.equal(page.headers["referrer-policy"], "same-origin");
   const write = await g.app(NOTES, "/.agos/api/add", owner.cookie, {
     method: "POST",
     origin: NOTES,

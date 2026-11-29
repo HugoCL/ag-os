@@ -115,7 +115,8 @@ export function createAppGateway(options: {
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("Cache-Control", "no-store");
-    response.setHeader("Referrer-Policy", "no-referrer");
+    // `no-referrer` makes browsers send `Origin: null` on same-origin form posts, which the write check refuses.
+    response.setHeader("Referrer-Policy", "same-origin");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader(
       "Content-Security-Policy",
