@@ -1,21 +1,15 @@
 :root {
   color-scheme: light dark;
-  --background: light-dark(#f7f8fc, #14151f);
-  --foreground: light-dark(#202337, #eef0fa);
-  --card: light-dark(#fff, #1f2131);
-  --muted-foreground: light-dark(#565b72, #b6bcd5);
-  --secondary: light-dark(#e8ebfb, #323763);
-  --border: light-dark(#a4a9bd, #666d8a);
-  --primary: light-dark(#4235ad, #b9b3ff);
-  --primary-foreground: light-dark(#fff, #171038);
-  --ring: light-dark(#4837c8, #c7beff);
-  --font-sans: system-ui, sans-serif;
-  --text-base: 1rem;
-  --radius: 0.75rem;
   --space: 0.75rem;
   background: var(--background);
   color: var(--foreground);
   font: var(--text-base) / 1.55 var(--font-sans);
+}
+:root[data-mode="light"] {
+  color-scheme: light;
+}
+:root[data-mode="dark"] {
+  color-scheme: dark;
 }
 
 *,
@@ -77,12 +71,25 @@ button:hover {
   background: var(--card);
 }
 
+.header,
+.header-actions {
+  flex-wrap: wrap;
+}
+.header-actions {
+  display: flex;
+  gap: var(--space);
+}
+h1,
+h2,
 .brand {
+  font-family: var(--font-heading);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
   font-size: 1.25rem;
   font-weight: 700;
-}
-.brand span {
-  color: var(--primary);
 }
 
 main {
@@ -161,4 +168,41 @@ output {
 }
 .composer output {
   margin-inline-end: auto;
+}
+
+.settings {
+  width: min(calc(100% - 2rem), 28rem);
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: calc(var(--space) * 1.5);
+}
+.settings::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+.settings h2 {
+  margin-block: 0 var(--space);
+}
+.settings fieldset {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0 0 var(--space);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.settings legend {
+  font-weight: 650;
+}
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding-block: 0.25rem;
+}
+.choice input {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--primary);
 }
