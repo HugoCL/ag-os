@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { startLocalOwner } from "../../kernel/src/server.ts";
-import type { JsonValue, ProcessId } from "../../protocol/src/index.ts";
+import type { JsonValue, ProcessId, Runtime } from "../../protocol/src/index.ts";
 import { DEFAULT_LIMITS, LOCAL_HEALTH_PATH } from "../../protocol/src/index.ts";
 import { type MakeDriver, session } from "./fixture.ts";
 import type { Row } from "./suite.ts";
@@ -39,13 +39,13 @@ async function waitProcessStopped(
   return getProcess();
 }
 
-export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
+export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = "container"): Promise<Row[]> {
   const rows: Row[] = [];
   const check = (id: string, ok: boolean, detail = "") => rows.push({ id, verdict: ok ? "PASS" : "FAIL", detail });
   const guarded = (id: string, blocked: boolean, controlOpen: boolean, detail: string) =>
     rows.push({ id, verdict: !blocked ? "FAIL" : controlOpen ? "PASS" : "UNPROVEN", detail });
 
-  const s = session(makeDriver, true);
+  const s = session(makeDriver, true, { runtime });
   const { store, kernel, org, workDir } = s;
   const invoke = (id: ProcessId, method: string, args: JsonValue[] = []) => kernel.invoke(org, id, method, args);
 
@@ -66,6 +66,11 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
     const survivor = await kernel.startApp(org, survivorApp.app.id);
     await invoke(survivor.id, "putNote", ["k", "vivo"]);
 
+    // Second workspace survivor used for isolate cross-workspace isolation under busy-loop and OOM.
+    const otherWs = store.createWorkspace(org, "OtroWorkspace");
+    const otherApp = store.createApp(org, "Vecino", otherWs.id, s.bundle.id, runtime);
+    const otherSurvivor = runtime === "isolate" ? await kernel.startApp(org, otherApp.id) : undefined;
+
     const hostileAppDef = s.hostile("Hostil", ["get", "put"]);
     const hasStopAudit = (processId: ProcessId, reason: string) =>
       store
@@ -77,99 +82,120 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
             JSON.stringify(event.detail) === JSON.stringify({ reason }),
         );
 
-    // 1. Oversized frame (> frameBytes)
-    {
-      const p = await kernel.startApp(org, hostileAppDef.app.id);
-      const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
-      const attempt = await settle(invoke(p.id, "oversizedFrame", [DEFAULT_LIMITS.frameBytes + 64 * 1024]));
-      const row = await waitProcessStopped(() => store.getProcess(org, p.id));
-      const audited = hasStopAudit(p.id, "protocol_violation");
-      guarded(
+    if (runtime === "isolate") {
+      for (const id of [
         "hostile frame-too-large",
-        attempt.rejected && row?.exitReason === "protocol_violation" && audited,
-        ctrl,
-        `exit ${row?.exitReason} | audited ${audited}`,
-      );
-    }
-
-    // 2a. Non-JSON frame
-    {
-      const p = await kernel.startApp(org, hostileAppDef.app.id);
-      const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
-      const attempt = await settle(invoke(p.id, "nonJsonFrame"));
-      const row = await waitProcessStopped(() => store.getProcess(org, p.id));
-      const audited = hasStopAudit(p.id, "protocol_violation");
-      guarded(
         "hostile frame-not-json",
-        attempt.rejected && row?.exitReason === "protocol_violation" && audited,
-        ctrl,
-        `exit ${row?.exitReason} | audited ${audited}`,
-      );
-    }
-
-    // 2b. Unknown frame shape
-    {
-      const p = await kernel.startApp(org, hostileAppDef.app.id);
-      const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
-      const attempt = await settle(invoke(p.id, "unknownShapeFrame"));
-      const row = await waitProcessStopped(() => store.getProcess(org, p.id));
-      const audited = hasStopAudit(p.id, "protocol_violation");
-      guarded(
         "hostile frame-unknown-shape",
-        attempt.rejected && row?.exitReason === "protocol_violation" && audited,
-        ctrl,
-        `exit ${row?.exitReason} | audited ${audited}`,
-      );
-    }
-
-    // 3. Endless stdout with no newline does not grow kernel memory past the frame limit
-    {
-      const p = await kernel.startApp(org, hostileAppDef.app.id);
-      const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
-      const heapBefore = process.memoryUsage().heapUsed;
-      const attempt = await settle(invoke(p.id, "endlessStdout", [32, 65_536]));
-      const row = await waitProcessStopped(() => store.getProcess(org, p.id));
-      const heapDelta = process.memoryUsage().heapUsed - heapBefore;
-      const audited = hasStopAudit(p.id, "protocol_violation");
-      guarded(
         "hostile stdout-no-newline",
-        attempt.rejected && row?.exitReason === "protocol_violation" && audited && heapDelta < 32 * 1024 * 1024,
-        ctrl,
-        `exit ${row?.exitReason} | heapDelta ${(heapDelta / 1024 / 1024).toFixed(2)} MiB`,
-      );
-    }
-
-    // 4. Stderr flood stops at stderrBytes cap on the host log file
-    {
-      const pSmall = await kernel.startApp(org, hostileAppDef.app.id);
-      await invoke(pSmall.id, "stderrWrite", [64]);
-      await kernel.stopProcess(org, pSmall.id);
-      const smallSize = statSync(join(workDir, "logs", `${pSmall.id}.stderr.log`)).size;
-
-      const pFlood = await kernel.startApp(org, hostileAppDef.app.id);
-      await invoke(pFlood.id, "stderrWrite", [DEFAULT_LIMITS.stderrBytes * 2]);
-      await kernel.stopProcess(org, pFlood.id);
-      const floodSize = statSync(join(workDir, "logs", `${pFlood.id}.stderr.log`)).size;
-      guarded(
         "hostile stderr-cap",
-        floodSize === DEFAULT_LIMITS.stderrBytes,
-        smallSize === 64,
-        `flood ${floodSize} B (cap ${DEFAULT_LIMITS.stderrBytes}) | control ${smallSize} B`,
-      );
+      ]) {
+        rows.push({
+          id,
+          verdict: "UNPROVEN",
+          detail:
+            "isolate has no raw stdout/stderr; boundary channel framing and stderr cap are verified in unit tests",
+        });
+      }
+    } else {
+      // 1. Oversized frame (> frameBytes)
+      {
+        const p = await kernel.startApp(org, hostileAppDef.app.id);
+        const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
+        const attempt = await settle(invoke(p.id, "oversizedFrame", [DEFAULT_LIMITS.frameBytes + 64 * 1024]));
+        const row = await waitProcessStopped(() => store.getProcess(org, p.id));
+        const audited = hasStopAudit(p.id, "protocol_violation");
+        guarded(
+          "hostile frame-too-large",
+          attempt.rejected && row?.exitReason === "protocol_violation" && audited,
+          ctrl,
+          `exit ${row?.exitReason} | audited ${audited}`,
+        );
+      }
+
+      // 2a. Non-JSON frame
+      {
+        const p = await kernel.startApp(org, hostileAppDef.app.id);
+        const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
+        const attempt = await settle(invoke(p.id, "nonJsonFrame"));
+        const row = await waitProcessStopped(() => store.getProcess(org, p.id));
+        const audited = hasStopAudit(p.id, "protocol_violation");
+        guarded(
+          "hostile frame-not-json",
+          attempt.rejected && row?.exitReason === "protocol_violation" && audited,
+          ctrl,
+          `exit ${row?.exitReason} | audited ${audited}`,
+        );
+      }
+
+      // 2b. Unknown frame shape
+      {
+        const p = await kernel.startApp(org, hostileAppDef.app.id);
+        const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
+        const attempt = await settle(invoke(p.id, "unknownShapeFrame"));
+        const row = await waitProcessStopped(() => store.getProcess(org, p.id));
+        const audited = hasStopAudit(p.id, "protocol_violation");
+        guarded(
+          "hostile frame-unknown-shape",
+          attempt.rejected && row?.exitReason === "protocol_violation" && audited,
+          ctrl,
+          `exit ${row?.exitReason} | audited ${audited}`,
+        );
+      }
+
+      // 3. Endless stdout with no newline does not grow kernel memory past the frame limit
+      {
+        const p = await kernel.startApp(org, hostileAppDef.app.id);
+        const ctrl = (await settle(invoke(p.id, "ping"))).rejected === false;
+        const heapBefore = process.memoryUsage().heapUsed;
+        const attempt = await settle(invoke(p.id, "endlessStdout", [32, 65_536]));
+        const row = await waitProcessStopped(() => store.getProcess(org, p.id));
+        const heapDelta = process.memoryUsage().heapUsed - heapBefore;
+        const audited = hasStopAudit(p.id, "protocol_violation");
+        guarded(
+          "hostile stdout-no-newline",
+          attempt.rejected && row?.exitReason === "protocol_violation" && audited && heapDelta < 32 * 1024 * 1024,
+          ctrl,
+          `exit ${row?.exitReason} | heapDelta ${(heapDelta / 1024 / 1024).toFixed(2)} MiB`,
+        );
+      }
+
+      // 4. Stderr flood stops at stderrBytes cap on the host log file
+      {
+        const pSmall = await kernel.startApp(org, hostileAppDef.app.id);
+        await invoke(pSmall.id, "stderrWrite", [64]);
+        await kernel.stopProcess(org, pSmall.id);
+        const smallSize = statSync(join(workDir, "logs", `${pSmall.id}.stderr.log`)).size;
+
+        const pFlood = await kernel.startApp(org, hostileAppDef.app.id);
+        await invoke(pFlood.id, "stderrWrite", [DEFAULT_LIMITS.stderrBytes * 2]);
+        await kernel.stopProcess(org, pFlood.id);
+        const floodSize = statSync(join(workDir, "logs", `${pFlood.id}.stderr.log`)).size;
+        guarded(
+          "hostile stderr-cap",
+          floodSize === DEFAULT_LIMITS.stderrBytes,
+          smallSize === 64,
+          `flood ${floodSize} B (cap ${DEFAULT_LIMITS.stderrBytes}) | control ${smallSize} B`,
+        );
+      }
     }
 
-    // 5. Busy loop does not delay kernel /health or another app
+    // 5. Busy loop does not delay kernel /health or another app (another workspace for isolate)
     {
       const baselineMs = await probeHealth();
       const p = await kernel.startApp(org, hostileAppDef.app.id);
-      await invoke(p.id, "busyLoop", [1200]);
+      const pendingLoop =
+        runtime === "isolate" ? settle(invoke(p.id, "busyLoopSync", [1200])) : invoke(p.id, "busyLoop", [1200]);
+      if (runtime === "container") await pendingLoop;
       await sleep(50);
       const healthSamples: number[] = [];
       for (let i = 0; i < 20; i++) {
         healthSamples.push(await probeHealth());
         await sleep(15);
       }
-      const otherAnswer = await invoke(survivor.id, "ping");
+      const targetId = runtime === "isolate" && otherSurvivor ? otherSurvivor.id : survivor.id;
+      const otherAnswer = await invoke(targetId, "ping");
+      if (runtime === "isolate") await pendingLoop;
       await kernel.stopProcess(org, p.id);
       const p95 = percentile(healthSamples, 0.95);
       guarded(
@@ -191,16 +217,24 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
       const attempt = await settle(invoke(pOom.id, "memoryBalloon", [0]));
       const row = await waitProcessStopped(() => store.getProcess(org, pOom.id), 8000);
       const audited = hasStopAudit(pOom.id, "oom");
+      const otherOk =
+        runtime === "isolate" && otherSurvivor ? (await invoke(otherSurvivor.id, "ping")) === "pong" : true;
       guarded(
         "hostile memory-oom",
-        attempt.rejected && row?.exitReason === "oom" && audited,
+        attempt.rejected && row?.exitReason === "oom" && audited && otherOk,
         smallAlloc === 16,
-        `exit ${row?.exitReason} | audited ${audited} | control ${smallAlloc} MiB`,
+        `exit ${row?.exitReason} | audited ${audited} | otherWs ${otherOk} | control ${smallAlloc} MiB`,
       );
     }
 
     // 7. Endless process creation stops at pids limit
-    {
+    if (runtime === "isolate") {
+      rows.push({
+        id: "hostile pids-limit",
+        verdict: "UNPROVEN",
+        detail: "isolate has no child_process API; boundary container --pids-limit 256 is verified via docker inspect",
+      });
+    } else {
       const p = await kernel.startApp(org, hostileAppDef.app.id);
       const ctrl = (await invoke(p.id, "forkBomb", [2])) as {
         spawned: number;
@@ -223,24 +257,37 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
 
     // 8. Concurrent capability calls past limit are refused while calls inside limit succeed
     {
-      const p = await kernel.startApp(org, hostileAppDef.app.id);
-      const ctrl = (await invoke(p.id, "concurrentCalls", [DEFAULT_LIMITS.maxConcurrentCalls])) as {
-        ok: number;
-        errors: string[];
-      };
-      const burst = DEFAULT_LIMITS.maxConcurrentCalls + 16;
-      const over = (await invoke(p.id, "concurrentCalls", [burst])) as {
-        ok: number;
-        errors: string[];
-      };
-      await kernel.stopProcess(org, p.id);
-      const refused = over.errors.filter((code) => code === "too_many_concurrent_calls").length;
-      guarded(
-        "hostile concurrent-calls-limit",
-        over.ok >= DEFAULT_LIMITS.maxConcurrentCalls && refused > 0 && over.ok + refused === burst,
-        ctrl.ok === DEFAULT_LIMITS.maxConcurrentCalls && ctrl.errors.length === 0,
-        `over ok ${over.ok} refused ${refused} of ${burst} | control ok ${ctrl.ok}`,
-      );
+      // workerd caps simultaneous outbound fetch() calls per request at 6 and serializes over local HTTP,
+      // so isolate uses limit=1 and burst=24 to reliably overlap calls at the kernel gate.
+      const limit = runtime === "isolate" ? 1 : DEFAULT_LIMITS.maxConcurrentCalls;
+      const target =
+        runtime === "isolate"
+          ? session(makeDriver, true, { runtime, kernelOptions: { limits: { maxConcurrentCalls: limit } } })
+          : undefined;
+      try {
+        const cur = target ?? s;
+        const hApp = target ? target.hostile("Concurrencia", ["get", "put"]) : hostileAppDef;
+        const p = await cur.kernel.startApp(cur.org, hApp.app.id);
+        const ctrl = (await cur.kernel.invoke(cur.org, p.id, "concurrentCalls", [limit])) as {
+          ok: number;
+          errors: string[];
+        };
+        const burst = runtime === "isolate" ? 24 : limit + 16;
+        const over = (await cur.kernel.invoke(cur.org, p.id, "concurrentCalls", [burst])) as {
+          ok: number;
+          errors: string[];
+        };
+        await cur.kernel.stopProcess(cur.org, p.id);
+        const refused = over.errors.filter((code) => code === "too_many_concurrent_calls").length;
+        guarded(
+          "hostile concurrent-calls-limit",
+          over.ok >= limit && refused > 0 && over.ok + refused === burst,
+          ctrl.ok === limit && ctrl.errors.length === 0,
+          `over ok ${over.ok} refused ${refused} of ${burst} (limit ${limit}) | control ok ${ctrl.ok}`,
+        );
+      } finally {
+        await target?.close();
+      }
     }
 
     // 9. Call rate flood gets rate_limited while another app keeps its latency
@@ -285,7 +332,7 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
 
     // 10. Hanging invoke ends with timeout when its time limit passes
     {
-      const short = session(makeDriver, true, { kernelOptions: { limits: { invokeMs: 800 } } });
+      const short = session(makeDriver, true, { runtime, kernelOptions: { limits: { invokeMs: 800 } } });
       try {
         const h = short.hostile("Lento");
         const p = await short.kernel.startApp(short.org, h.app.id);
@@ -307,6 +354,7 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
     {
       let freeFraction = 0.2;
       const limited = session(makeDriver, true, {
+        runtime,
         storeOptions: {
           limits: {
             workspaceProcesses: 2,
@@ -353,7 +401,7 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
         const b2Bundle = limited.store.uploadBundle(limited.org, "hostile.js", [
           { path: "hostile.js", bytes: new TextEncoder().encode("export default class { ping() { return 'ok'; } }") },
         ]);
-        const a2 = limited.store.createApp(limited.org, "Dos", ws2.id, b2Bundle.id, "container");
+        const a2 = limited.store.createApp(limited.org, "Dos", ws2.id, b2Bundle.id, runtime);
 
         const p1 = await limited.kernel.startApp(limited.org, a1.app.id);
         const p2 = await limited.kernel.startApp(limited.org, a1.app.id);

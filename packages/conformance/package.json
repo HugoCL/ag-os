@@ -7,10 +7,12 @@
   "exports": "./src/suite.ts",
   "scripts": {
     "container": "node src/run.ts container",
+    "isolate": "node src/run.ts isolate",
     "bench": "node src/bench.ts"
   },
   "dependencies": {
     "@ag-os/driver-container": "workspace:*",
+    "@ag-os/driver-isolate": "workspace:*",
     "@ag-os/kernel": "workspace:*",
     "@ag-os/protocol": "workspace:*"
   }
