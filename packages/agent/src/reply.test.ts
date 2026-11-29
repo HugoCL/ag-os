@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { createReply, modelConfig } from "./reply.ts";
+import { createReply, modelConfig, replayReply } from "./reply.ts";
 
 function configure(endpoint: string) {
   return modelConfig({ AGOS_MODEL_ENDPOINT: endpoint, AGOS_MODEL_NAME: "test-model" });
@@ -33,6 +33,14 @@ test("rejects model endpoint queries and fragments even when empty", () => {
     assert.throws(() => configure(`https://models.example.test/v1${delimiter}`), /consulta ni fragmento/);
   }
 });
+test("replayReply emits a UI message stream with the saved text without calling a model", async () => {
+  const response = replayReply("Respuesta guardada.");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+  const body = await response.text();
+  assert.match(body, /"delta":"Respuesta guardada\."/);
+  assert.match(body, /data: \[DONE\]/);
+});
 
 test("streams plain text from a model that rejects tool parameters when tools are not configured", async (t) => {
   let body = "";
@@ -53,8 +61,8 @@ test("streams plain text from a model that rejects tool parameters when tools ar
   assert.ok(address && typeof address !== "string");
   const config = configure(`http://127.0.0.1:${address.port}/v1`);
   assert.ok(config);
-  const stream = createReply(config)("Hola", AbortSignal.timeout(5000));
-  const events = await stream.text();
+  const { response } = createReply(config)([{ role: "user", content: "Hola" }], AbortSignal.timeout(5000));
+  const events = await response.text();
   assert.equal(Object.hasOwn(JSON.parse(body), "tools"), false);
   assert.match(events, /"type":"text-delta".*"delta":"Hola"/);
 });

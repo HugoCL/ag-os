@@ -34,6 +34,7 @@ import { canonicalBundle, DEFAULT_HOST_LIMITS, GuestError, parseJsonValue, Store
 import { transition } from "./actions.ts";
 import { AppAccess } from "./app-access.ts";
 import { Audit } from "./audit.ts";
+import { ChatStore } from "./chat-store.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
@@ -108,6 +109,7 @@ export class Store {
   #policy: Policy;
   #audit: Audit;
   readonly identity: IdentityStore;
+  readonly chats: ChatStore;
   readonly appAccess: AppAccess;
 
   constructor(path: string, options: StoreOptions = {}) {
@@ -126,6 +128,7 @@ export class Store {
     });
     this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
+    this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");

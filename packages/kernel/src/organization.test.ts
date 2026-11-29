@@ -87,6 +87,18 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  async function startInProcess() {
+    close = (
+      await startOrganization({
+        dir,
+        port,
+        identity: identityConfig(env),
+        model: modelEndpoint ? modelConfig(env) : undefined,
+        storeOptions: { bounds: policyBounds(env) },
+        drivers: { container: () => driver },
+      })
+    ).close;
+  }
   if (live) {
     const child = spawn(process.execPath, [new URL("./main.ts", import.meta.url).pathname], {
       env,
@@ -100,16 +112,11 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
     const first = await Promise.race([once(child.stdout, "data"), exited.then(() => [])]);
     assert.match(String(first[0]), /Kernel en ws:/);
   } else {
-    close = (
-      await startOrganization({
-        dir,
-        port,
-        identity: identityConfig(env),
-        model: modelEndpoint ? modelConfig(env) : undefined,
-        storeOptions: { bounds: policyBounds(env) },
-        drivers: { container: () => driver },
-      })
-    ).close;
+    await startInProcess();
+  }
+  async function restart() {
+    await close?.();
+    await startInProcess();
   }
   const request = (path: string, init?: RequestInit) => fetch(new URL(path, origin), { ...init, redirect: "manual" });
   async function begin(email: string, path = "/auth/login") {
@@ -145,7 +152,7 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
     await once(socket, "open");
     return newWebSocketRpcSession<OrganizationApi>(socket as unknown as globalThis.WebSocket);
   }
-  return { request, begin, signIn, rpc, origin, db: join(dir, "control.sqlite") };
+  return { request, begin, signIn, rpc, restart, origin, db: join(dir, "control.sqlite") };
 }
 
 test("Shell shares the OIDC session and starts only authorized, bounded and cancellable replies", async (t) => {
@@ -166,24 +173,39 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.equal((await (await app.rpc({ cookie })).whoAmI()).email, "member@example.test");
   assert.equal((await app.request("/shell/session", { headers: { cookie } })).status, 204);
 
-  function chat(prompt: unknown, session = cookie ?? "", origin = app.origin, signal?: AbortSignal) {
-    return app.request("/shell/chat", {
+  const created = await app.request("/shell/api/chats", {
+    method: "POST",
+    headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(created.status, 201);
+  const { chat: createdChat } = (await created.json()) as { chat: { id: string; workspaceId: string } };
+
+  let seq = 0;
+  function chat(body: unknown, session = cookie ?? "", origin = app.origin, signal?: AbortSignal) {
+    return app.request(`/shell/api/chats/${createdChat.id}/messages`, {
       method: "POST",
       headers: { cookie: session, origin, "Content-Type": "application/json" },
-      body: JSON.stringify(prompt),
+      body: JSON.stringify(body),
       signal: signal ?? null,
     });
   }
-  assert.equal((await chat({ prompt: "Hola" }, "")).status, 401);
-  assert.equal((await chat({ prompt: "Hola" }, cookie, "https://foreign.test")).status, 403);
-  assert.equal((await chat({ prompt: "Hola" }, cookie, "")).status, 403);
-  assert.equal((await chat({ prompt: "Hola", model: "unauthorized" })).status, 400);
-  assert.equal((await chat({ prompt: "x".repeat(20_000) })).status, 413);
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}` }, "")).status, 401);
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}` }, cookie, "https://foreign.test")).status, 403);
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}` }, cookie, "")).status, 403);
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}`, model: "unauthorized" })).status, 400);
+  assert.equal(
+    (await chat({ prompt: "Hola", requestId: `r-${++seq}`, messages: [{ role: "user", content: "spoof" }] })).status,
+    400,
+  );
+  assert.equal((await chat({ prompt: "x".repeat(20_000), requestId: `r-${++seq}` })).status, 413);
   assert.equal(model.calls.length, 0);
 
-  const control = await chat({ prompt: "Hola" });
+  const control = await chat({ prompt: "Hola", requestId: `r-${++seq}` });
   assert.equal(control.status, 200);
   assert.equal(control.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+  assert.equal(control.headers.get("cache-control"), "private, no-store");
+  assert.equal(control.headers.get("vary"), "Cookie");
   const events = await control.text();
   assert.match(events, /"delta":"Hola desde ".*\n[\s\S]*"delta":"el modelo local\."/);
   assert.match(events, /data: \[DONE\]/);
@@ -210,32 +232,32 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
     assert.equal(model.disconnected, count);
   }
   const abort = new AbortController();
-  await partial(await chat({ prompt: "Respuesta lenta" }, cookie, app.origin, abort.signal));
-  assert.equal((await chat({ prompt: "Hola" })).status, 409);
+  await partial(await chat({ prompt: "Respuesta lenta", requestId: `r-${++seq}` }, cookie, app.origin, abort.signal));
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}` })).status, 409);
   abort.abort();
   await waitForDisconnect(1);
 
-  const logoutStream = await partial(await chat({ prompt: "Respuesta lenta" }));
+  const logoutStream = await partial(await chat({ prompt: "Respuesta lenta", requestId: `r-${++seq}` }));
   assert.equal(
     (await app.request("/auth/logout", { method: "POST", headers: { cookie, origin: app.origin } })).status,
     204,
   );
   await waitForDisconnect(2);
   await assert.rejects(() => logoutStream.read());
-  assert.equal((await chat({ prompt: "Hola" })).status, 401);
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}` })).status, 401);
 
   const expiring = await app.signIn("member@example.test");
-  await partial(await chat({ prompt: "Respuesta lenta" }, expiring));
+  await partial(await chat({ prompt: "Respuesta lenta", requestId: `r-${++seq}` }, expiring));
   const db = new DatabaseSync(app.db);
   db.exec("UPDATE session SET expires = 0");
   db.close();
   await waitForDisconnect(3);
-  assert.equal((await chat({ prompt: "Hola" }, expiring)).status, 401);
+  assert.equal((await chat({ prompt: "Hola", requestId: `r-${++seq}` }, expiring)).status, 401);
   assert.equal(model.calls.length, 4);
 
   const catalogSession = await app.signIn("member@example.test");
   const generated = await (
-    await chat({ prompt: "Organiza una mudanza en una lista de tareas" }, catalogSession)
+    await chat({ prompt: "Organiza una mudanza en una lista de tareas", requestId: `r-${++seq}` }, catalogSession)
   ).text();
   assert.match(
     generated,
@@ -243,10 +265,227 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   );
   assert.match(generated, /"kind":"checklist","title":"Antes de la mudanza"/);
 
-  const refused = await (await chat({ prompt: "Muestra una vista no compatible" }, catalogSession)).text();
+  const refused = await (
+    await chat({ prompt: "Muestra una vista no compatible", requestId: `r-${++seq}` }, catalogSession)
+  ).text();
   assert.match(refused, /"type":"tool-(input|output)-error"/);
   assert.doesNotMatch(refused, /"type":"tool-output-available"/);
   assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
+});
+
+test("private chat history reconstructs context, deduplicates requests, recovers on restart, and isolates owners and orgs", {
+  timeout: 25_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const otherOrg = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+
+  const ownerCookie = await app.signIn("owner@example.test");
+  const ownerTab2Cookie = await app.signIn("owner@example.test");
+  const neighborCookie = await app.signIn("neighbor@example.test");
+  const otherOrgCookie = await otherOrg.signIn("owner@example.test");
+
+  const ownerApi = await app.rpc({ cookie: ownerCookie });
+  const wsA = await ownerApi.createWorkspace("Proyecto A");
+  const wsB = await ownerApi.createWorkspace("Proyecto B");
+
+  const createRes = await app.request("/shell/api/chats", {
+    method: "POST",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ workspaceId: wsA.id }),
+  });
+  assert.equal(createRes.status, 201);
+  assert.equal(createRes.headers.get("cache-control"), "private, no-store");
+  assert.equal(createRes.headers.get("vary"), "Cookie");
+  const { chat } = (await createRes.json()) as { chat: { id: string; workspaceId: string; title: string } };
+  assert.equal(chat.workspaceId, wsA.id);
+
+  // First turn + duplicate requestId idempotency
+  const turn1 = await app.request(`/shell/api/chats/${chat.id}/messages`, {
+    method: "POST",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Primer mensaje", requestId: "req-1" }),
+  });
+  assert.equal(turn1.status, 200);
+  await turn1.text();
+  assert.equal(model.calls.length, 1);
+
+  const dupSame = await app.request(`/shell/api/chats/${chat.id}/messages`, {
+    method: "POST",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Primer mensaje", requestId: "req-1" }),
+  });
+  assert.equal(dupSame.status, 200);
+  assert.match(await dupSame.text(), /"delta":"Hola desde el modelo local\."/);
+  assert.equal(model.calls.length, 1);
+
+  const dupDiff = await app.request(`/shell/api/chats/${chat.id}/messages`, {
+    method: "POST",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Otro texto", requestId: "req-1" }),
+  });
+  assert.equal(dupDiff.status, 409);
+  assert.equal(model.calls.length, 1);
+
+  // Second turn reconstructs history from saved store
+  const turn2 = await app.request(`/shell/api/chats/${chat.id}/messages`, {
+    method: "POST",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Segundo mensaje", requestId: "req-2" }),
+  });
+  assert.equal(turn2.status, 200);
+  await turn2.text();
+  assert.equal(model.calls.length, 2);
+  assert.deepEqual(model.calls[1]?.messages, [
+    { role: "system", content: "Responde en español." },
+    { role: "user", content: "Primer mensaje" },
+    { role: "assistant", content: "Hola desde el modelo local." },
+    { role: "user", content: "Segundo mensaje" },
+  ]);
+
+  // Two tabs (even different sessions of same owner) cannot commit competing replies
+  const abort = new AbortController();
+  const slowRes = await app.request(`/shell/api/chats/${chat.id}/messages`, {
+    method: "POST",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Respuesta lenta", requestId: "req-3" }),
+    signal: abort.signal,
+  });
+  const reader = slowRes.body?.getReader();
+  assert.ok(reader);
+  let partialOut = "";
+  while (!partialOut.includes('"delta":"Hola desde "')) {
+    const chunk = await reader.read();
+    partialOut += Buffer.from(chunk.value ?? []).toString();
+  }
+  const competing = await app.request(`/shell/api/chats/${chat.id}/messages`, {
+    method: "POST",
+    headers: { cookie: ownerTab2Cookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Competidor", requestId: "req-4" }),
+  });
+  assert.equal(competing.status, 409);
+  assert.equal(model.calls.length, 3);
+  abort.abort();
+  for (let i = 0; i < 100 && model.disconnected < 1; i++) await setTimeout(10);
+
+  // Cancelled turn is visible and recorded with partial text
+  const afterCancel = await app.request(`/shell/api/chats/${chat.id}`, { headers: { cookie: ownerCookie } });
+  assert.equal(afterCancel.status, 200);
+  const cancelDetail = (await afterCancel.json()) as {
+    chat: { title: string };
+    turns: { requestId: string; state: string; assistantMessage: string | null }[];
+  };
+  assert.equal(cancelDetail.chat.title, "Primer mensaje");
+  assert.equal(cancelDetail.turns.at(-1)?.requestId, "req-3");
+  assert.equal(cancelDetail.turns.at(-1)?.state, "cancelled");
+  assert.equal(cancelDetail.turns.at(-1)?.assistantMessage, "Hola desde ");
+
+  // Simulate an in-flight turn left behind by a crash; restart marks it interrupted without replaying
+  const db = new DatabaseSync(app.db);
+  db.prepare(
+    `INSERT INTO chat_turn
+       (org_id, chat_id, sequence, id, request_id, state, user_message, assistant_message, created_at, updated_at)
+     SELECT org_id, id, 4, 'turn-crash', 'req-crash', 'streaming', 'Pregunta interrumpida', NULL, updated_at, updated_at
+     FROM chat WHERE id = ?`,
+  ).run(chat.id);
+  db.close();
+  const callsBeforeRestart = model.calls.length;
+  await app.restart();
+  assert.equal(model.calls.length, callsBeforeRestart);
+
+  const afterRestart = await app.request(`/shell/api/chats/${chat.id}`, { headers: { cookie: ownerCookie } });
+  assert.equal(afterRestart.status, 200);
+  const restartDetail = (await afterRestart.json()) as {
+    turns: { requestId: string; state: string }[];
+  };
+  assert.equal(restartDetail.turns.at(-1)?.requestId, "req-crash");
+  assert.equal(restartDetail.turns.at(-1)?.state, "interrupted");
+
+  // Workspace filtering
+  const listA = await app.request(`/shell/api/chats?workspaceId=${wsA.id}`, { headers: { cookie: ownerCookie } });
+  const listB = await app.request(`/shell/api/chats?workspaceId=${wsB.id}`, { headers: { cookie: ownerCookie } });
+  assert.equal(((await listA.json()) as { chats: unknown[] }).chats.length, 1);
+  assert.equal(((await listB.json()) as { chats: unknown[] }).chats.length, 0);
+
+  // Cross-user and cross-org denial on reads, mutations, and sends
+  for (const [label, target, foreignCookie] of [
+    ["another user", app, neighborCookie],
+    ["another org", otherOrg, otherOrgCookie],
+  ] as const) {
+    assert.equal(
+      (await target.request(`/shell/api/chats/${chat.id}`, { headers: { cookie: foreignCookie } })).status,
+      404,
+      `${label}: GET chat`,
+    );
+    assert.equal(
+      (
+        await target.request(`/shell/api/chats/${chat.id}`, {
+          method: "PATCH",
+          headers: { cookie: foreignCookie, origin: target.origin, "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "Secuestrado" }),
+        })
+      ).status,
+      404,
+      `${label}: PATCH chat`,
+    );
+    assert.equal(
+      (
+        await target.request(`/shell/api/chats/${chat.id}`, {
+          method: "DELETE",
+          headers: { cookie: foreignCookie, origin: target.origin },
+        })
+      ).status,
+      404,
+      `${label}: DELETE chat`,
+    );
+    assert.equal(
+      (
+        await target.request(`/shell/api/chats/${chat.id}/messages`, {
+          method: "POST",
+          headers: { cookie: foreignCookie, origin: target.origin, "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: "Intruso", requestId: `intruder-${label}` }),
+        })
+      ).status,
+      404,
+      `${label}: POST message`,
+    );
+    assert.equal(
+      (
+        await target.request("/shell/api/chats", {
+          method: "POST",
+          headers: { cookie: foreignCookie, origin: target.origin, "Content-Type": "application/json" },
+          body: JSON.stringify({ workspaceId: wsA.id }),
+        })
+      ).status,
+      404,
+      `${label}: POST chat in foreign workspace`,
+    );
+    assert.equal(
+      (await target.request(`/shell/api/chats?workspaceId=${wsA.id}`, { headers: { cookie: foreignCookie } })).status,
+      404,
+      `${label}: GET chats in foreign workspace`,
+    );
+  }
+  assert.equal(model.calls.length, callsBeforeRestart);
+
+  // Control: owner succeeds on rename and delete
+  const renamed = await app.request(`/shell/api/chats/${chat.id}`, {
+    method: "PATCH",
+    headers: { cookie: ownerCookie, origin: app.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "Conversación guardada" }),
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal(((await renamed.json()) as { chat: { title: string } }).chat.title, "Conversación guardada");
+
+  const deleted = await app.request(`/shell/api/chats/${chat.id}`, {
+    method: "DELETE",
+    headers: { cookie: ownerCookie, origin: app.origin },
+  });
+  assert.equal(deleted.status, 204);
+  assert.equal((await app.request(`/shell/api/chats/${chat.id}`, { headers: { cookie: ownerCookie } })).status, 404);
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {

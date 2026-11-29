@@ -254,6 +254,7 @@ function createControl(options: ServerOptions) {
   }
   async function listen() {
     await store.recoverActions();
+    store.chats.recover();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(options.port, LOCAL_HOST, () => {
@@ -310,8 +311,8 @@ export async function startOrganization(
     model?: ReturnType<typeof modelConfig>;
   },
 ) {
-  const shell = createShell(options.identity.redirect.origin, options.model && createReply(options.model));
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
+  const shell = createShell(options.identity.redirect.origin, store.chats, options.model && createReply(options.model));
   const appServer = createServer();
   async function close() {
     if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));
