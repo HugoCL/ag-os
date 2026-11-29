@@ -385,6 +385,11 @@ test("only selected rows from the owner's completed cited result seed a permanen
     turnId: turn.turn.id,
   });
   assert.deepEqual(store.appDrafts.apps(owner), [{ id: appId, name: draft.spec.title, private: true }]);
+  assert.deepEqual(store.blueprints.preview(owner, draft.id), { status: "not_found" });
+  assert.deepEqual(store.blueprints.preview(owner, appId), { status: "private" });
+  assert.deepEqual(store.blueprints.issue(owner, appId, "neighbor@example.test", "a".repeat(64)), {
+    status: "private",
+  });
   assert.equal(store.appDrafts.app(neighbor, appId), undefined);
   assert.throws(
     () => store.appAccess.publish(org, new Map([["https://inventario.apps.localhost", appId]])),

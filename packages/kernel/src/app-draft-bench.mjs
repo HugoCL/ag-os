@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -6,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createContainerDriver } from "@ag-os/driver-container";
-import { api, checkedJson, identityEnv, ownerEmail, signIn, spec } from "./app-draft-live.mjs";
+import { api, checkedJson, identityEnv, memberEmail, ownerEmail, signIn, spec } from "./app-draft-live.mjs";
 import { compileChecklist } from "./app-drafts.ts";
 import { createChatSources } from "./chat-sources.ts";
 import { Kernel } from "./kernel.ts";
@@ -19,6 +20,7 @@ import { startIssuer } from "./test-issuer.ts";
 const WARMUP = 3;
 const SAMPLES = 30;
 const BUDGET_MS = 300;
+const measureInstall = process.argv.includes("--blueprints");
 const p95 = (values) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
 const dir = mkdtempSync(join(homedir(), ".agos-draft-bench-"));
 const workDir = join(dir, "runtime");
@@ -53,6 +55,31 @@ try {
   const expected = { title: spec.title, items: spec.items.map((text) => ({ text, done: false })) };
   using db = new DatabaseSync(dbFile, { readOnly: true });
 
+  let install;
+  if (measureInstall) {
+    const memberCookie = await signIn(origin, memberEmail);
+    const member = oidc.authenticate({ kind: "session", value: memberCookie.slice("agos_session=".length) });
+    const recipient = api(origin, memberCookie);
+    const { id: workspaceId } = store.chats.ensureWorkspace(member);
+    const { draftId } = store.appDrafts.create(owner, chat.id, spec);
+    const { appId } = await checkedJson(await request(`drafts/${draftId}/confirm`, {}));
+    const { version } = await checkedJson(await request(`apps/${appId}/blueprint`));
+    const { id } = await checkedJson(await request(`apps/${appId}/blueprint`, { email: memberEmail, version }), 201);
+    install = async () => {
+      const requestId = randomUUID();
+      const start = performance.now();
+      const { appId } = await checkedJson(
+        await recipient(`shared-blueprints/${id}/install`, { workspaceId, requestId }),
+      );
+      const view = await checkedJson(await recipient(`apps/${appId}`));
+      const elapsed = performance.now() - start;
+      assert.deepEqual(view, { title: spec.title, items: [] });
+      const process = db.prepare("SELECT id FROM process WHERE org_id = ? AND app_id = ?").get(org, appId);
+      await kernel.stopProcess(member, process.id);
+      return elapsed;
+    };
+  }
+
   async function confirmation() {
     const { draftId } = store.appDrafts.create(owner, chat.id, spec);
     const start = performance.now();
@@ -79,15 +106,15 @@ try {
     return elapsed;
   }
 
+  const times = { confirmation: [], direct: [], ...(install && { install: [] }) };
+  const sides = { confirmation, direct, ...(install && { install }) };
+  const order = Object.keys(sides);
   for (let sample = 0; sample < WARMUP; sample++) {
-    await confirmation();
-    await direct();
+    for (const side of order) await sides[side]();
   }
-  const times = { confirmation: [], direct: [] };
-  const sides = { confirmation, direct };
   for (let sample = 0; sample < SAMPLES; sample++) {
-    const order = sample % 2 === 0 ? ["confirmation", "direct"] : ["direct", "confirmation"];
-    for (const side of order) times[side].push(await sides[side]());
+    const first = sample % order.length;
+    for (const side of [...order.slice(first), ...order.slice(0, first)]) times[side].push(await sides[side]());
   }
   const added = p95(times.confirmation) - p95(times.direct);
   for (const [side, values] of Object.entries(times)) {

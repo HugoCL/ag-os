@@ -4,7 +4,7 @@ import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
-import { ChatShareDialog, SharedChat } from "./chat-sharing";
+import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
@@ -555,7 +555,7 @@ function Shell() {
   const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
   const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
   const [railOpen, setRailOpen] = useState(false);
-  const [shareDialog, setShareDialog] = useState<{ chatId?: string }>();
+  const [shareDialog, setShareDialog] = useState<ShareTarget>();
 
   useEffect(() => {
     fetch("/shell/session")
@@ -750,15 +750,18 @@ function Shell() {
                 </ul>
               ) : null}
             </nav>
-            <button type="button" onClick={() => setShareDialog({})}>
+            <button type="button" onClick={() => setShareDialog({ kind: "chat" })}>
               Accesos compartidos
+            </button>
+            <button type="button" onClick={() => setShareDialog({ kind: "blueprint" })}>
+              Accesos a Blueprints
             </button>
           </aside>
           <main>
             {logoutError && <p role="alert">No se pudo cerrar la sesión.</p>}
             {!activeApp && activeChatId && (
               <div className="share-actions">
-                <button type="button" onClick={() => setShareDialog({ chatId: activeChatId })}>
+                <button type="button" onClick={() => setShareDialog({ kind: "chat", id: activeChatId })}>
                   Compartir
                 </button>
               </div>
@@ -772,7 +775,11 @@ function Shell() {
                 <p role="status">Cargando apps…</p>
               )
             ) : activeApp ? (
-              <RunningApp key={activeApp} id={activeApp} />
+              <RunningApp
+                key={activeApp}
+                id={activeApp}
+                onShare={() => setShareDialog({ kind: "blueprint", id: activeApp })}
+              />
             ) : (
               <ChatThread
                 key={threadKey}
@@ -789,7 +796,7 @@ function Shell() {
               />
             )}
           </main>
-          {shareDialog && <ChatShareDialog chatId={shareDialog.chatId} onClose={() => setShareDialog(undefined)} />}
+          {shareDialog && <ShareDialog target={shareDialog} onClose={() => setShareDialog(undefined)} />}
         </div>
       ) : (
         <main>
@@ -815,7 +822,8 @@ function Shell() {
 }
 
 const root = document.getElementById("root");
-const sharedId = window.location.pathname.match(/^\/shell\/shared-chats\/([0-9a-f-]{36})$/u)?.[1];
+const [, shareKind, sharedId] =
+  window.location.pathname.match(/^\/shell\/shared-(chats|blueprints)\/([0-9a-f-]{36})$/u) ?? [];
 if (root) {
   if (sharedId) {
     restoreTheme(
@@ -825,5 +833,15 @@ if (root) {
       defaultPreset,
     );
   }
-  createRoot(root).render(sharedId ? <SharedChat id={sharedId} loginPath={loginPath} /> : <Shell />);
+  createRoot(root).render(
+    sharedId ? (
+      shareKind === "blueprints" ? (
+        <SharedBlueprint id={sharedId} loginPath={loginPath} />
+      ) : (
+        <SharedChat id={sharedId} loginPath={loginPath} />
+      )
+    ) : (
+      <Shell />
+    ),
+  );
 }

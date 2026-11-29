@@ -3,11 +3,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type createReply, replayReply } from "@ag-os/agent";
-import { type AppId, StoreInputError, sha256 } from "@ag-os/protocol";
-import { sharedChatPath } from "./chat-shares.ts";
+import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle } from "./chat-store.ts";
 import type { createOidc } from "./oidc.ts";
+import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
 import { parseSourceSelection } from "./source-rows.ts";
 import type { Store } from "./store.ts";
@@ -44,6 +44,23 @@ async function readJsonObject(request: IncomingMessage): Promise<Record<string, 
 
 function sendJson(response: ServerResponse, status: number, payload: unknown) {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(payload));
+}
+
+function shareRequest(body: Record<string, unknown>) {
+  const email = typeof body.email === "string" ? body.email.trim() : undefined;
+  const { version } = body;
+  if (
+    Object.keys(body).length !== 2 ||
+    !email ||
+    email.length > 254 ||
+    !email.isWellFormed() ||
+    /\s|\p{Cc}/u.test(email) ||
+    typeof version !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(version)
+  ) {
+    return;
+  }
+  return { email, version };
 }
 
 function authenticate(request: IncomingMessage, oidc: Awaited<ReturnType<typeof createOidc>>) {
@@ -93,7 +110,13 @@ function parseRenameBody(input: Record<string, unknown>): string | undefined {
 
 export function createShell(
   origin: string,
-  { chats, appDrafts, appAccess, chatShares: shares }: Pick<Store, "chats" | "appDrafts" | "appAccess" | "chatShares">,
+  {
+    chats,
+    appDrafts,
+    appAccess,
+    chatShares,
+    blueprints,
+  }: Pick<Store, "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints">,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
@@ -135,7 +158,7 @@ export function createShell(
           path === "/shell" ||
           path === "/shell/apps" ||
           /^\/shell\/(chats|apps)\/[A-Za-z0-9-]+$/.test(path) ||
-          sharedChatPath.test(path)
+          sharedPagePath.test(path)
         ) {
           return serveStatic(response, "index.html", "text/html");
         }
@@ -166,7 +189,7 @@ export function createShell(
           recipient_unavailable: [404, "Destinatario no disponible."],
         } as const;
         if (request.method === "GET") {
-          const result = shares.preview(user, chatId);
+          const result = chatShares.preview(user, chatId);
           if (result.status === "ready") {
             return sendJson(response, 200, { snapshot: result.snapshot, version: result.version });
           }
@@ -177,20 +200,9 @@ export function createShell(
           const body = await readJsonObject(request);
           if (typeof body === "number") return response.writeHead(body).end();
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-          const email = typeof body.email === "string" ? body.email.trim() : undefined;
-          const { version } = body;
-          if (
-            Object.keys(body).length !== 2 ||
-            !email ||
-            email.length > 254 ||
-            !email.isWellFormed() ||
-            /\s|\p{Cc}/u.test(email) ||
-            typeof version !== "string" ||
-            !/^[0-9a-f]{64}$/u.test(version)
-          ) {
-            return response.writeHead(400).end();
-          }
-          const result = shares.issue(user, chatId, email, version);
+          const input = shareRequest(body);
+          if (!input) return response.writeHead(400).end();
+          const result = chatShares.issue(user, chatId, input.email, input.version);
           if (result.status === "issued") return sendJson(response, 201, { id: result.id });
           const [status, error] = unavailable[result.status];
           return sendJson(response, status, { error });
@@ -199,16 +211,84 @@ export function createShell(
       }
 
       if (request.method === "GET" && path === "/shell/api/share-grants") {
-        return sendJson(response, 200, { grants: shares.list(user) });
+        return sendJson(response, 200, { grants: chatShares.grants.list(user) });
       }
 
       const sharedId = path.match(/^\/shell\/api\/shared-chats\/([0-9a-f-]{36})$/u)?.[1];
       if (sharedId) {
         if (request.method === "GET") {
-          const snapshot = shares.read(user, sharedId);
+          const snapshot = chatShares.grants.read(user, sharedId);
           if (snapshot) return sendJson(response, 200, snapshot);
         }
-        if (request.method === "DELETE" && shares.revoke(user, sharedId)) return response.writeHead(204).end();
+        if (request.method === "DELETE" && chatShares.grants.revoke(user, sharedId))
+          return response.writeHead(204).end();
+        return response.writeHead(404).end();
+      }
+
+      const blueprintApp = path.match(/^\/shell\/api\/apps\/([A-Za-z0-9-]+)\/blueprint$/u)?.[1];
+      if (blueprintApp) {
+        const unavailable = {
+          not_found: [404, "App no disponible."],
+          private: [409, "Las apps con datos de fuentes no se pueden compartir."],
+          changed: [409, "La app cambió. Revisa la vista previa antes de compartir."],
+          recipient_unavailable: [404, "Destinatario no disponible."],
+        } as const;
+        if (request.method === "GET") {
+          const result = blueprints.preview(user, blueprintApp);
+          if (result.status === "ready") return sendJson(response, 200, { spec: result.spec, version: result.version });
+          const [status, error] = unavailable[result.status];
+          return sendJson(response, status, { error });
+        }
+        if (request.method === "POST") {
+          const body = await readJsonObject(request);
+          if (typeof body === "number") return response.writeHead(body).end();
+          if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+          const input = shareRequest(body);
+          if (!input) return response.writeHead(400).end();
+          const result = blueprints.issue(user, blueprintApp, input.email, input.version);
+          if (result.status === "issued") return sendJson(response, 201, { id: result.id });
+          const [status, error] = unavailable[result.status];
+          return sendJson(response, status, { error });
+        }
+        return response.writeHead(405).end();
+      }
+
+      if (request.method === "GET" && path === "/shell/api/blueprint-grants") {
+        return sendJson(response, 200, { grants: blueprints.grants.list(user) });
+      }
+
+      const blueprint = path.match(/^\/shell\/api\/shared-blueprints\/([0-9a-f-]{36})(\/install)?$/u);
+      if (blueprint?.[1]) {
+        const [, id, install] = blueprint;
+        if (!install && request.method === "GET") {
+          const spec = blueprints.grants.read(user, id);
+          if (spec) return sendJson(response, 200, { spec });
+        } else if (!install && request.method === "DELETE" && blueprints.grants.revoke(user, id)) {
+          return response.writeHead(204).end();
+        } else if (install && request.method === "POST") {
+          const body = await readJsonObject(request);
+          if (typeof body === "number") return response.writeHead(body).end();
+          if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+          const { requestId, workspaceId } = body;
+          if (
+            Object.keys(body).length !== 2 ||
+            typeof requestId !== "string" ||
+            !/^[A-Za-z0-9-]{1,128}$/u.test(requestId) ||
+            (workspaceId !== null && (typeof workspaceId !== "string" || !/^[0-9a-f-]{36}$/u.test(workspaceId)))
+          ) {
+            return response.writeHead(400).end();
+          }
+          try {
+            const result = blueprints.install(user, id, workspaceId as WorkspaceId | null, requestId);
+            if (typeof result === "object") return sendJson(response, 200, result);
+            if (result === "request_conflict") {
+              return sendJson(response, 409, { error: "La solicitud ya se usó para otra instalación." });
+            }
+          } catch (error) {
+            if (!(error instanceof StoreInputError)) throw error;
+            return sendJson(response, 409, { error: "No se pudo instalar la app." });
+          }
+        }
         return response.writeHead(404).end();
       }
 

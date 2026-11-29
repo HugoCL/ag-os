@@ -404,6 +404,52 @@ const migrations = [
     ) STRICT;
     CREATE INDEX chat_share_owner ON chat_share (org_id, owner_id, created_at DESC, id DESC);
   `,
+  `
+    CREATE TABLE recipient_grant (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('chat_share', 'blueprint_share')),
+      owner_id TEXT NOT NULL,
+      recipient_id TEXT NOT NULL,
+      recipient_email TEXT NOT NULL,
+      payload TEXT NOT NULL CHECK (json_valid(payload)),
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, owner_id) REFERENCES user(org_id, id),
+      FOREIGN KEY (org_id, recipient_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE INDEX recipient_grant_owner ON recipient_grant (org_id, kind, owner_id, created_at DESC, id DESC);
+    INSERT INTO recipient_grant
+      SELECT org_id, id, 'chat_share', owner_id, recipient_id, recipient_email,
+             json_object('title', title, 'messages', json(messages)), created_at, revoked_at
+      FROM chat_share;
+    DROP TABLE chat_share;
+
+    CREATE TABLE blueprint_install (
+      org_id TEXT NOT NULL,
+      recipient_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      share_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      spec TEXT NOT NULL CHECK (json_valid(spec)),
+      installed_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, recipient_id, request_id),
+      UNIQUE (org_id, app_id),
+      FOREIGN KEY (org_id, recipient_id) REFERENCES user(org_id, id),
+      FOREIGN KEY (org_id, share_id) REFERENCES recipient_grant(org_id, id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+
+    CREATE VIEW shell_app_spec AS
+      SELECT d.org_id, d.app_id, d.spec, d.source_seed IS NOT NULL AS sourced, d.updated_at
+      FROM app_draft d WHERE d.app_id IS NOT NULL
+      UNION ALL
+      SELECT org_id, app_id, spec, 0, installed_at
+      FROM blueprint_install;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

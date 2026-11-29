@@ -97,7 +97,9 @@ export class AppAccess {
   }
 
   isChecklist({ org, appId }: Publication) {
-    return this.#db.prepare("SELECT 1 FROM app_draft WHERE org_id = ? AND app_id = ?").get(org, appId) !== undefined;
+    return (
+      this.#db.prepare("SELECT 1 FROM shell_app_spec WHERE org_id = ? AND app_id = ?").get(org, appId) !== undefined
+    );
   }
 
   configureProviders(org: OrgId, providers: ReadonlyMap<AppId, readonly AppProviderChoice[]>) {

@@ -133,7 +133,7 @@ export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() 
   );
 }
 
-export function RunningApp({ id }: { id: string }) {
+export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
   const [view, setView] = useState<Checklist>();
   const [access, setAccess] = useState<AppAccess>();
   const [error, setError] = useState("");
@@ -183,12 +183,21 @@ export function RunningApp({ id }: { id: string }) {
     <section className="app-view" aria-labelledby="app-heading">
       <a href="/shell/apps">Volver a tus apps</a>
       <h1 id="app-heading">{view?.title ?? "App"}</h1>
-      {view?.private && <p className="muted">App privada</p>}
+      {view?.private ? (
+        <p className="muted">App privada. Las apps con datos de fuentes no se pueden compartir.</p>
+      ) : (
+        (view || access) && (
+          <button type="button" onClick={onShare}>
+            Compartir como Blueprint
+          </button>
+        )
+      )}
       {error && <p role="alert">{error}</p>}
       {!view && !access && !error && <p role="status">Cargando app…</p>}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (
         <>
+          {view.items.length === 0 && <p className="muted">Todavía no hay tareas.</p>}
           <UiSurface
             surface={checklist(
               "Tareas",

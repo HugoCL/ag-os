@@ -296,6 +296,121 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   assert.equal((await issue(`${sourced}/share`, beforeSource.version)).status, 409);
 });
 
+test("a Blueprint installs an empty independent app for an actively granted recipient", async (t) => {
+  const issuer = await startIssuer();
+  const model = await startModelFixture();
+  t.after(issuer.close);
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const owner = await app.signIn("blueprint-owner@example.test");
+  const recipient = await app.signIn("blueprint-recipient@example.test");
+  const other = await app.signIn("blueprint-other@example.test");
+  const request = (path: string, cookie = owner, body?: object, method = body ? "POST" : "GET") =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie, origin: app.origin, "content-type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  async function json<T>(response: Response, status = 200) {
+    assert.equal(response.status, status, response.url);
+    return (await response.json()) as T;
+  }
+  const { chat } = await json<{ chat: { id: string; workspaceId: string } }>(await request("chats", owner, {}), 201);
+  await (
+    await request(`chats/${chat.id}/messages`, owner, {
+      prompt: "Crea una app de lista para la mudanza",
+      requestId: "brief",
+    })
+  ).text();
+  const { drafts } = await json<{ drafts: { id: string }[] }>(await request(`chats/${chat.id}`));
+  const [draft] = drafts;
+  assert.ok(draft);
+  assert.equal((await request(`apps/${draft.id}/blueprint`)).status, 404);
+  const { appId } = await json<{ appId: string }>(await request(`drafts/${draft.id}/confirm`, owner, {}));
+  const appPath = `apps/${appId}`;
+  assert.equal((await request(`${appPath}/add`, owner, { text: "Private item" })).status, 200);
+  const publishPath = `${appPath}/blueprint`;
+  assert.equal((await request(publishPath, other)).status, 404);
+  const preview = await request(publishPath);
+  const { spec, version } = await json<{ spec: { title: string }; version: string }>(preview);
+  assert.deepEqual(spec, { version: 1, kind: "checklist", title: "Lista de mudanza" });
+  const email = "blueprint-recipient@example.test";
+  assert.equal((await request(publishPath, owner, { email, version: "a".repeat(64) })).status, 409);
+  assert.equal((await request(publishPath, owner, { email, version, spec })).status, 400);
+  const published = await request(publishPath, owner, { email, version });
+  const { id } = await json<{ id: string }>(published, 201);
+  const shared = `/shell/api/shared-blueprints/${id}`;
+  assert.equal((await app.request(shared)).status, 401);
+  const path = `shared-blueprints/${id}`;
+  assert.equal((await request(path, owner)).status, 404);
+  assert.equal((await request(path, other)).status, 404);
+  assert.equal((await request(`shared-chats/${id}`, recipient)).status, 404);
+  const { callback, attempt } = await app.begin(
+    "blueprint-recipient@example.test",
+    `/auth/shell/login?next=/shell/shared-blueprints/${id}`,
+  );
+  assert.equal(
+    (await app.request(callback.href, { headers: { cookie: attempt } })).headers.get("location"),
+    `/shell/shared-blueprints/${id}`,
+  );
+  assert.deepEqual(await json(await request("blueprint-grants", recipient)), { grants: [] });
+  const ownerGrants = await json<{
+    grants: { id: string; title: string; recipientEmail: string; revokedAt: number | null }[];
+  }>(await request("blueprint-grants"));
+  assert.deepEqual(
+    ownerGrants.grants.map(({ id, title, recipientEmail, revokedAt }) => ({ id, title, recipientEmail, revokedAt })),
+    [{ id, title: spec.title, recipientEmail: email, revokedAt: null }],
+  );
+  const allowed = await request(path, recipient);
+  assert.equal(allowed.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await allowed.json(), { spec });
+  const install = (body: object, cookie = recipient) => request(`${path}/install`, cookie, body);
+  assert.equal((await install({ workspaceId: chat.workspaceId, requestId: "same" })).status, 404);
+  assert.equal((await install({ workspaceId: null, requestId: "same" }, other)).status, 404);
+  const copies = await Promise.all(
+    Array.from({ length: 2 }, async () => {
+      const response = await install({ workspaceId: null, requestId: "same" });
+      return (await json<{ appId: string }>(response)).appId;
+    }),
+  );
+  const [copy] = copies;
+  assert.ok(copy && copy !== appId);
+  assert.deepEqual(copies, [copy, copy]);
+  const { workspaces } = await json<{ workspaces: { id: string }[] }>(await request("workspaces", recipient));
+  assert.equal(workspaces.length, 1);
+  const workspaceId = workspaces[0]?.id;
+  assert.deepEqual(await (await request("apps", recipient)).json(), { apps: [{ id: copy, name: spec.title }] });
+  assert.equal((await request(appPath, recipient)).status, 404);
+  assert.equal((await request(`apps/${copy}`, owner)).status, 404);
+  assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), { title: spec.title, items: [] });
+  await request(`apps/${copy}/add`, recipient, { text: "Recipient item" });
+  const original = await json<{ items: { text: string; done: boolean }[] }>(await request(appPath));
+  assert.equal(original.items.at(-1)?.text, "Private item");
+  assert.ok(!original.items.some(({ text }) => text === "Recipient item"));
+  {
+    using db = new DatabaseSync(app.db, { readOnly: true });
+    assert.deepEqual(
+      db
+        .prepare("SELECT binding, methods FROM capability_grant WHERE app_id = ?")
+        .all(copy)
+        .map((row) => ({ ...row })),
+      [{ binding: "ITEMS", methods: '["get","put"]' }],
+    );
+  }
+  assert.equal((await request(path, recipient, undefined, "DELETE")).status, 404);
+  if (!live) await app.restart();
+  assert.deepEqual(await json(await install({ workspaceId, requestId: "same" })), { appId: copy });
+  assert.equal((await request(path, owner, undefined, "DELETE")).status, 204);
+  if (!live) await app.restart();
+  assert.equal((await request(path, recipient)).status, 404);
+  assert.equal((await install({ workspaceId, requestId: "new" })).status, 404);
+  assert.equal((await install({ workspaceId, requestId: "same" })).status, 404);
+  assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), {
+    title: spec.title,
+    items: [{ text: "Recipient item", done: false }],
+  });
+});
+
 test("sourced chat history cannot reach an external model without opt-in, even with no source policy", async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);

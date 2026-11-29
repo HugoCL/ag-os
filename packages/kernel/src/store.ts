@@ -33,13 +33,15 @@ import type {
 import { canonicalBundle, DEFAULT_HOST_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { transition } from "./actions.ts";
 import { AppAccess } from "./app-access.ts";
-import { AppDrafts, compileChecklist } from "./app-drafts.ts";
+import { AppDrafts, compileChecklist, type ProvisionChecklist } from "./app-drafts.ts";
 import { Audit } from "./audit.ts";
+import { Blueprints } from "./blueprints.ts";
 import { ChatShares } from "./chat-shares.ts";
 import { ChatStore } from "./chat-store.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
+import { RecipientGrants } from "./recipient-grants.ts";
 import { kv, type ResourceMethod, resourceType } from "./resources.ts";
 import { type SqlMode, SqlPool } from "./sqlite.ts";
 
@@ -115,6 +117,7 @@ export class Store {
   readonly chatShares: ChatShares;
   readonly appAccess: AppAccess;
   readonly appDrafts: AppDrafts;
+  readonly blueprints: Blueprints;
 
   constructor(path: string, options: StoreOptions = {}) {
     this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
@@ -133,9 +136,9 @@ export class Store {
     this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
     this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
-    this.chatShares = new ChatShares(this.#db, this.chats, this.#audit);
+    this.chatShares = new ChatShares(this.#db, this.chats, new RecipientGrants(this.#db, this.#audit, "chat_share"));
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
-    this.appDrafts = new AppDrafts(this.#db, (user, workspaceId, spec, seed) => {
+    const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) => {
       const { entry, files } = compileChecklist(spec, seed !== undefined);
       const bundle = this.uploadBundle(user, entry, files, workspaceId);
       const app = this.createApp(user, spec.title, workspaceId, bundle.id, "container");
@@ -148,7 +151,15 @@ export class Store {
         ]);
       }
       return app.id;
-    });
+    };
+    this.appDrafts = new AppDrafts(this.#db, provisionChecklist);
+    this.blueprints = new Blueprints(
+      this.#db,
+      this.chats,
+      provisionChecklist,
+      this.#audit,
+      new RecipientGrants(this.#db, this.#audit, "blueprint_share"),
+    );
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);
@@ -216,7 +227,7 @@ export class Store {
   createWorkspace(scope: Scope, rawName: unknown): Workspace {
     const { org, actor } = scopeOf(scope);
     const workspace = { id: randomUUID() as WorkspaceId, name: nameFrom(rawName) };
-    return transaction(this.#db, () => {
+    return this.#write(() => {
       this.#db
         .prepare("INSERT INTO workspace (org_id, id, name, owner_id) VALUES (?, ?, ?, ?)")
         .run(org, workspace.id, workspace.name, actor);

@@ -11,8 +11,10 @@ const entry = "checklist-app.js";
 const template = readFileSync(new URL(entry, import.meta.url), "utf8");
 const sourcedSpec: AppSpec = { version: 1, kind: "checklist", title: "Lista de la fuente", items: [] };
 
-export function compileChecklist(input: AppSpec, sourced = false) {
-  const spec = sourced ? sourcedSpec : appSpecSchema.parse(input);
+export type BlueprintSpec = Pick<AppSpec, "version" | "kind" | "title">;
+
+export function compileChecklist(input: AppSpec | BlueprintSpec, sourced = false) {
+  const spec = sourced ? sourcedSpec : "items" in input ? appSpecSchema.parse(input) : { ...input, items: [] };
   const json = JSON.stringify({
     version: spec.version,
     kind: spec.kind,
@@ -25,7 +27,12 @@ export function compileChecklist(input: AppSpec, sourced = false) {
 }
 
 type ResolveSelection = ReturnType<typeof createChatSources>["resolveSelection"];
-type Provision = (user: Identity, workspaceId: WorkspaceId, spec: AppSpec, seed?: string[]) => AppId;
+export type ProvisionChecklist = (
+  user: Identity,
+  workspaceId: WorkspaceId,
+  spec: AppSpec | BlueprintSpec,
+  seed?: string[],
+) => AppId;
 type Draft = { id: string; spec: AppSpec; sourced?: true } & (
   | { state: "previewed" | "cancelled"; appId: null }
   | { state: "confirmed"; appId: AppId }
@@ -45,9 +52,9 @@ function toDraft(row: Record<string, SQLOutputValue>, items: string[] = []): Dra
 
 export class AppDrafts {
   #db: DatabaseSync;
-  #provision: Provision;
+  #provision: ProvisionChecklist;
 
-  constructor(db: DatabaseSync, provision: Provision) {
+  constructor(db: DatabaseSync, provision: ProvisionChecklist) {
     this.#db = db;
     this.#provision = provision;
   }
@@ -131,8 +138,8 @@ export class AppDrafts {
   apps(user: Identity) {
     return this.#db
       .prepare(
-        `SELECT a.id, a.name, d.source_seed IS NOT NULL AS sourced FROM app a
-         JOIN app_draft d ON d.org_id = a.org_id AND d.app_id = a.id
+        `SELECT a.id, a.name, d.sourced FROM app a
+         JOIN shell_app_spec d ON d.org_id = a.org_id AND d.app_id = a.id
          JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
          WHERE a.org_id = ? AND w.owner_id = ? ORDER BY d.updated_at DESC, a.id`,
       )
@@ -147,8 +154,8 @@ export class AppDrafts {
   app(user: Identity, id: string) {
     const row = this.#db
       .prepare(
-        `SELECT a.id, d.source_seed IS NOT NULL AS sourced FROM app a
-         JOIN app_draft d ON d.org_id = a.org_id AND d.app_id = a.id
+        `SELECT a.id, d.sourced FROM app a
+         JOIN shell_app_spec d ON d.org_id = a.org_id AND d.app_id = a.id
          JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
          WHERE a.org_id = ? AND w.owner_id = ? AND a.id = ?`,
       )
