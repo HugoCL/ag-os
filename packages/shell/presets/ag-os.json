@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "name": "ag-os",
+  "fonts": { "body": ["system-ui", "sans-serif"], "heading": ["system-ui", "sans-serif"] },
+  "scale": 1,
+  "radius": 0.75,
+  "colors": {
+    "light": {
+      "background": "#f7f8fc",
+      "foreground": "#202337",
+      "card": "#ffffff",
+      "mutedForeground": "#565b72",
+      "secondary": "#e8ebfb",
+      "border": "#a4a9bd",
+      "primary": "#4235ad",
+      "primaryForeground": "#ffffff",
+      "ring": "#4837c8"
+    },
+    "dark": {
+      "background": "#14151f",
+      "foreground": "#eef0fa",
+      "card": "#1f2131",
+      "mutedForeground": "#b6bcd5",
+      "secondary": "#323763",
+      "border": "#666d8a",
+      "primary": "#b9b3ff",
+      "primaryForeground": "#171038",
+      "ring": "#c7beff"
+    }
+  }
+}
