@@ -42,9 +42,14 @@ export class ChatShares {
       const preview = this.preview(user, chatId);
       if (preview.status !== "ready") return preview;
       if (preview.version !== version) return { status: "changed" } as const;
+      const separator = email.lastIndexOf("@");
+      if (separator <= 0 || separator === email.length - 1) return { status: "recipient_unavailable" } as const;
+      const local = email.slice(0, separator + 1);
+      const domain = email.slice(separator + 1).toLowerCase();
       const recipients = this.#db
-        .prepare("SELECT id, email FROM user WHERE org_id = ? AND email = ? COLLATE NOCASE LIMIT 2")
-        .all(user.orgId, email);
+        .prepare("SELECT id, email FROM user WHERE org_id = ? AND substr(email, 1, length(?)) = ?")
+        .all(user.orgId, local, local)
+        .filter((row) => typeof row.email === "string" && row.email.slice(separator + 1).toLowerCase() === domain);
       const recipient = recipients[0];
       if (
         recipients.length !== 1 ||

@@ -165,6 +165,7 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   const foreign = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
   const owner = await app.signIn("owner@example.test");
   const recipient = await app.signIn("recipient@example.test");
+  const otherLocalPart = await app.signIn("Recipient@example.test");
   const uninvited = await app.signIn("stranger@example.test");
   const otherOrg = await foreign.signIn("recipient@example.test");
   await foreign.signIn("foreign-only@example.test");
@@ -213,7 +214,8 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
     (await issue(previewPath, current.version, "recipient@example.test", "https://foreign.test")).status,
     403,
   );
-  const grant = await issue(previewPath, current.version);
+  assert.equal((await issue(previewPath, current.version, "RECIPIENT@example.test")).status, 404);
+  const grant = await issue(previewPath, current.version, "recipient@EXAMPLE.TEST");
   assert.equal(grant.status, 201);
   const { id } = (await grant.json()) as { id: string };
   const share = `/shell/api/shared-chats/${id}`;
@@ -223,6 +225,7 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   assert.equal((await app.request(share)).status, 401);
   assert.equal((await get(share, owner)).status, 404);
   assert.equal((await get(share, uninvited)).status, 404);
+  assert.equal((await get(share, otherLocalPart)).status, 404);
   assert.equal((await foreign.request(share, { headers: { cookie: otherOrg } })).status, 404);
   assert.equal((await get(chat, recipient)).status, 404);
   assert.equal((await get(share.replace(id, "a".repeat(36)), recipient)).status, 404);
