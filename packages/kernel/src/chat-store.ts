@@ -249,7 +249,7 @@ export class ChatStore {
       let budget = Math.max(0, MAX_HISTORY_CHARS - prompt.length);
       for (let i = prior.length - 1; i >= 0; i--) {
         const row = prior[i];
-        if (!row || row.state !== "completed") continue;
+        if (row?.state !== "completed") continue;
         const userMessage = row.userMessage as string;
         const assistantMessage =
           typeof row.assistantMessage === "string" && row.assistantMessage.length > 0 ? row.assistantMessage : null;
