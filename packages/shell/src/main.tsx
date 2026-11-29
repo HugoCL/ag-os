@@ -22,6 +22,7 @@ const transport = new DefaultChatTransport({
 
 function Chat() {
   const conversation = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState("");
   const { messages, status, sendMessage, regenerate, stop } = useChat({
@@ -34,11 +35,12 @@ function Chat() {
   });
   useEffect(() => {
     const transcript = conversation.current;
+    const form = composer.current;
     const page = document.scrollingElement;
-    if (!transcript || !page) return;
+    if (!transcript || !form || !page) return;
 
     const nearBottom = () => page.scrollHeight - page.clientHeight - page.scrollTop <= 24;
-    let following = nearBottom();
+    let following = true;
     const updateFollowing = () => {
       following = nearBottom();
     };
@@ -48,6 +50,7 @@ function Chat() {
 
     window.addEventListener("scroll", updateFollowing, { passive: true });
     observer.observe(transcript);
+    observer.observe(form);
     return () => {
       observer.disconnect();
       window.removeEventListener("scroll", updateFollowing);
@@ -97,7 +100,7 @@ function Chat() {
           </section>
         )}
       </div>
-      <form className="composer" onSubmit={send}>
+      <form className="composer" ref={composer} onSubmit={send}>
         <label htmlFor="prompt">Tu mensaje</label>
         <textarea
           id="prompt"
