@@ -165,7 +165,10 @@ export class ContainerProcess implements ProcessHandle {
     child.stdout.on("data", (chunk: Buffer) => {
       if (!this.#alive) return;
       try {
-        for (const frame of this.#reader.push(chunk)) this.#receive(frame);
+        for (const frame of this.#reader.push(chunk)) {
+          if (!this.#alive) return;
+          this.#receive(frame);
+        }
       } catch {
         this.#violate();
       }
@@ -221,6 +224,7 @@ export class ContainerProcess implements ProcessHandle {
 
   async #answer(id: number, binding: string, method: string, args: JsonValue[]) {
     let result: CallResult;
+    if (!this.#alive) return;
     try {
       result = await this.#kernel.call(binding, method, args);
     } catch {

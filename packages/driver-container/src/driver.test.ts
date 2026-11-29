@@ -71,3 +71,13 @@ test("a guest may use its bindings while it starts, before ready", async () => {
   assert.deepEqual(calls, ["NOTES.get"]);
   await handle.stop();
 });
+
+test("frames after a protocol violation in the same chunk reach no resource", async () => {
+  const { handle, calls } = guest(`
+    process.stdin.once("data", () =>
+      process.stdout.write('{"type":"result","id":9,"result":{"status":"done","value":1}}\\n' + ${JSON.stringify(call(0))} + "\\n"));
+    setInterval(() => {}, 1000);`);
+  await handle.start("main.js", ["NOTES"]).catch(() => {});
+  assert.equal(await handle.exited, "protocol_violation");
+  assert.deepEqual(calls, []);
+});
