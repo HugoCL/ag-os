@@ -12,6 +12,8 @@
     "@ag-os/driver-container": "workspace:*",
     "@ag-os/protocol": "workspace:*",
     "capnweb": "0.13.1",
+    "jose": "6.2.18",
+    "openid-client": "6.9.1",
     "ws": "8.23.0"
   },
   "devDependencies": {

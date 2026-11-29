@@ -1,7 +1,6 @@
 import type {
   GuestCalls,
   JsonValue,
-  OrgId,
   ProcessHandle,
   ProcessId,
   ProcessInfo,
@@ -10,6 +9,7 @@ import type {
   RuntimeDriver,
 } from "@ag-os/protocol";
 import { DEFAULT_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter } from "./limits.ts";
 import type { Store } from "./store.ts";
 
@@ -21,7 +21,7 @@ export type KernelOptions = {
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
 
-type Running = { org: OrgId; info: ProcessInfo; handle: ProcessHandle };
+type Running = { scope: Scope; info: ProcessInfo; handle: ProcessHandle };
 
 /** Starts, invokes, and stops processes. Drivers carry the calls; every capability call goes to Store.dispatch. */
 export class Kernel {
@@ -51,8 +51,9 @@ export class Kernel {
     return driver;
   }
 
-  async startApp(org: OrgId, appId: unknown): Promise<ProcessInfo> {
-    const { process, runtime, bundle, bindings } = this.#store.startProcess(org, appId);
+  async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
+    const { org } = scopeOf(scope);
+    const { process, runtime, bundle, bindings } = this.#store.startProcess(scope, appId);
     const clock = this.#clock ?? (() => performance.now());
     const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, clock);
     const lastRefusalAudit = new Map<string, number>();
@@ -84,26 +85,30 @@ export class Kernel {
       );
     } catch (error) {
       const reason = error instanceof GuestError ? error.code : "start_failed";
-      this.#store.endProcess(org, process.id, reason);
+      this.#store.endProcess(scope, process.id, reason);
       throw new StoreInputError("La app no pudo iniciar.");
     }
-    this.#running.set(process.id, { org, info: process, handle });
+    this.#running.set(process.id, { scope, info: process, handle });
     void handle.exited.then((reason) => {
       if (this.#running.get(process.id)?.handle !== handle) return;
       this.#running.delete(process.id);
-      this.#store.endProcess(org, process.id, reason);
+      this.#store.endProcess(scope, process.id, reason);
     });
     return process;
   }
 
-  #find(org: OrgId, processId: unknown): Running {
+  #find(scope: Scope, processId: unknown): Running {
     const running = typeof processId === "string" ? this.#running.get(processId as ProcessId) : undefined;
-    if (!running || running.org !== org) throw new StoreInputError("Proceso no disponible.");
-    return running;
+    if (running) {
+      const { org, actor } = scopeOf(scope);
+      const owner = scopeOf(running.scope);
+      if (owner.org === org && owner.actor === actor) return running;
+    }
+    throw new StoreInputError("Proceso no disponible.");
   }
 
-  async invoke(org: OrgId, processId: unknown, method: unknown, args: unknown): Promise<JsonValue> {
-    const { handle } = this.#find(org, processId);
+  async invoke(scope: Scope, processId: unknown, method: unknown, args: unknown): Promise<JsonValue> {
+    const { handle } = this.#find(scope, processId);
     const parsed = parseJsonValue(args);
     if (typeof method !== "string" || !parsed.ok || !Array.isArray(parsed.value)) {
       throw new StoreInputError("Argumentos no válidos.");
@@ -119,19 +124,19 @@ export class Kernel {
     }
   }
 
-  async stopProcess(org: OrgId, processId: unknown): Promise<ProcessInfo> {
-    const running = this.#find(org, processId);
+  async stopProcess(scope: Scope, processId: unknown): Promise<ProcessInfo> {
+    const running = this.#find(scope, processId);
     this.#running.delete(running.info.id);
     try {
       await running.handle.stop();
     } finally {
-      this.#store.endProcess(org, running.info.id, "stopped");
+      this.#store.endProcess(scope, running.info.id, "stopped");
     }
     return running.info;
   }
 
   async shutdown(): Promise<void> {
-    for (const running of [...this.#running.values()]) await this.stopProcess(running.org, running.info.id);
+    for (const running of [...this.#running.values()]) await this.stopProcess(running.scope, running.info.id);
     for (const driver of this.#started.values()) await driver.shutdown();
     this.#started.clear();
   }

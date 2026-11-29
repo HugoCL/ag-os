@@ -21,6 +21,24 @@ const bytes = Uint8Array.of(0, 255);
 const file = { path: "main.js", bytes };
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
+test("sessions and API tokens are valid only for their org and configured issuer", (t) => {
+  const { store, org } = fixture(t);
+  const otherOrg = store.createOrg();
+  const issuer = "https://issuer.example.test";
+  const session = store.identity.signIn(org, issuer, "subject", "member@example.test", "member", Date.now() + 60_000);
+  const user = store.identity.authenticate(org, issuer, "session", session);
+  assert.ok(user);
+  const { token } = store.identity.createToken(user, "terminal", 60);
+  for (const [kind, value] of [
+    ["session", session],
+    ["api_token", token],
+  ] as const) {
+    assert.equal(store.identity.authenticate(org, issuer, kind, value)?.id, user.id);
+    assert.equal(store.identity.authenticate(otherOrg, issuer, kind, value), undefined);
+    assert.equal(store.identity.authenticate(org, "https://other.example.test", kind, value), undefined);
+  }
+});
+
 test("stores a byte-sorted, immutable bundle and keeps an audit chain across restarts", (t) => {
   const { path, store, org } = fixture(t);
   const workspace = store.createWorkspace(org, "Taller");

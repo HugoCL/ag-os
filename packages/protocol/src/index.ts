@@ -9,6 +9,8 @@ export {
 } from "./bundle.ts";
 export type { CallResult, Frame } from "./guest.ts";
 export { decodeFrame, encodeFrame, FrameReader, frameFrom, MAX_FRAME_BYTES, ProtocolViolation } from "./guest.ts";
+export type { AdminApi, ApiToken, Identity, IdentityApi } from "./identity-api.ts";
+export { API_TOKEN, RPC_PATH } from "./identity-api.ts";
 export type {
   ActionId,
   AppId,

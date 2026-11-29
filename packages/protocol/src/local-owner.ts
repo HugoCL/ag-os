@@ -3,9 +3,10 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { RPC_PATH } from "./identity-api.ts";
 
 export const LOCAL_HOST = "127.0.0.1";
-export const LOCAL_RPC_PATH = "/rpc";
+export const LOCAL_RPC_PATH = RPC_PATH;
 export const LOCAL_CHALLENGE_PATH = "/rpc/challenge";
 export const LOCAL_HEALTH_PATH = "/health";
 export const OWNER_TOKEN_FILE = "owner.token";

@@ -138,6 +138,49 @@ const migrations = [
     DROP TABLE resource_v2;
   `,
   `
+    CREATE TABLE user (
+      org_id TEXT NOT NULL REFERENCES org(org_id),
+      id TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      email TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, issuer, subject)
+    ) STRICT;
+    CREATE TABLE session (
+      org_id TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      PRIMARY KEY (org_id, hash),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE TABLE api_token (
+      org_id TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      PRIMARY KEY (org_id, hash),
+      UNIQUE (org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    ALTER TABLE workspace ADD COLUMN owner_id TEXT;
+    CREATE TABLE bundle_owner (
+      org_id TEXT NOT NULL,
+      bundle_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      PRIMARY KEY (org_id, bundle_id, user_id),
+      FOREIGN KEY (org_id, bundle_id) REFERENCES bundle(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    ALTER TABLE bundle ADD COLUMN local_owner INTEGER NOT NULL DEFAULT 1 CHECK (local_owner IN (0, 1));
+    ALTER TABLE audit_event ADD COLUMN actor_id TEXT;
+    CREATE UNIQUE INDEX audit_refused_attempt ON audit_event (org_id, subject_id, actor_id) WHERE kind = 'auth.refused';
+  `,
+  `
     ALTER TABLE process ADD COLUMN exit_reason TEXT;
     CREATE TABLE workspace_bundle (
       org_id TEXT NOT NULL,

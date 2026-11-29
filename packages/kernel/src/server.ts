@@ -4,7 +4,7 @@ import { createServer, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { JsonValue, OrgId, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import type { AdminApi, Identity, IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
@@ -17,11 +17,14 @@ import {
   localOwnerProof,
   matchesLocalOwnerProof,
   OWNER_TOKEN_FILE,
+  RPC_PATH,
   StoreInputError,
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
-import { WebSocketServer } from "ws";
+import { type WebSocket, WebSocketServer } from "ws";
+import type { Scope } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
+import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
 import { Store, type StoreOptions } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
@@ -42,71 +45,207 @@ function lockState(dir: string): DatabaseSync {
   }
 }
 
-class OwnerApi extends RpcTarget implements StoreApi, ProcessApi {
-  #store: Store;
-  #kernel: Kernel;
-  #org: OrgId;
+class AdminTarget extends RpcTarget implements AdminApi {
+  #audit: AdminApi["listAudit"];
 
-  constructor(store: Store, kernel: Kernel, org: OrgId) {
+  constructor(audit: AdminApi["listAudit"]) {
     super();
-    this.#store = store;
-    this.#kernel = kernel;
-    this.#org = org;
+    this.#audit = audit;
   }
 
-  createWorkspace(name: unknown) {
-    return this.#store.createWorkspace(this.#org, name);
-  }
-  listWorkspaces() {
-    return this.#store.listWorkspaces(this.#org);
-  }
-  uploadBundle(entry: unknown, files: unknown, workspaceId?: unknown) {
-    return this.#store.uploadBundle(this.#org, entry, files, workspaceId);
-  }
-  createApp(name: unknown, workspaceId: unknown, bundleId: unknown, runtime: unknown) {
-    return this.#store.createApp(this.#org, name, workspaceId, bundleId, runtime);
-  }
-  listApps() {
-    return this.#store.listApps(this.#org);
-  }
-  createResource(workspaceId: unknown, type: unknown) {
-    return this.#store.createResource(this.#org, workspaceId, type);
-  }
-  createGrant(appId: unknown, resourceId: unknown, binding: unknown, methods: unknown) {
-    return this.#store.createGrant(this.#org, appId, resourceId, binding, methods);
-  }
-  revokeGrant(grantId: unknown) {
-    return this.#store.revokeGrant(this.#org, grantId);
-  }
-  startApp(appId: unknown) {
-    return this.#kernel.startApp(this.#org, appId);
-  }
-  invoke(processId: unknown, method: unknown, args: unknown): Promise<JsonValue> {
-    return this.#kernel.invoke(this.#org, processId, method, args);
-  }
-  stopProcess(processId: unknown) {
-    return this.#kernel.stopProcess(this.#org, processId);
-  }
   listAudit() {
-    return this.#store.listAudit(this.#org);
+    return this.#audit();
   }
 }
 
-export async function startLocalOwner(options: {
-  devLocalOwner: boolean;
+class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi {
+  #store: Store;
+  #kernel: Kernel;
+  #scope: () => Scope;
+  #kind: Credential["kind"] | undefined;
+
+  constructor(store: Store, kernel: Kernel, scope: () => Scope, kind?: Credential["kind"]) {
+    super();
+    this.#store = store;
+    this.#kernel = kernel;
+    this.#scope = scope;
+    this.#kind = kind;
+  }
+
+  createWorkspace(name: unknown) {
+    return this.#store.createWorkspace(this.#scope(), name);
+  }
+  listWorkspaces() {
+    return this.#store.listWorkspaces(this.#scope());
+  }
+  uploadBundle(entry: unknown, files: unknown, workspaceId?: unknown) {
+    return this.#store.uploadBundle(this.#scope(), entry, files, workspaceId);
+  }
+  createApp(name: unknown, workspaceId: unknown, bundleId: unknown, runtime: unknown) {
+    return this.#store.createApp(this.#scope(), name, workspaceId, bundleId, runtime);
+  }
+  listApps() {
+    return this.#store.listApps(this.#scope());
+  }
+  createResource(workspaceId: unknown, type: unknown) {
+    return this.#store.createResource(this.#scope(), workspaceId, type);
+  }
+  createGrant(appId: unknown, resourceId: unknown, binding: unknown, methods: unknown) {
+    return this.#store.createGrant(this.#scope(), appId, resourceId, binding, methods);
+  }
+  revokeGrant(grantId: unknown) {
+    return this.#store.revokeGrant(this.#scope(), grantId);
+  }
+  startApp(appId: unknown) {
+    return this.#kernel.startApp(this.#scope(), appId);
+  }
+  invoke(processId: unknown, method: unknown, args: unknown) {
+    return this.#kernel.invoke(this.#scope(), processId, method, args);
+  }
+  stopProcess(processId: unknown) {
+    return this.#kernel.stopProcess(this.#scope(), processId);
+  }
+  listAudit() {
+    const scope = this.#scope();
+    if (typeof scope === "string") return this.#store.listAudit(scope);
+    if (scope.role !== "admin") throw new StoreInputError("La auditoría no está disponible.");
+    return this.#store.listAudit(scope.orgId);
+  }
+  #identity(): Identity {
+    const scope = this.#scope();
+    if (typeof scope === "string") throw new StoreInputError("El modo local no usa una identidad OIDC.");
+    return scope;
+  }
+  whoAmI() {
+    return this.#identity();
+  }
+  admin() {
+    const scope = this.#scope();
+    return typeof scope !== "string" && scope.role === "admin" ? new AdminTarget(() => this.listAudit()) : null;
+  }
+  createApiToken(name: unknown, lifetimeSeconds: unknown) {
+    if (this.#kind !== "session") throw new StoreInputError("Se requiere una sesión del navegador.");
+    return this.#store.identity.createToken(this.#identity(), name, lifetimeSeconds);
+  }
+  listApiTokens() {
+    return this.#store.identity.listTokens(this.#identity());
+  }
+  revokeApiToken(id: unknown) {
+    return this.#store.identity.revokeToken(this.#identity(), id);
+  }
+}
+
+type ServerOptions = {
   dir: string;
   port: number;
   drivers?: { container?: () => RuntimeDriver };
   storeOptions?: StoreOptions;
   kernelOptions?: KernelOptions;
-}) {
-  if (!options.devLocalOwner) throw new Error("El modo local requiere --dev-local-owner.");
+};
+
+function createControl(options: ServerOptions) {
   mkdirSync(options.dir, { mode: 0o700, recursive: true });
   const directory = lstatSync(options.dir);
   if (!directory.isDirectory() || directory.uid !== process.getuid?.() || (directory.mode & 0o077) !== 0) {
     throw new Error("El directorio de estado debe ser privado y pertenecer al usuario del kernel.");
   }
 
+  const lock = lockState(options.dir);
+  let store: Store;
+  try {
+    store = new Store(join(options.dir, "control.sqlite"), options.storeOptions);
+  } catch (error) {
+    lock.close();
+    throw error;
+  }
+  const kernel = new Kernel(store, options.drivers ?? {}, options.kernelOptions);
+  const server = createServer();
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+  async function close() {
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    try {
+      if (server.listening)
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+    } finally {
+      try {
+        await kernel.shutdown();
+      } finally {
+        try {
+          await store.close();
+        } finally {
+          lock.close();
+        }
+      }
+    }
+  }
+  async function listen() {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(options.port, LOCAL_HOST, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    return server.address() as AddressInfo;
+  }
+  return { store, kernel, server, sockets, close, listen };
+}
+
+function connect(socket: WebSocket, api: ControlApi) {
+  newWebSocketRpcSession(socket as unknown as globalThis.WebSocket, api, {
+    onSendError(error) {
+      const safe = new Error(error instanceof StoreInputError ? error.message : "La solicitud no se pudo completar.");
+      delete safe.stack;
+      return safe;
+    },
+  });
+}
+
+export async function startOrganization(options: ServerOptions & { identity: ReturnType<typeof identityConfig> }) {
+  const { store, kernel, server, sockets, close, listen } = createControl(options);
+  try {
+    const org = store.localOrg();
+    const oidc = await createOidc(options.identity, store.identity, org);
+    server.on("request", (request, response) => {
+      void oidc.handle(request, response).catch(() => {
+        if (!response.headersSent) response.writeHead(500);
+        response.end();
+      });
+    });
+    server.on("upgrade", (request, socket, head) => {
+      const credential = request.url === RPC_PATH ? oidc.upgrade(request) : 404;
+      const identify = typeof credential === "object" ? () => oidc.authenticate(credential) : undefined;
+      if (typeof credential !== "object" || !identify?.()) {
+        const status = typeof credential === "number" ? credential : 401;
+        return socket.end(
+          `HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+        );
+      }
+      const api = new ControlApi(
+        store,
+        kernel,
+        () => {
+          const user = identify();
+          if (!user) throw new StoreInputError("La sesión o el token ya no es válido.");
+          if (user.role === "admin" && !options.identity.admins.has(user.email.toLowerCase())) user.role = "member";
+          return user;
+        },
+        credential.kind,
+      );
+      sockets.handleUpgrade(request, socket, head, (webSocket) => connect(webSocket, api));
+    });
+    return { address: await listen(), close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+export async function startLocalOwner(options: ServerOptions & { devLocalOwner: boolean }) {
+  if (!options.devLocalOwner) throw new Error("El modo local requiere --dev-local-owner.");
   const token = randomBytes(32).toString("hex");
   const tokenFile = join(options.dir, OWNER_TOKEN_FILE);
   const tokenContents = `${token}\n`;
@@ -119,46 +258,19 @@ export async function startLocalOwner(options: {
       if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
     }
   }
-  const server = createServer();
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
-  const lock = lockState(options.dir);
-  let store: Store | undefined;
-  let kernel: Kernel | undefined;
+  const { store, kernel, server, sockets, close: closeControl, listen } = createControl(options);
   async function close() {
-    for (const socket of sockets.clients) socket.terminate();
-    sockets.close();
     try {
-      await kernel?.shutdown();
-      if (server.listening)
-        await new Promise<void>((resolve, reject) => {
-          server.close((error) => (error ? reject(error) : resolve()));
-        });
-    } finally {
       process.off("exit", removeToken);
-      try {
-        removeToken();
-      } finally {
-        try {
-          await store?.close();
-        } finally {
-          lock.close();
-        }
-      }
+      removeToken();
+    } finally {
+      await closeControl();
     }
   }
-
   try {
-    store = new Store(join(options.dir, "control.sqlite"), options.storeOptions);
-    kernel = new Kernel(store, options.drivers ?? {}, options.kernelOptions);
-    const api = new OwnerApi(store, kernel, store.localOrg());
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(options.port, LOCAL_HOST, () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
-    const address = server.address() as AddressInfo;
+    const org = store.localOrg();
+    const api = new ControlApi(store, kernel, () => org);
+    const address = await listen();
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
     const challenges = new Map<string, { serverNonce: string; expires: number }>();
     server.on("request", (request, response) => {
@@ -211,17 +323,7 @@ export async function startLocalOwner(options: {
         return;
       }
       if (typeof clientNonce === "string") challenges.delete(clientNonce);
-      sockets.handleUpgrade(request, socket, head, (webSocket) => {
-        newWebSocketRpcSession(webSocket as unknown as globalThis.WebSocket, api, {
-          onSendError(error) {
-            const safe = new Error(
-              error instanceof StoreInputError ? error.message : "La solicitud no se pudo completar.",
-            );
-            delete safe.stack;
-            return safe;
-          },
-        });
-      });
+      sockets.handleUpgrade(request, socket, head, (webSocket) => connect(webSocket, api));
     });
     const temporary = join(options.dir, `.${OWNER_TOKEN_FILE}-${randomBytes(16).toString("hex")}`);
     try {
