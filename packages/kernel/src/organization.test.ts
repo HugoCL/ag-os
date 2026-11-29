@@ -224,6 +224,21 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   await waitForDisconnect(3);
   assert.equal((await chat({ prompt: "Hola" }, expiring)).status, 401);
   assert.equal(model.calls.length, 4);
+
+  const catalogSession = await app.signIn("member@example.test");
+  const generated = await (
+    await chat({ prompt: "Organiza una mudanza en una lista de tareas" }, catalogSession)
+  ).text();
+  assert.match(
+    generated,
+    /"type":"tool-output-available","toolCallId":"call_surface","output":\{"version":1,"blocks":\[/,
+  );
+  assert.match(generated, /"kind":"checklist","title":"Antes de la mudanza"/);
+
+  const refused = await (await chat({ prompt: "Muestra una vista no compatible" }, catalogSession)).text();
+  assert.match(refused, /"type":"tool-(input|output)-error"/);
+  assert.doesNotMatch(refused, /"type":"tool-output-available"/);
+  assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {

@@ -1,6 +1,13 @@
 import { isIPv4 } from "node:net";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { streamText } from "ai";
+import { streamText, tool } from "ai";
+import { uiSurfaceSchema } from "./ui-surface.ts";
+
+const displayUi = tool({
+  description: "Muestra un resumen o una lista de tareas de solo lectura cuando facilite la respuesta.",
+  inputSchema: uiSurfaceSchema,
+  execute: async (surface) => surface,
+});
 
 export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
   const endpoint = env.AGOS_MODEL_ENDPOINT;
@@ -39,6 +46,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
       abortSignal,
       maxRetries: 0,
       maxOutputTokens: 1024,
+      tools: { displayUi },
       onError() {},
     }).toUIMessageStreamResponse({
       sendReasoning: false,

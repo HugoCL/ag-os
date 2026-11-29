@@ -141,6 +141,38 @@ output {
   white-space: pre-wrap;
 }
 
+.ui-surface {
+  display: grid;
+  gap: var(--space);
+  margin-block: var(--space);
+}
+.ui-surface section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  padding: var(--space);
+  white-space: pre-wrap;
+}
+.ui-surface h3,
+.ui-surface p,
+.ui-surface ul {
+  margin: 0;
+}
+.ui-surface ul {
+  padding-inline-start: calc(var(--space) * 2);
+}
+.ui-preview {
+  width: min(32rem, calc(100% - var(--space) * 2));
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.ui-preview::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
 .composer {
   position: sticky;
   bottom: var(--space);

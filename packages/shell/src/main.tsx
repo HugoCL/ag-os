@@ -3,6 +3,7 @@ import { DefaultChatTransport } from "ai";
 import { type FormEvent, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Message, MessageContent } from "./message";
+import { UiSurfacePart } from "./ui-surface-part";
 import "./theme.css";
 
 const loginPath = "/auth/shell/login";
@@ -61,6 +62,10 @@ function Chat() {
                 <MessageContent>
                   {message.parts.map((part) => (part.type === "text" ? part.text : "")).join("")}
                 </MessageContent>
+                {message.role === "assistant" &&
+                  message.parts.map((part) =>
+                    part.type === "tool-displayUi" ? <UiSurfacePart key={part.toolCallId} part={part} /> : null,
+                  )}
               </Message>
             ))}
           </section>
