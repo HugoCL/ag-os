@@ -5,7 +5,17 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, sta
 import type { IncomingMessage } from "node:http";
 import { get } from "node:http";
 import { join } from "node:path";
-import type { BundleFile, IdentityApi, JsonValue, ProcessApi, StoreApi } from "@ag-os/protocol";
+import type {
+  AdminApi,
+  AuditCheckpoint,
+  AuditFilter,
+  BundleFile,
+  IdentityApi,
+  JsonValue,
+  ObservationPage,
+  ProcessApi,
+  StoreApi,
+} from "@ag-os/protocol";
 import {
   API_TOKEN,
   bundlePath,
@@ -26,13 +36,13 @@ import {
   parseJsonValue,
   RPC_PATH,
 } from "@ag-os/protocol";
-import { newWebSocketRpcSession } from "capnweb";
+import { newWebSocketRpcSession, type RpcStub } from "capnweb";
 import WebSocket from "ws";
 
 const usage = `Uso:
   agos workspace create <nombre>
   agos workspace list
-  agos bundle upload <entrada> [otros archivos...]
+  agos bundle upload [--workspace <workspace-id>] <entrada> [otros archivos...]
   agos app create <nombre> <workspace-id> <bundle-id> <container|isolate>
   agos app list
   agos app start <app-id>
@@ -44,7 +54,16 @@ const usage = `Uso:
   agos token list
   agos token revoke <token-id>
   agos identity show
-  agos audit list`;
+  agos admin resource-type <kv|sqlite> <on|off>
+  agos admin limit <nombre> <valor>
+  agos admin retention <días>
+  agos admin users
+  agos admin role <usuario-id> <admin|member>
+  agos observations list [--after <secuencia>] [--limit <cantidad>]
+  agos audit list [--actor <id>] [--kind <tipo>] [--since <fecha ISO>] [--until <fecha ISO>]
+  agos audit checkpoint
+  agos audit verify [--checkpoint <archivo JSON>]
+  agos audit prune`;
 
 function jsonArgs(text: string | undefined): JsonValue[] {
   if (text === undefined) return [];
@@ -75,6 +94,64 @@ function bundleFiles(paths: string[]): BundleFile[] {
 type Api = StoreApi & ProcessApi & IdentityApi;
 type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<Api>>) => PromiseLike<unknown>;
 
+function admin(action: (api: Pick<RpcStub<AdminApi>, keyof AdminApi>) => PromiseLike<unknown>): Invoke {
+  return async (api) => {
+    const target = await api.admin();
+    if (!target) throw new Error("La administración no está disponible.");
+    return await action(target);
+  };
+}
+
+function auditFilter(args: string[]) {
+  const result: AuditFilter = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const key = args[i]?.slice(2);
+    const value = args[i + 1];
+    if (
+      !args[i]?.startsWith("--") ||
+      !value ||
+      value.startsWith("--") ||
+      (key !== "actor" && key !== "kind" && key !== "since" && key !== "until") ||
+      result[key] !== undefined
+    ) {
+      throw new Error(usage);
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+function observationPage(args: string[]): ObservationPage {
+  const page: ObservationPage = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const option = args[i];
+    const raw = args[i + 1];
+    const key = option === "--after" ? "after" : option === "--limit" ? "limit" : undefined;
+    if (key === undefined || page[key] !== undefined || !raw || !/^\d+$/.test(raw)) {
+      throw new Error("Página de observaciones no válida.");
+    }
+    page[key] = Number(raw);
+  }
+  return page;
+}
+
+function readCheckpoint(path: string): AuditCheckpoint {
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8"));
+    if (
+      !value ||
+      !Number.isSafeInteger(value.sequence) ||
+      value.sequence < 1 ||
+      typeof value.hash !== "string" ||
+      !/^[0-9a-f]{64}$/.test(value.hash)
+    )
+      throw new Error();
+    return { sequence: value.sequence, hash: value.hash };
+  } catch {
+    throw new Error("No se pudo leer un punto de control de auditoría válido.");
+  }
+}
+
 function command([group, action, ...args]: string[]): Invoke {
   const [first, second, third, fourth] = args;
   switch (`${group} ${action}`) {
@@ -85,6 +162,13 @@ function command([group, action, ...args]: string[]): Invoke {
       if (args.length === 0) return (api) => api.listWorkspaces();
       break;
     case "bundle upload":
+      if (first === "--workspace") {
+        if (second !== undefined && third !== undefined) {
+          const files = bundleFiles(args.slice(2));
+          return (api) => api.uploadBundle(third, files, second);
+        }
+        break;
+      }
       if (first !== undefined) {
         const files = bundleFiles(args);
         return (api) => api.uploadBundle(first, files);
@@ -137,7 +221,44 @@ function command([group, action, ...args]: string[]): Invoke {
       if (first !== undefined && args.length === 1) return (api) => api.revokeGrant(first);
       break;
     case "audit list":
-      if (args.length === 0) return (api) => api.listAudit();
+      return (api) => api.listAudit(auditFilter(args));
+    case "audit checkpoint":
+      if (args.length === 0) return (api) => api.auditCheckpoint();
+      break;
+    case "audit verify":
+      if (args.length === 0) return (api) => api.verifyAudit();
+      if (args.length === 2 && first === "--checkpoint" && second) {
+        const checkpoint = readCheckpoint(second);
+        return (api) => api.verifyAudit(checkpoint);
+      }
+      break;
+    case "audit prune":
+      if (args.length === 0) return admin((api) => api.pruneAudit());
+      break;
+    case "observations list":
+      return (api) => api.listObservations(observationPage(args));
+    case "admin resource-type":
+      if (args.length === 2 && first && (second === "on" || second === "off")) {
+        return admin((api) => api.setResourceType(first, second === "on"));
+      }
+      break;
+    case "admin limit":
+      if (args.length === 2 && first && second && Number.isFinite(Number(second))) {
+        return admin((api) => api.setLimit(first, Number(second)));
+      }
+      break;
+    case "admin retention":
+      if (args.length === 1 && first && Number.isSafeInteger(Number(first))) {
+        return admin((api) => api.setRetention(Number(first)));
+      }
+      break;
+    case "admin users":
+      if (args.length === 0) return admin((api) => api.listUsers());
+      break;
+    case "admin role":
+      if (args.length === 2 && first && (second === "admin" || second === "member")) {
+        return admin((api) => api.setRole(first, second));
+      }
       break;
     case "token list":
       if (args.length === 0) return (api) => api.listApiTokens();

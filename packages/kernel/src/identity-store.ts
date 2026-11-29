@@ -38,7 +38,8 @@ export class IdentityStore {
     return transaction(this.#db, () => {
       const user = this.#db
         .prepare(`INSERT INTO user (org_id, id, issuer, subject, email, role) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (org_id, issuer, subject) DO UPDATE SET email = excluded.email, role = excluded.role RETURNING id`)
+        ON CONFLICT (org_id, issuer, subject) DO UPDATE SET email = excluded.email,
+        role = CASE WHEN user.role_managed = 0 THEN excluded.role ELSE user.role END RETURNING id`)
         .get(org, randomUUID(), issuer, subject, email, role)?.id as UserId;
       const value = secret();
       this.#db.prepare("DELETE FROM session WHERE org_id = ? AND expires <= ?").run(org, Date.now());
@@ -47,6 +48,55 @@ export class IdentityStore {
         .run(org, sha256(value), user, expires);
       this.#audit(org, "auth.sign_in", user, null, user);
       return value;
+    });
+  }
+
+  reconcileAdminSeeds(org: OrgId, issuer: string, admins: ReadonlySet<string>) {
+    transaction(this.#db, () => {
+      const rows = this.#db
+        .prepare("SELECT id, email FROM user WHERE org_id = ? AND issuer = ? AND role = 'admin' AND role_managed = 0")
+        .all(org, issuer);
+      const demote = this.#db.prepare("UPDATE user SET role = 'member' WHERE org_id = ? AND id = ?");
+      for (const row of rows) {
+        if (admins.has((row.email as string).toLowerCase())) continue;
+        demote.run(org, row.id as string);
+        this.#audit(org, "admin.role", row.id as string, { role: "member", source: "environment" }, undefined);
+      }
+    });
+  }
+
+  listUsers(orgId: OrgId): Identity[] {
+    return this.#db
+      .prepare("SELECT id, org_id AS orgId, email, role FROM user WHERE org_id = ? ORDER BY id")
+      .all(orgId)
+      .map((row) => ({ ...row }) as Identity);
+  }
+
+  setRole(admin: Identity, id: unknown, role: unknown): Identity {
+    if (typeof id !== "string" || (role !== "member" && role !== "admin")) {
+      throw new StoreInputError("Usuario o rol no válido.");
+    }
+    return transaction(this.#db, () => {
+      const current = this.#db
+        .prepare("SELECT role, issuer FROM user WHERE org_id = ? AND id = ?")
+        .get(admin.orgId, id);
+      if (!current) throw new StoreInputError("Usuario no disponible.");
+      if (
+        current.role === "admin" &&
+        role === "member" &&
+        !this.#db
+          .prepare("SELECT 1 FROM user WHERE org_id = ? AND issuer = ? AND role = 'admin' AND id <> ? LIMIT 1")
+          .get(admin.orgId, current.issuer as string, id)
+      ) {
+        throw new StoreInputError("No se puede quitar el rol del último administrador.");
+      }
+      const row = this.#db
+        .prepare(
+          "UPDATE user SET role = ?, role_managed = 1 WHERE org_id = ? AND id = ? RETURNING id, org_id AS orgId, email, role",
+        )
+        .get(role, admin.orgId, id);
+      this.#audit(admin.orgId, "admin.role", id, { role }, admin.id);
+      return { ...row } as Identity;
     });
   }
 

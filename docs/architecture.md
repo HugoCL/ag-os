@@ -236,13 +236,13 @@ Sign-in is OpenID Connect with the authorization code flow and PKCE. The issuer,
 
 A web page that a person visits can try to reach the API from the browser of that person. The API therefore accepts a cookie session only from an origin on its allow list, on the WebSocket upgrade and on every route that changes state. The local owner mode for development listens on the loopback address and needs a random token from a file that only the user of the kernel can read.
 
-Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object exposes org audit, not access to members' workspaces. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md).
+Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object manages organization policy and roles and exposes org audit, not access to members' workspaces. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md) and [ADR 0012](adr/0012-org-policy-and-audit-retention.md).
 
 ## Audit and observations
 
 Every sign-in, grant change, admin change, process start and stop, capability call, approval, and protocol violation writes one audit event. Each event stores the hash of the event before it, and `agos audit verify` recomputes the chain. The database runs in WAL mode. An ordinary event commits with `synchronous = NORMAL`, so a power loss can drop the last events but cannot reorder or alter earlier ones. The event that says an effect outside the control database is starting commits with `synchronous = FULL`, so that it is on disk before the effect begins.
 
-The hash chain detects an accident and a partial edit. A person who can rewrite the whole database can recompute every hash, so the chain alone does not stop that person. `agos audit checkpoint` prints the sequence number and the hash of the last event, for an operator to store somewhere else. `agos audit verify --checkpoint` then fails when the log no longer contains that event.
+The hash chain detects an accident and a partial edit. A person who can rewrite the whole database can recompute every hash, so the chain alone does not stop that person. `agos audit checkpoint` prints the sequence number and the hash of the last event, for an operator to store somewhere else. `agos audit verify --checkpoint` then fails when the log no longer contains that event with that hash. Retention removes only an expired prefix and retains its last sequence and hash as the starting point for verifying the remaining chain.
 
 ## Open questions
 
