@@ -12,6 +12,7 @@ import type {
   BundleFile,
   IdentityApi,
   JsonValue,
+  ObservationPage,
   ProcessApi,
   StoreApi,
 } from "@ag-os/protocol";
@@ -58,7 +59,7 @@ const usage = `Uso:
   agos admin retention <días>
   agos admin users
   agos admin role <usuario-id> <admin|member>
-  agos observations list
+  agos observations list [--after <secuencia>] [--limit <cantidad>]
   agos audit list [--actor <id>] [--kind <tipo>] [--since <fecha ISO>] [--until <fecha ISO>]
   agos audit checkpoint
   agos audit verify [--checkpoint <archivo JSON>]
@@ -118,6 +119,20 @@ function auditFilter(args: string[]) {
     result[key] = value;
   }
   return result;
+}
+
+function observationPage(args: string[]): ObservationPage {
+  const page: ObservationPage = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const option = args[i];
+    const raw = args[i + 1];
+    const key = option === "--after" ? "after" : option === "--limit" ? "limit" : undefined;
+    if (key === undefined || page[key] !== undefined || !raw || !/^\d+$/.test(raw)) {
+      throw new Error("Página de observaciones no válida.");
+    }
+    page[key] = Number(raw);
+  }
+  return page;
 }
 
 function readCheckpoint(path: string): AuditCheckpoint {
@@ -221,8 +236,7 @@ function command([group, action, ...args]: string[]): Invoke {
       if (args.length === 0) return admin((api) => api.pruneAudit());
       break;
     case "observations list":
-      if (args.length === 0) return (api) => api.listObservations();
-      break;
+      return (api) => api.listObservations(observationPage(args));
     case "admin resource-type":
       if (args.length === 2 && first && (second === "on" || second === "off")) {
         return admin((api) => api.setResourceType(first, second === "on"));

@@ -48,6 +48,7 @@ export type AuditEvent = {
 export type AuditFilter = { actor?: string; kind?: string; since?: string; until?: string };
 export type AuditCheckpoint = Pick<AuditEvent, "sequence" | "hash">;
 export type Observation = { sequence: number; processId: ProcessId; grantId: GrantId; resourceId: ResourceId };
+export type ObservationPage = { after?: number; limit?: number };
 
 export interface StoreApi {
   createWorkspace(name: string): Workspace;
@@ -61,7 +62,7 @@ export interface StoreApi {
   listAudit(filter?: AuditFilter): AuditEvent[];
   auditCheckpoint(): AuditCheckpoint | null;
   verifyAudit(checkpoint?: AuditCheckpoint): { verified: number };
-  listObservations(): Observation[];
+  listObservations(page?: ObservationPage): Observation[];
 }
 
 /** What a person does with apps that run. These calls wait on a runtime driver. */

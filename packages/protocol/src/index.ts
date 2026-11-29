@@ -60,6 +60,7 @@ export type {
   BundleFile,
   Grant,
   Observation,
+  ObservationPage,
   ProcessApi,
   ProcessInfo,
   ProcessRecord,

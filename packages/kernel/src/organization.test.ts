@@ -256,6 +256,7 @@ test("admin CLI scenario: policy, observations, retention, checkpoint and tamper
     [observation.processId, observation.grantId, observation.resourceId],
     [running.id, grant.id, resource.id],
   );
+  assert.deepEqual(await agos(["observations", "list", "--after", String(observation.sequence), "--limit", "1"]), []);
   await agos(["app", "stop", running.id]);
 
   assert.deepEqual(await agos(["audit", "prune"]), { removed: 1 });

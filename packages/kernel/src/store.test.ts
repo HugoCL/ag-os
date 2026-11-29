@@ -124,6 +124,35 @@ test("disabled grants resume and only successful capability reads leave observat
   ]);
 });
 
+test("observations page by audit sequence and expire with their audit events", async (t) => {
+  const { store, org, path } = fixture(t);
+  const workspace = store.createWorkspace(org, "Taller");
+  const app = store.createApp(org, "Notas", workspace.id, store.uploadBundle(org, file.path, [file]).id, "container");
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, app.id, resource.id, "KV", ["get"]);
+  const { process } = store.startProcess(org, app.id);
+  store.setRetention(org, 30);
+  await store.dispatch(org, process.id, "KV", "get", ["uno"]);
+  await store.dispatch(org, process.id, "KV", "get", ["dos"]);
+  const [first, second] = store.listObservations(org);
+  assert.ok(first && second);
+  assert.deepEqual(store.listObservations(org, { limit: 1 }), [first]);
+  assert.deepEqual(store.listObservations(org, { after: first.sequence, limit: 1 }), [second]);
+  assert.deepEqual(store.listObservations(org, { after: second.sequence }), []);
+  assert.throws(() => store.listObservations(org, { limit: 1001 }), /Página de observaciones no válida/);
+  const now = Date.now() + 31 * 86_400_000;
+  using db = new DatabaseSync(path);
+  db.exec(`CREATE TRIGGER fail_prune BEFORE INSERT ON audit_event
+    WHEN NEW.kind = 'admin.audit_prune' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  assert.throws(() => store.pruneAudit(org, now), /audit unavailable/);
+  assert.deepEqual(store.listObservations(org), [first, second]);
+  db.exec("DROP TRIGGER fail_prune");
+  assert.equal(store.pruneAudit(org, now).removed, second.sequence);
+  assert.deepEqual(store.listObservations(org), []);
+  await store.dispatch(org, process.id, "KV", "get", ["tres"]);
+  assert.equal(store.listObservations(org, { after: second.sequence })[0]?.sequence, second.sequence + 2);
+});
+
 test("a failed audit insert rolls back the resource policy change", (t) => {
   const { store, org, path } = fixture(t);
   const workspace = store.createWorkspace(org, "Taller");

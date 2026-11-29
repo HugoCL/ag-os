@@ -143,8 +143,8 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   verifyAudit(checkpoint?: unknown) {
     return this.#store.verifyAudit(scopeOf(this.#adminScope()).org, checkpoint);
   }
-  listObservations() {
-    return this.#store.listObservations(scopeOf(this.#adminScope()).org);
+  listObservations(page?: unknown) {
+    return this.#store.listObservations(scopeOf(this.#adminScope()).org, page);
   }
   #identity(): Identity {
     const scope = this.#scope();

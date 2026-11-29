@@ -69,6 +69,8 @@ Use `pnpm agos --help` for the admin, observations, and audit commands. Limits a
 
 The audit log keeps 90 days by default. `AGOS_MIN_AUDIT_RETENTION_DAYS` sets the shortest allowed retention (30 days by default). The kernel prunes at startup and once a day; `pnpm agos audit prune` applies the current policy now.
 
+Observations expire with their audit events. `pnpm agos observations list` prints the oldest 100 retained observations. Use `--after <sequence>` with the last sequence on the page to continue and `--limit <count>` to request up to 1,000 observations.
+
 Run `pnpm agos audit checkpoint > checkpoint.json` and copy the file to a separate trusted machine. Run `pnpm agos audit verify --checkpoint checkpoint.json` against that saved copy. Verification fails if the checkpoint event was changed, cut, or removed by retention. Keep a checkpoint whose event is still within retention.
 
 Run `bash scripts/kernel-spine/10-scenario.sh` to test the admin workflow and detect a stored edit with a disposable kernel and a test issuer. The scenario requires Docker.

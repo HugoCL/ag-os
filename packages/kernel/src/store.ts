@@ -706,15 +706,35 @@ export class Store {
     const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
       const cutoff = new Date(now - this.#policy.retention(org) * 86_400_000).toISOString();
-      return this.#audit.prune(org, cutoff, actor ?? undefined);
+      const result = this.#audit.prune(org, cutoff, actor ?? undefined);
+      this.#db
+        .prepare(`DELETE FROM observation WHERE org_id = ?
+          AND sequence <= (SELECT sequence FROM audit_anchor WHERE org_id = ?)`)
+        .run(org, org);
+      return result;
     });
   }
 
-  listObservations(org: OrgId): Observation[] {
+  listObservations(org: OrgId, page: unknown = {}): Observation[] {
+    if (page === null || typeof page !== "object" || Array.isArray(page)) {
+      throw new StoreInputError("Página de observaciones no válida.");
+    }
+    const { after = 0, limit = 100 } = page as Record<string, unknown>;
+    if (
+      typeof after !== "number" ||
+      !Number.isSafeInteger(after) ||
+      after < 0 ||
+      typeof limit !== "number" ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 1000
+    ) {
+      throw new StoreInputError("Página de observaciones no válida.");
+    }
     return this.#db
       .prepare(`SELECT sequence, process_id AS processId, grant_id AS grantId, resource_id AS resourceId
-      FROM observation WHERE org_id = ? ORDER BY sequence`)
-      .all(org)
+      FROM observation WHERE org_id = ? AND sequence > ? ORDER BY sequence LIMIT ?`)
+      .all(org, after, limit)
       .map((row) => ({ ...row }) as Observation);
   }
 }
