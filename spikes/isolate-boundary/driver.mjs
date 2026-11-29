@@ -48,7 +48,8 @@ const RUNSC = channel === "b" ? "runsc-uds" : "runsc";
 // The flags of the container driver. `open` is the control: the same container with the sandbox off.
 export const boundaryFlags = (open) => [
   // The control leaves gVisor too. Under runsc, --network host still gets the netstack of the sandbox and no route.
-  ...(gvisor && !open ? ["--runtime", RUNSC] : []),
+  // runc is named, so that a Docker whose default runtime is gVisor does not change what `a` and `b` measure.
+  "--runtime", gvisor && !open ? RUNSC : "runc",
   ...(open
     ? ["--network", "host", ...(channel === "b" ? ["--user", user] : [])]
     : ["--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", user]),
