@@ -27,21 +27,32 @@ function post(path: string, body: Record<string, unknown> = {}) {
 
 export function AppDraftPanel({
   draft,
+  externallySourced,
   onBack,
   onCancel,
 }: {
   draft: AppDraft;
+  externallySourced: boolean;
   onBack: () => void;
   onCancel: () => void;
 }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [confirmationRefused, setConfirmationRefused] = useState(false);
+  const blocked = externallySourced || confirmationRefused;
 
   async function decide(action: "confirm" | "cancel") {
     setPending(true);
     setError("");
     try {
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
+      if (action === "confirm" && response.status === 409) {
+        const refusal = (await response.json()) as { code?: string };
+        if (refusal.code === "source_restricted") {
+          setConfirmationRefused(true);
+          return;
+        }
+      }
       if (!response.ok) throw new Error();
       if (action === "cancel") onCancel();
       else window.location.assign(`/shell/apps/${(await response.json()).appId}`);
@@ -60,12 +71,18 @@ export function AppDraftPanel({
       <h2 id="app-draft-heading" tabIndex={-1}>
         App en borrador
       </h2>
-      <p className="muted">Revisa la lista antes de crear la app.</p>
+      <p className="muted" role="status">
+        {blocked
+          ? "Este chat usó fuentes externas; no se puede crear la app."
+          : "Revisa la lista antes de crear la app."}
+      </p>
       <UiSurface surface={checklist(draft.spec.title, draft.spec.items)} />
       <div className="app-actions">
-        <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
-          Confirmar
-        </button>
+        {!blocked && (
+          <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
+            Confirmar
+          </button>
+        )}
         <button type="button" disabled={pending} onClick={() => void decide("cancel")}>
           Cancelar
         </button>

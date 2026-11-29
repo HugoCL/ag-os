@@ -101,6 +101,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   const [turnStates, setTurnStates] = useState<Record<string, TurnState>>({});
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
   const [appDrafts, setAppDrafts] = useState<AppDraft[]>([]);
+  const [externallySourced, setExternallySourced] = useState(false);
   const [draftOpen, setDraftOpen] = useState(false);
   const appDraft = appDrafts.findLast(({ state }) => state === "previewed");
   const sourceWorkspaceId = chatId ? null : workspaceId;
@@ -147,9 +148,14 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
         setLoadState("error");
         return null;
       }
-      const data = (await response.json()) as { turns: ChatTurn[]; drafts: AppDraft[] };
+      const data = (await response.json()) as {
+        chat: { externallySourced: boolean };
+        turns: ChatTurn[];
+        drafts: AppDraft[];
+      };
       setLastTurns(data.turns);
       setAppDrafts(data.drafts);
+      setExternallySourced(data.chat.externallySourced);
       const converted = turnsToMessages(data.turns);
       setTurnStates(converted.states);
       setLoadState("ready");
@@ -196,6 +202,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
       setTurnStates({});
       setLastTurns([]);
       setAppDrafts([]);
+      setExternallySourced(false);
       setDraftOpen(false);
       setNotice("");
       return;
@@ -439,6 +446,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
         <AppDraftPanel
           key={appDraft.id}
           draft={appDraft}
+          externallySourced={externallySourced}
           onBack={() => setDraftOpen(false)}
           onCancel={() => {
             setAppDrafts((current) => current.filter(({ id }) => id !== appDraft.id));

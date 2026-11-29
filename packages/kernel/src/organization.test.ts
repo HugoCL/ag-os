@@ -516,6 +516,17 @@ test("a chat that recorded a source cannot create or confirm app drafts after re
   });
   const refused = await app.request(`/shell/api/drafts/${preview.id}/confirm`, { method: "POST", headers, body: "{}" });
   assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), {
+    code: "source_restricted",
+    error: "Este chat usó fuentes externas; no se puede crear la app.",
+  });
+  const cancelled = await app.request(`/shell/api/drafts/${preview.id}/cancel`, {
+    method: "POST",
+    headers,
+    body: "{}",
+  });
+  assert.equal(cancelled.status, 204);
+  assert.equal((await detail()).drafts[0]?.state, "cancelled");
   assert.deepEqual(await (await app.request("/shell/api/apps", { headers })).json(), { apps: [] });
   using db = new DatabaseSync(app.db, { readOnly: true });
   assert.equal(db.prepare("SELECT count(*) AS count FROM bundle").get()?.count, 0);

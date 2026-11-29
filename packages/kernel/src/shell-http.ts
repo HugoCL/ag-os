@@ -166,7 +166,10 @@ export function createShell(
             draftMatch[2] === "cancel" ? appDrafts.cancel(user, draftMatch[1]) : appDrafts.confirm(user, draftMatch[1]);
           if (result === "not_found") return sendJson(response, 404, { error: "Borrador no disponible." });
           if (result === "source_restricted") {
-            return sendJson(response, 409, { error: "No se puede crear una app desde un chat que usó fuentes." });
+            return sendJson(response, 409, {
+              code: "source_restricted",
+              error: "Este chat usó fuentes externas; no se puede crear la app.",
+            });
           }
           if (typeof result === "object") return sendJson(response, 200, result);
           if (draftMatch[2] === "cancel" && result === "cancelled") return response.writeHead(204).end();
