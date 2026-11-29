@@ -191,6 +191,9 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.ok(cookie);
   assert.equal((await (await app.rpc({ cookie })).whoAmI()).email, "member@example.test");
   assert.equal((await app.request("/shell/session", { headers: { cookie } })).status, 204);
+  const workspaces = await app.request("/shell/api/workspaces", { headers: { cookie } });
+  assert.equal(workspaces.status, 200);
+  assert.equal(((await workspaces.json()) as { appDraftEnabled: boolean }).appDraftEnabled, true);
 
   const created = await app.request("/shell/api/chats", {
     method: "POST",
@@ -466,7 +469,11 @@ test("private chat history reconstructs context, deduplicates requests, recovers
   await turn2.text();
   assert.equal(model.calls.length, 2);
   assert.deepEqual(model.calls[1]?.messages, [
-    { role: "system", content: "Responde en español." },
+    {
+      role: "system",
+      content:
+        "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+    },
     { role: "user", content: "Primer mensaje" },
     { role: "assistant", content: "Hola desde el modelo local." },
     { role: "user", content: "Segundo mensaje" },
@@ -612,6 +619,17 @@ test("private chat history reconstructs context, deduplicates requests, recovers
   });
   assert.equal(deleted.status, 204);
   assert.equal((await app.request(`/shell/api/chats/${chat.id}`, { headers: { cookie: ownerCookie } })).status, 404);
+});
+
+test("Shell only exposes draft capability to a signed-in user and defaults it off", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  assert.equal((await app.request("/shell/api/workspaces")).status, 401);
+  const cookie = await app.signIn("member@example.test");
+  const response = await app.request("/shell/api/workspaces", { headers: { cookie } });
+  assert.equal(response.status, 200);
+  assert.equal(((await response.json()) as { appDraftEnabled: boolean }).appDraftEnabled, false);
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {

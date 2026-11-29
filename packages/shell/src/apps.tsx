@@ -75,7 +75,7 @@ export function AppDraftPanel({
   );
 }
 
-export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: () => void }) {
+export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() => void) | undefined }) {
   return (
     <section className="empty" aria-labelledby="apps-heading">
       <h1 id="apps-heading">Apps</h1>
@@ -90,9 +90,11 @@ export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: () =
           ))}
         </ul>
       )}
-      <button type="button" className="primary" onClick={onCreate}>
-        Crear app
-      </button>
+      {onCreate && (
+        <button type="button" className="primary" onClick={onCreate}>
+          Crear app
+        </button>
+      )}
     </section>
   );
 }

@@ -92,6 +92,7 @@ export function createShell(
   { chats, appDrafts }: Pick<Store, "chats" | "appDrafts">,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
+  appDraftEnabled = false,
 ) {
   const active = new Map<string, { session: string; controller: AbortController }>();
 
@@ -143,7 +144,7 @@ export function createShell(
       const { session, user } = auth;
 
       if (request.method === "GET" && path === "/shell/api/workspaces") {
-        return sendJson(response, 200, { workspaces: chats.listWorkspaces(user) });
+        return sendJson(response, 200, { workspaces: chats.listWorkspaces(user), appDraftEnabled });
       }
 
       if (request.method === "GET" && path === "/shell/api/apps") {

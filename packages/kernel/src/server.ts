@@ -348,7 +348,13 @@ export async function startOrganization(
 ) {
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
   const run = appRunner(kernel);
-  const shell = createShell(options.identity.redirect.origin, store, run, options.model && createReply(options.model));
+  const shell = createShell(
+    options.identity.redirect.origin,
+    store,
+    run,
+    options.model && createReply(options.model),
+    options.model?.appDraft,
+  );
   const appServer = createServer();
   async function close() {
     if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));

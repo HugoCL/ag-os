@@ -493,6 +493,7 @@ function Shell() {
   const [appsError, setAppsError] = useState(false);
   const [activeApp, setActiveApp] = useState(appRoute);
   const [appBrief, setAppBrief] = useState(() => window.location.search === "?createApp=1");
+  const [appDraftEnabled, setAppDraftEnabled] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
   const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
   const [railOpen, setRailOpen] = useState(false);
@@ -516,10 +517,11 @@ function Shell() {
     let cancelled = false;
     void fetch("/shell/api/workspaces")
       .then((response) => (response.ok ? response.json() : null))
-      .then((data: { workspaces: Workspace[] } | null) => {
+      .then((data: { workspaces: Workspace[]; appDraftEnabled: boolean } | null) => {
         if (cancelled) return;
         const list = data?.workspaces ?? [];
         setWorkspaces(list);
+        setAppDraftEnabled(data?.appDraftEnabled === true);
         const first = list[0]?.id ?? null;
         setWorkspaceId((current) => current ?? first);
         void refreshChats(list.length > 1 ? first : null);
@@ -672,9 +674,11 @@ function Shell() {
               <a className="eyebrow" href="/shell/apps">
                 Apps
               </a>
-              <button type="button" onClick={() => navigateTo(null, true)}>
-                Crear app
-              </button>
+              {appDraftEnabled && (
+                <button type="button" onClick={() => navigateTo(null, true)}>
+                  Crear app
+                </button>
+              )}
               {apps?.length ? (
                 <ul>
                   {apps.map((app) => (
@@ -692,7 +696,7 @@ function Shell() {
             {logoutError && <p role="alert">No se pudo cerrar la sesión.</p>}
             {activeApp === "list" ? (
               apps ? (
-                <AppList apps={apps} onCreate={() => navigateTo(null, true)} />
+                <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, true) : undefined} />
               ) : appsError ? (
                 <p role="alert">No se pudieron cargar las apps.</p>
               ) : (
@@ -705,7 +709,7 @@ function Shell() {
                 key={threadKey}
                 chatId={activeChatId}
                 workspaceId={workspaceId}
-                appBrief={appBrief}
+                appBrief={appDraftEnabled && appBrief}
                 onChatCreated={(chat) => {
                   window.history.pushState(null, "", `/shell/chats/${chat.id}`);
                   setActiveChatId(chat.id);
