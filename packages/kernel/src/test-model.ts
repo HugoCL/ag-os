@@ -37,6 +37,17 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     const prompt = body.messages.at(-1)?.content;
     const slow = prompt === "Respuesta lenta";
     const surface = surfaceFor(prompt);
+    const spec =
+      prompt === "Crea una app de lista para la mudanza" &&
+      body.tools?.some((tool: { function: { name: string } }) => tool.function.name === "proposeApp")
+        ? {
+            version: 1,
+            kind: "checklist",
+            title: "Lista de mudanza",
+            items: ["Reserva el transporte", "Consigue cajas"],
+          }
+        : undefined;
+    const payload = spec ?? surface;
     const sourceCall = body.tools?.some(
       (entry: { function: { name: string } }) => entry.function.name === "readApprovedSources",
     );
@@ -68,11 +79,16 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
               ? "Hay 43 cajas en total: 18 en el norte y 25 en el sur."
               : "No puedo calcular el total porque falta una fuente.",
         });
-      } else if (surface) {
+      } else if (payload) {
         emit({ content: "Aquí tienes la propuesta." });
         emit({
           tool_calls: [
-            { index: 0, id: "call_surface", type: "function", function: { name: "displayUi", arguments: "" } },
+            {
+              index: 0,
+              id: spec ? "call_app" : "call_surface",
+              type: "function",
+              function: { name: spec ? "proposeApp" : "displayUi", arguments: "" },
+            },
           ],
         });
       } else {
@@ -84,8 +100,8 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             emit({}, "tool_calls");
           } else if (sourceResult) {
             emit({}, "stop");
-          } else if (surface) {
-            emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(surface) } }] });
+          } else if (payload) {
+            emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(payload) } }] });
             emit({}, "tool_calls");
           } else {
             emit({ content: "el modelo local." });

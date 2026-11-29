@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { StoreApi } from "@ag-os/protocol";
@@ -18,7 +19,46 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
-import { startLocalOwner } from "./server.ts";
+import { Kernel } from "./kernel.ts";
+import { appRunner, startLocalOwner } from "./server.ts";
+import { Store } from "./store.ts";
+
+test("Shell App calls reset the idle timer, then release the workspace process slot", async (t) => {
+  const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn() {
+        const { promise, resolve } = Promise.withResolvers<"stopped">();
+        return { exited: promise, stop: async () => resolve("stopped"), invoke: async () => [] };
+      },
+      async shutdown() {},
+    }),
+  });
+  t.after(async () => {
+    await kernel.shutdown();
+    await store.close();
+  });
+  const org = store.createOrg();
+  const issuer = "https://issuer.test";
+  const session = store.identity.signIn(org, issuer, "owner", "owner@example.test", "member", Date.now() + 120_000);
+  const owner = store.identity.authenticate(org, issuer, "session", session);
+  assert.ok(owner);
+  const workspace = store.createWorkspace(owner, "Taller");
+  const bundle = store.uploadBundle(owner, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const first = store.createApp(owner, "Primera", workspace.id, bundle.id, "container");
+  const second = store.createApp(owner, "Segunda", workspace.id, bundle.id, "container");
+  const run = appRunner(kernel);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await run(owner, first.id, "view", [], true);
+  t.mock.timers.tick(30_000);
+  await run(owner, first.id, "view", [], true);
+  t.mock.timers.tick(30_000);
+  await assert.rejects(run(owner, second.id, "view", [], true), /Límite de procesos del workspace/);
+  t.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.deepEqual(await run(owner, second.id, "view", [], true), []);
+});
 
 test("does not start without the development flag", async () => {
   const dir = join(homedir(), "unused");

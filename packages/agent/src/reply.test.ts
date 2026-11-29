@@ -7,6 +7,16 @@ function configure(endpoint: string) {
   return modelConfig({ AGOS_MODEL_ENDPOINT: endpoint, AGOS_MODEL_NAME: "test-model" });
 }
 
+test("model tools are opt-in and only recognized tools can be enabled", () => {
+  const env = { AGOS_MODEL_ENDPOINT: "https://models.example.test/v1", AGOS_MODEL_NAME: "test-model" };
+  assert.equal(modelConfig(env)?.appDraft, false);
+  assert.equal(modelConfig({ ...env, AGOS_MODEL_TOOLS: "display-ui" })?.appDraft, false);
+  const both = modelConfig({ ...env, AGOS_MODEL_TOOLS: "display-ui, app-draft" });
+  assert.equal(both?.displayUi, true);
+  assert.equal(both?.appDraft, true);
+  assert.throws(() => modelConfig({ ...env, AGOS_MODEL_TOOLS: "app-draft,other" }), /AGOS_MODEL_TOOLS/);
+});
+
 test("requires HTTPS for remote model endpoints and permits loopback HTTP", () => {
   for (const endpoint of [
     "https://models.example.test/v1",
@@ -64,6 +74,7 @@ test("streams plain text from a model that rejects tool parameters when tools ar
   const { response } = createReply(config)([{ role: "user", content: "Hola" }], AbortSignal.timeout(5000));
   const events = await response.text();
   assert.equal(Object.hasOwn(JSON.parse(body), "tools"), false);
+  assert.deepEqual(JSON.parse(body).messages[0], { role: "system", content: "Responde en español." });
   assert.match(events, /"type":"text-delta".*"delta":"Hola"/);
 });
 
@@ -105,6 +116,7 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
     model: "test-model",
     apiKey: undefined,
     displayUi: true,
+    appDraft: true,
   };
   const complete = t.mock.fn<(result: { outcome: string; text: string }) => void>();
   const { response } = createReply(config)(
@@ -118,6 +130,7 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
         { error: "Sur: Fuente no disponible." },
       ];
     },
+    () => assert.fail("A sourced turn cannot create a draft"),
   );
   const stream = await response.text();
   assert.equal(reads, 1);
