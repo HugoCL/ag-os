@@ -47,6 +47,14 @@ test("the control turns every restriction off and keeps the limits", () => {
   assert.ok(args.includes("--pids-limit 64"));
 });
 
+test("only the unsandboxed control can use the internal conformance network", () => {
+  const controlNetwork = "agos-test";
+  assert.match(containerArgs(spec, { ...options, controlNetwork }).join(" "), /--network none/);
+  const control = containerArgs(spec, { ...options, sandbox: false, controlNetwork }).join(" ");
+  assert.match(control, /--network agos-test/);
+  assert.doesNotMatch(control, /host-gateway/);
+});
+
 const call = (id: number) => JSON.stringify({ type: "call", id, binding: "NOTES", method: "get", args: ["k"] });
 
 /** A ContainerProcess over a node child that plays the guest with `script`, with a kernel that counts calls. */

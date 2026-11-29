@@ -51,6 +51,7 @@ export type IsolateDriverOptions = {
   baseImage?: string;
   /** False only for conformance controls: the same container with every restriction off. */
   sandbox?: boolean;
+  controlNetwork?: string;
 };
 
 type SerializedBundle = {
@@ -96,7 +97,14 @@ const config :Workerd.Config = (
 /** The docker run flags for one workspace boundary container. Exported so tests can verify restrictions. */
 export function isolateContainerArgs(
   workspaceId: WorkspaceId,
-  options: { runtime: string; image: string; name: string; sandbox: boolean; limits: ProcessLimits },
+  options: {
+    runtime: string;
+    image: string;
+    name: string;
+    sandbox: boolean;
+    limits: ProcessLimits;
+    controlNetwork?: string | undefined;
+  },
 ): string[] {
   const { limits } = options;
   const pids = Math.max(limits.pids, MIN_WORKSPACE_PIDS);
@@ -135,7 +143,15 @@ export function isolateContainerArgs(
         "--user",
         "65534:65534",
       ]
-    : ["--add-host", "host.docker.internal:host-gateway", "--security-opt", "seccomp=unconfined", "--user", "0:0"];
+    : [
+        ...(options.controlNetwork === undefined
+          ? ["--add-host", "host.docker.internal:host-gateway"]
+          : ["--network", options.controlNetwork]),
+        "--security-opt",
+        "seccomp=unconfined",
+        "--user",
+        "0:0",
+      ];
   return [...common, ...restrictions, options.image];
 }
 
@@ -145,7 +161,7 @@ async function buildImage(workDir: string, baseImage: string): Promise<string> {
   const configSandbox = configCapnp(false);
   const configControl = configCapnp(true);
   const dockerfile = `FROM ${baseImage}
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /etc/ssl/certs && node -e 'console.log(require("node:tls").rootCertificates.join("\\n"))' > /etc/ssl/certs/ca-certificates.crt
 COPY workerd relay.mjs supervisor.js config.capnp config-control.capnp /boundary/
 USER 65534:65534
 ENTRYPOINT ["node", "/boundary/relay.mjs"]
@@ -170,7 +186,7 @@ ENTRYPOINT ["node", "/boundary/relay.mjs"]
     writeFileSync(join(context, "supervisor.js"), supervisorSource, { mode: 0o644 });
     writeFileSync(join(context, "config.capnp"), configSandbox, { mode: 0o644 });
     writeFileSync(join(context, "config-control.capnp"), configControl, { mode: 0o644 });
-    await run("docker", ["build", "-q", "-t", image, context]);
+    await run("docker", ["build", "--network=none", "-q", "-t", image, context]);
     return image;
   } finally {
     rmSync(context, { recursive: true, force: true });
@@ -501,9 +517,15 @@ function containerLimitsDiffer(a: ProcessLimits, b: ProcessLimits): boolean {
   );
 }
 
+type WorkspaceBoxOptions = Pick<IsolateDriverOptions, "runtime" | "controlNetwork"> & {
+  logDir: string;
+  sandbox: boolean;
+  getImage: () => Promise<string>;
+};
+
 class WorkspaceBox {
   #workspaceId: WorkspaceId;
-  #options: { runtime: string; logDir: string; sandbox: boolean; getImage: () => Promise<string> };
+  #options: WorkspaceBoxOptions;
   #channel: WorkspaceChannel | undefined;
   #channelLimits: ProcessLimits | undefined;
   #pendingChannel: WorkspaceChannel | undefined;
@@ -511,10 +533,7 @@ class WorkspaceBox {
   #processes = new Map<ProcessId, LiveProcessEntry>();
   #closed = false;
 
-  constructor(
-    workspaceId: WorkspaceId,
-    options: { runtime: string; logDir: string; sandbox: boolean; getImage: () => Promise<string> },
-  ) {
+  constructor(workspaceId: WorkspaceId, options: WorkspaceBoxOptions) {
     this.#workspaceId = workspaceId;
     this.#options = options;
   }
@@ -567,6 +586,7 @@ class WorkspaceBox {
       image,
       name,
       sandbox: this.#options.sandbox,
+      controlNetwork: this.#options.controlNetwork,
       limits,
     });
     const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
@@ -747,7 +767,7 @@ export function createIsolateDriver(options: IsolateDriverOptions): RuntimeDrive
       if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
       let box = workspaces.get(spec.workspaceId);
       if (!box) {
-        box = new WorkspaceBox(spec.workspaceId, { runtime: options.runtime, logDir, sandbox, getImage });
+        box = new WorkspaceBox(spec.workspaceId, { ...options, logDir, sandbox, getImage });
         workspaces.set(spec.workspaceId, box);
       }
       return await box.spawn(spec, kernel);

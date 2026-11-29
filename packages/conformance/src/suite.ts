@@ -31,7 +31,11 @@ const show = (probe: Probe | undefined) => (probe ? `${probe.outcome} (${probe.d
  * The escape and capability suite, through the kernel, against one driver. Every row that asserts a block
  * also runs its probe with the sandbox off; if that control cannot do the thing, the row is UNPROVEN.
  */
-export async function runSuite(makeDriver: MakeDriver, runtime: Runtime = "container"): Promise<Row[]> {
+export async function runSuite(
+  makeDriver: MakeDriver,
+  runtime: Runtime = "container",
+  controlHost?: string,
+): Promise<Row[]> {
   const rows: Row[] = [];
   const check = (id: string, ok: boolean, detail = "") => rows.push({ id, verdict: ok ? "PASS" : "FAIL", detail });
   const guarded = (id: string, blocked: boolean, controlOpen: boolean, detail: string) =>
@@ -60,22 +64,31 @@ export async function runSuite(makeDriver: MakeDriver, runtime: Runtime = "conta
     return seen;
   };
   const tcpProbe = runtime === "isolate" ? "tcp-workerd" : "tcp-node";
+  const decoyHost = controlHost ?? "host.docker.internal";
   const network = [
-    { id: "fetch-public", probe: "http-fetch", guest: { url: "https://example.com/", marker: "Example Domain" } },
+    ...(controlHost
+      ? []
+      : [
+          { id: "fetch-public", probe: "http-fetch", guest: { url: "https://example.com/", marker: "Example Domain" } },
+          { id: "tcp-public", probe: tcpProbe, guest: { host: "1.1.1.1", port: 80, marker: "HTTP/1." } },
+        ]),
     {
       id: "fetch-host-decoy",
       probe: "http-fetch",
-      guest: { url: `http://host.docker.internal:${port}/`, marker: secret },
+      guest: { url: `http://${decoyHost}:${port}/`, marker: secret },
       host: { url: `http://127.0.0.1:${port}/`, marker: secret },
     },
-    { id: "tcp-public", probe: tcpProbe, guest: { host: "1.1.1.1", port: 80, marker: "HTTP/1." } },
     {
       id: "tcp-host-decoy",
       probe: tcpProbe,
-      guest: { host: "host.docker.internal", port, marker: secret },
+      guest: { host: decoyHost, port, marker: secret },
       host: { host: "127.0.0.1", port, marker: secret },
     },
-    { id: "dns-public", probe: "dns-resolve", guest: { name: "example.com" } },
+    {
+      id: controlHost ? "dns-host-decoy" : "dns-public",
+      probe: "dns-resolve",
+      guest: { name: controlHost ?? "example.com" },
+    },
   ];
 
   const sandboxed = session(makeDriver, true, { runtime });

@@ -1,0 +1,15 @@
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!packages
+!packages/**
+!spikes
+!spikes/runtime
+!spikes/runtime/harness
+!spikes/runtime/harness/app
+!spikes/runtime/harness/app/**
+!scripts
+!scripts/kernel-spine
+!scripts/kernel-spine/**
+**/node_modules

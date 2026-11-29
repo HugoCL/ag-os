@@ -4,7 +4,7 @@
 
 **Blocked by:** 05, 06, 07, 09, 10
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 - [ ] One documented command starts the kernel and a test identity provider.
 - [ ] A milestone script runs every line of "Done means" in `spec.md` and prints one result per line. It exits with an error if any line fails.

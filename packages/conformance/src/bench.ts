@@ -33,13 +33,17 @@ function summary(samples: number[]) {
   };
 }
 
-async function time(runs: number, warmup: number, body: () => unknown) {
-  for (let index = 0; index < warmup; index++) await body();
+async function time<T>(runs: number, warmup: number, body: () => T | Promise<T>, cleanup?: (result: T) => unknown) {
+  for (let index = 0; index < warmup; index++) {
+    const result = await body();
+    await cleanup?.(result);
+  }
   const samples: number[] = [];
   for (let index = 0; index < runs; index++) {
     const start = performance.now();
-    await body();
+    const result = await body();
     samples.push(performance.now() - start);
+    await cleanup?.(result);
   }
   return summary(samples);
 }
@@ -113,8 +117,15 @@ try {
   assert.ok(health.recovered);
 
   const common = {
-    dispatch: await time(5000, 500, () => coreBench.store.dispatch(coreBench.org, warm.id, "NOTES", "get", ["k"])),
-    call: await time(500, 50, () => coreBench.kernel.invoke(coreBench.org, warm.id, "getNote", ["k"])),
+    dispatch: await time(5000, 500, async () => {
+      assert.deepEqual(await coreBench.store.dispatch(coreBench.org, warm.id, "NOTES", "get", ["k"]), {
+        status: "done",
+        value: "v",
+      });
+    }),
+    call: await time(500, 50, async () => {
+      assert.equal(await coreBench.kernel.invoke(coreBench.org, warm.id, "getNote", ["k"]), "v");
+    }),
     sqlite: await time(500, 50, async () => {
       assert.deepEqual(await sqlite.call(database.id, "query", "SELECT 1 AS n"), { status: "done", value: [{ n: 1 }] });
     }),
@@ -130,34 +141,44 @@ try {
     warmStartAnchorApp !== undefined
       ? await coreBench.kernel.startApp(coreBench.org, warmStartAnchorApp.id)
       : undefined;
+  const startAndPing = async (appId: string) => {
+    const process = await coreBench.kernel.startApp(coreBench.org, appId);
+    assert.equal(await coreBench.kernel.invoke(coreBench.org, process.id, "ping", []), "pong");
+    return process.id;
+  };
+  const stop = (processId: Awaited<ReturnType<typeof startAndPing>>) =>
+    coreBench.kernel.stopProcess(coreBench.org, processId);
   const results: Record<string, { median: number; p95: number; min: number; max: number; runs: number }> =
     target === "isolate"
       ? {
           dispatch: common.dispatch,
           call: common.call,
-          warmWorkspaceStart: await time(20, 2, async () => {
-            const cold = await coreBench.kernel.startApp(coreBench.org, warmStartAnchorApp?.id);
-            await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
-            await coreBench.kernel.stopProcess(coreBench.org, cold.id);
-          }),
-          newWorkspaceStart: await time(10, 1, async () => {
-            const ws = coreBench.store.createWorkspace(coreBench.org, `Bench-${Math.random()}`);
-            const wsApp = coreBench.store.createApp(coreBench.org, "First", ws.id, coreBench.bundle.id, "isolate");
-            const first = await coreBench.kernel.startApp(coreBench.org, wsApp.id);
-            await coreBench.kernel.invoke(coreBench.org, first.id, "ping", []);
-            await coreBench.kernel.stopProcess(coreBench.org, first.id);
-          }),
+          warmWorkspaceStart: await time(
+            20,
+            2,
+            () => {
+              assert.ok(warmStartAnchorApp);
+              return startAndPing(warmStartAnchorApp.id);
+            },
+            stop,
+          ),
+          newWorkspaceStart: await time(
+            10,
+            1,
+            async () => {
+              const ws = coreBench.store.createWorkspace(coreBench.org, `Bench-${Math.random()}`);
+              const wsApp = coreBench.store.createApp(coreBench.org, "First", ws.id, coreBench.bundle.id, "isolate");
+              return startAndPing(wsApp.id);
+            },
+            stop,
+          ),
           sqlite: common.sqlite,
           health: common.health,
         }
       : {
           dispatch: common.dispatch,
           call: common.call,
-          coldStart: await time(10, 1, async () => {
-            const cold = await coreBench.kernel.startApp(coreBench.org, app.id);
-            await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
-            await coreBench.kernel.stopProcess(coreBench.org, cold.id);
-          }),
+          coldStart: await time(10, 1, () => startAndPing(app.id), stop),
           sqlite: common.sqlite,
           health: common.health,
         };
