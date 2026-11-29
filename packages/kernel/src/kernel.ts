@@ -53,12 +53,19 @@ export class Kernel {
 
   async startApp(org: OrgId, appId: unknown): Promise<ProcessInfo> {
     const { process, runtime, bundle, bindings } = this.#store.startProcess(org, appId);
-    const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, this.#clock);
+    const clock = this.#clock ?? Date.now;
+    const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, clock);
+    const lastRefusalAudit = new Map<string, number>();
     const calls: GuestCalls = {
       call: async (binding, method, args) => {
         const slot = limiter.acquire();
         if (!slot.ok) {
-          this.#store.recordCapabilityRefusal(org, process.id, binding, method, slot.code);
+          const now = clock();
+          const prev = lastRefusalAudit.get(slot.code);
+          if (prev === undefined || now - prev >= 1000) {
+            lastRefusalAudit.set(slot.code, now);
+            this.#store.recordCapabilityRefusal(org, process.id, binding, method, slot.code);
+          }
           return { status: "error", code: slot.code, message: slot.message };
         }
         try {

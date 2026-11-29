@@ -446,6 +446,7 @@ export class Store {
   }
 
   recordCapabilityRefusal(org: OrgId, processId: ProcessId, binding: string, method: string, code: string): void {
+    if (this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) return;
     transaction(this.#db, () => {
       this.#appendAudit(org, "capability.call", processId, { binding, method, status: "error", code });
     });

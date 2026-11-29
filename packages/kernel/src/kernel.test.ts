@@ -151,7 +151,7 @@ test("enforces per-process concurrency and rate limits independently across apps
     .filter((event) => event.kind === "capability.call" && event.subjectId === spawned[0]?.spec.processId)
     .map((event) => (event.detail as { code?: string } | null)?.code)
     .filter(Boolean);
-  assert.equal(auditedCodes.filter((code) => code === "too_many_concurrent_calls").length, 2);
+  assert.equal(auditedCodes.filter((code) => code === "too_many_concurrent_calls").length, 1);
   assert.equal(auditedCodes.filter((code) => code === "rate_limited").length, 1);
 });
 
