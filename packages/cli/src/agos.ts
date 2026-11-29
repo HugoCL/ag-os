@@ -363,7 +363,8 @@ async function localSocket() {
 
 function organizationSocket(value: string | undefined, token: string | undefined) {
   if (!value || !token || !API_TOKEN.test(token)) throw new Error("Configura AGOS_URL y un AGOS_API_TOKEN válido.");
-  const base = new URL(value);
+  const base = URL.parse(value);
+  if (!base) throw new Error("AGOS_URL no es una URL válida.");
   const testHttp = process.env.AGOS_DEV_OIDC_HTTP === "1" && base.protocol === "http:" && base.hostname === LOCAL_HOST;
   if (
     (!testHttp && base.protocol !== "https:") ||
@@ -415,12 +416,28 @@ async function run(args: string[]) {
   }
 }
 
+const FILE_ERROR_CODES = new Set([
+  "EACCES",
+  "EIO",
+  "EISDIR",
+  "ELOOP",
+  "EMFILE",
+  "ENAMETOOLONG",
+  "ENOENT",
+  "ENOTDIR",
+  "EPERM",
+]);
+
 try {
   await run(process.argv.slice(2));
 } catch (error) {
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
   console.error(
-    code ? "No se pudo leer un archivo local." : error instanceof Error ? error.message : "La solicitud falló.",
+    typeof code === "string" && FILE_ERROR_CODES.has(code)
+      ? "No se pudo leer un archivo local."
+      : code === undefined && error instanceof Error
+        ? error.message
+        : "La solicitud falló.",
   );
   process.exitCode = 1;
 }
