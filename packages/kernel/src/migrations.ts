@@ -345,6 +345,44 @@ const migrations = [
     CREATE INDEX IF NOT EXISTS app_draft_by_chat ON app_draft (org_id, owner_id, chat_id, created_at);
   `);
   },
+  `
+    CREATE TABLE app_access_policy (
+      org_id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      provider TEXT,
+      version INTEGER NOT NULL,
+      PRIMARY KEY (org_id, app_id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+    CREATE TABLE app_identity_link (
+      org_id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      PRIMARY KEY (org_id, app_id, provider, issuer, subject),
+      UNIQUE (org_id, app_id, provider, user_id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE TABLE app_link_attempt (
+      hash TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      publication_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      binding TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      issuer TEXT,
+      subject TEXT,
+      FOREIGN KEY (org_id, publication_id) REFERENCES app_publication(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    ALTER TABLE app_session ADD COLUMN provider TEXT;
+    ALTER TABLE app_session ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

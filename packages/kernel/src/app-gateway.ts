@@ -2,16 +2,20 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppId, JsonValue } from "@ag-os/protocol";
 import { sha256 } from "@ag-os/protocol";
-import type { AppAccess, AppGrant, Publication } from "./app-access.ts";
+import type { AppAccess, AppGrant, LinkAttempt, Publication } from "./app-access.ts";
+import { appProviderConfig } from "./app-providers.ts";
+import { ATTEMPT_TTL, finishOidc, oidcAttempts, oidcClient, readCookie, startOidc } from "./oidc.ts";
 
 const HANDOFF_TTL_MS = 60_000;
 const LOGIN_TTL = 300;
 const MAX_BODY = 4096;
+const CALLBACK = "/.agos/oidc/callback";
 
 export type AppGatewayConfig = {
   routes: ReadonlyMap<string, AppId>;
   port: number;
   sessionTtl: number;
+  providers?: ReturnType<typeof appProviderConfig>;
 };
 
 /** Reads `AGOS_APP_ROUTES` (`https://notes.apps.example=<appId>,...`). No routes means no App Gateway listener. */
@@ -32,7 +36,8 @@ export function appGatewayConfig(env: NodeJS.ProcessEnv = process.env): AppGatew
       !appId ||
       url.origin !== origin ||
       (url.protocol !== "https:" && !loopback) ||
-      routes.has(url.origin)
+      routes.has(url.origin) ||
+      [...routes.values()].includes(appId as AppId)
     ) {
       throw new Error("AGOS_APP_ROUTES requiere un origen HTTPS exacto y único por app.");
     }
@@ -44,7 +49,7 @@ export function appGatewayConfig(env: NodeJS.ProcessEnv = process.env): AppGatew
   if (!Number.isInteger(sessionTtl) || sessionTtl < 1 || sessionTtl > 43_200) {
     throw new Error("AGOS_APP_SESSION_TTL_SECONDS debe estar entre un segundo y doce horas.");
   }
-  return { routes, port, sessionTtl };
+  return { routes, port, sessionTtl, providers: appProviderConfig(env, routes) };
 }
 
 /** The approved App operations. The trusted renderer calls only these; anything else is a 404 before the runtime. */
@@ -93,7 +98,84 @@ document.getElementById("add").addEventListener("submit", async (event) => {
 const RENDERER_CSS = `body{font-family:system-ui,sans-serif;margin:0;background:#f5f5f4;color:#1c1917}
 main{max-width:36rem;margin:3rem auto;padding:1.5rem;background:#fff;border-radius:.75rem;box-shadow:0 1px 3px #0002}
 header{display:flex;justify-content:space-between;align-items:center}form#add{display:flex;gap:.5rem}
+form#add[hidden]{display:none}
 input{flex:1;padding:.5rem;font:inherit}button{padding:.5rem .9rem;font:inherit;cursor:pointer}li{padding:.35rem 0}`;
+
+const CHECKLIST = RENDERER.replace("<h1>Notas</h1>", "<h1>Lista de tareas</h1>").replace(
+  '<input name="text" maxlength="500" placeholder="Nueva nota"',
+  '<input name="text" maxlength="120" placeholder="Nueva tarea"',
+);
+const CHECKLIST_JS = `const list = document.getElementById("notes");
+const status = document.getElementById("status");
+const form = document.getElementById("add");
+const call = async (path, body) => {
+  const response = await fetch("/.agos/api/" + path, body === undefined ? undefined : {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+  });
+  if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? "Acceso denegado." : "La app no respondió.");
+  const view = await response.json();
+  document.querySelector("h1").textContent = view.title;
+  list.replaceChildren(...view.items.map(({ text, done }, index) => {
+    const item = document.createElement("li");
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = done;
+    input.addEventListener("change", () => {
+      input.disabled = true;
+      call("toggle", { index, done: input.checked }).catch((error) => {
+        input.checked = done;
+        input.disabled = false;
+        status.textContent = error.message;
+      });
+    });
+    label.append(input, " " + text);
+    item.append(label);
+    return item;
+  }));
+  form.hidden = view.items.length >= 20;
+  status.textContent = "";
+};
+call("view").catch((error) => { status.textContent = error.message; });
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+    await call("add", { text: form.text.value });
+    form.reset();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});`;
+
+const CHECKLIST_OPERATIONS = {
+  "/.agos/api/view": { method: "GET", args: () => [] },
+  "/.agos/api/add": {
+    method: "POST",
+    args: (body: unknown) => {
+      const text = (body as { text?: unknown } | null)?.text;
+      return typeof text === "string" && text.trim() && text.trim().length <= 120 && text.isWellFormed()
+        ? [text.trim()]
+        : undefined;
+    },
+  },
+  "/.agos/api/toggle": {
+    method: "POST",
+    args: (body: unknown) => {
+      const { index, done } = (body ?? {}) as { index?: unknown; done?: unknown };
+      return typeof index === "number" &&
+        Number.isInteger(index) &&
+        index >= 0 &&
+        index < 20 &&
+        typeof done === "boolean"
+        ? [index, done]
+        : undefined;
+    },
+  },
+} satisfies Record<string, (typeof OPERATIONS)[string]>;
 
 const page = (title: string, text: string, link = "") =>
   `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${title}</title>` +
@@ -113,6 +195,9 @@ export function createAppGateway(options: {
 }) {
   const { access, config, controlOrigin, run } = options;
   const hosts = new Map([...config.routes.keys()].map((origin) => [new URL(origin).host, origin]));
+  const attempts = oidcAttempts();
+  const findProvider = (publication: Publication, key: string) =>
+    config.providers?.get(publication.appId)?.find((provider) => provider.key === key);
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("Cache-Control", "no-store");
@@ -131,6 +216,7 @@ export function createAppGateway(options: {
     const secure = origin.startsWith("https:");
     const sessionName = secure ? "__Host-agos_app" : "agos_app";
     const loginName = secure ? "__Host-agos_app_login" : "agos_app_login";
+    const attemptName = secure ? "__Host-agos_app_oidc" : "agos_app_oidc";
     const cookie = (name: string, value: string, ttl: number) =>
       `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}${secure ? "; Secure" : ""}`;
     const url = new URL(request.url, origin);
@@ -143,6 +229,76 @@ export function createAppGateway(options: {
     };
     const writing = request.method !== "GET" && request.method !== "HEAD";
     if (writing && request.headers.origin !== origin) return refuse(403, "origin");
+
+    const beginProvider = async (key: string, version: number, link?: LinkAttempt) => {
+      const provider = findProvider(publication, key);
+      if (!provider) return refuse(403, "provider_unavailable", true);
+      try {
+        const client = await oidcClient(provider, true);
+        const { attempt, destination } = await startOidc(client, new URL(CALLBACK, origin), "openid");
+        const browser = await attempts.seal({
+          ...attempt,
+          publication: publication.id,
+          provider: key,
+          version,
+          ...(link && { user: link.user, binding: link.binding }),
+        });
+        return response
+          .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })
+          .end();
+      } catch {
+        return refuse(403, "provider_unavailable", true);
+      }
+    };
+
+    if (request.method === "GET" && url.pathname === "/.agos/oidc/link") {
+      const attempt = access.spendLink(publication, url.searchParams.get("code") ?? "");
+      return attempt ? beginProvider(attempt.provider, attempt.version, attempt) : refuse(403, "link_attempt", true);
+    }
+
+    if (request.method === "GET" && url.pathname === CALLBACK) {
+      response.setHeader("Referrer-Policy", "no-referrer");
+      response.setHeader("Set-Cookie", cookie(attemptName, "", 0));
+      const attempt = await attempts.read(readCookie(request, attemptName));
+      if (
+        !attempt ||
+        attempt.payload.publication !== publication.id ||
+        typeof attempt.payload.provider !== "string" ||
+        typeof attempt.payload.version !== "number"
+      )
+        return refuse(403, "provider_attempt", true);
+      const { provider: key, version, user, binding } = attempt.payload;
+      const current = access.policy(publication);
+      const provider = findProvider(publication, key);
+      const link = typeof user === "string" && typeof binding === "string" && { user, binding, provider: key, version };
+      if (!provider || current.version !== version || (!link && current.provider !== key))
+        return refuse(403, "provider_policy", true);
+      let claims: Awaited<ReturnType<typeof finishOidc>>;
+      try {
+        const client = await oidcClient(provider, true);
+        claims = await finishOidc(client, new URL(CALLBACK, origin), url.search, attempt);
+      } catch {
+        return refuse(403, "provider_sign_in", true);
+      }
+      if (!claims || typeof claims.sub !== "string" || !claims.sub || typeof claims.iss !== "string")
+        return refuse(403, "provider_sign_in", true);
+      const verified = { sub: claims.sub, iss: claims.iss };
+      if (link) {
+        const proof = access.verifyLink(publication, link, verified);
+        if (!proof) return refuse(403, "link_attempt", true);
+        const back = new URL(`/shell/apps/${publication.appId}`, controlOrigin);
+        back.hash = `link=${proof}`;
+        return response.writeHead(303, { location: back.href }).end();
+      }
+      const signedIn = access.signIn(publication, { provider: key, version }, verified, config.sessionTtl * 1000);
+      if (typeof signedIn === "string") return refuse(403, `provider_${signedIn}`, true);
+      return response
+        .writeHead(303, {
+          location: "/",
+          "set-cookie": [cookie(attemptName, "", 0), cookie(sessionName, signedIn.value, config.sessionTtl)],
+        })
+        .end();
+    }
 
     if (request.method === "GET" && url.pathname === "/.agos/handoff") {
       const nonce = readCookie(request, loginName);
@@ -176,16 +332,24 @@ export function createAppGateway(options: {
     if (grant === "invalid") {
       if (value) access.refused(publication, "session");
       if (request.method !== "GET" || url.pathname !== "/") return response.writeHead(401).end();
+      const { provider, version } = access.policy(publication);
+      if (provider !== null) return beginProvider(provider, version);
       return startLogin(publication, response, (nonce) => cookie(loginName, nonce, LOGIN_TTL));
     }
 
+    const checklist = access.isChecklist(publication);
     if (request.method === "GET" && url.pathname === "/") {
-      return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(RENDERER);
+      return response
+        .writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        .end(checklist ? CHECKLIST : RENDERER);
     }
     if (request.method === "GET" && url.pathname === "/.agos/renderer.js") {
-      return response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(RENDERER_JS);
+      return response
+        .writeHead(200, { "content-type": "text/javascript; charset=utf-8" })
+        .end(checklist ? CHECKLIST_JS : RENDERER_JS);
     }
-    const operation = OPERATIONS[url.pathname];
+    const operations: typeof OPERATIONS = checklist ? CHECKLIST_OPERATIONS : OPERATIONS;
+    const operation = operations[url.pathname];
     if (!operation || operation.method !== request.method) return response.writeHead(404).end();
     const args = operation.args(writing ? await readJson(request) : null);
     if (!args) return response.writeHead(400).end();
@@ -213,7 +377,10 @@ export function createAppGateway(options: {
     handle,
     /** For the control login: whether an origin is published, and a single-use way back to it. */
     handoff: {
-      known: (origin: string) => access.route(origin) !== undefined,
+      known: (origin: string) => {
+        const publication = access.route(origin);
+        return publication !== undefined && access.policy(publication).provider === null;
+      },
       issue(identity: Parameters<AppAccess["issueHandoff"]>[0], origin: string, binding: string) {
         const code = access.issueHandoff(identity, origin, binding, HANDOFF_TTL_MS);
         if (!code) return undefined;
@@ -223,14 +390,6 @@ export function createAppGateway(options: {
       },
     },
   };
-}
-
-function readCookie(request: IncomingMessage, name: string) {
-  const matches = request.headers.cookie
-    ?.split(";")
-    .map((pair) => pair.trim())
-    .filter((pair) => pair.startsWith(`${name}=`));
-  if (matches?.length === 1) return matches[0]?.slice(name.length + 1) || undefined;
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {

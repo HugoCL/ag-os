@@ -385,6 +385,7 @@ export async function startOrganization(
       throw new Error("Una app no puede usar el host de control.");
     }
     store.appAccess.publish(org, options.apps?.routes ?? new Map());
+    store.appAccess.configureProviders(org, options.apps?.providers ?? new Map());
     const gateway =
       options.apps &&
       createAppGateway({

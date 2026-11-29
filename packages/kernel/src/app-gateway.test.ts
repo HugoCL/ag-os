@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
@@ -59,7 +60,7 @@ type Reply = { status: number; headers: IncomingHttpHeaders; body: string };
 const cookieOf = (reply: Reply, name: string) =>
   (reply.headers["set-cookie"] ?? []).find((value) => value.startsWith(`${name}=`))?.split(";")[0] ?? "";
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, alternate?: string) {
   const issuer = await startIssuer();
   const dir = mkdtempSync(join(homedir(), ".agos-gateway-test-"));
   const [port, appPort] = [await freePort(), await freePort()];
@@ -76,12 +77,28 @@ async function setup(t: TestContext) {
     AGOS_APP_GATEWAY_PORT: String(appPort),
     AGOS_APP_SESSION_TTL_SECONDS: "600",
   };
-  const start = (routes?: string) =>
+  const start = (routes?: string, app?: string) =>
     startOrganization({
       dir,
       port,
       identity: identityConfig(env),
-      apps: appGatewayConfig({ ...env, AGOS_APP_ROUTES: routes }),
+      apps: appGatewayConfig({
+        ...env,
+        AGOS_APP_ROUTES: routes,
+        AGOS_APP_PROVIDERS:
+          app && alternate
+            ? JSON.stringify([
+                {
+                  app,
+                  id: "alternate",
+                  label: "Organización",
+                  issuer: alternate,
+                  clientId,
+                  secretRef: "AGOS_OIDC_CLIENT_SECRET",
+                },
+              ])
+            : undefined,
+      }),
       storeOptions: { bounds: policyBounds(env), clock: () => now },
       drivers: { container: () => driver },
     });
@@ -192,7 +209,7 @@ async function setup(t: TestContext) {
   }
   await server.close();
   await assert.rejects(start(`http://127.0.0.1:${appPort + 1}=${ids[0]}`), /host de control/);
-  server = await start(`${NOTES}=${ids[0]},${OTHER}=${ids[1]}`);
+  server = await start(`${NOTES}=${ids[0]},${OTHER}=${ids[1]}`, ids[0]);
   assert.ok(server.appAddress);
   return {
     app,
@@ -201,6 +218,7 @@ async function setup(t: TestContext) {
     rpc,
     send,
     control,
+    appId: ids[0],
     workspace: place.id,
     db: join(dir, "control.sqlite"),
     advance: (ms: number) => {
@@ -208,6 +226,112 @@ async function setup(t: TestContext) {
     },
   };
 }
+
+test("the alternate provider opens only the linked owner's App without replacing Shell sign-in", async (t) => {
+  const issuer = await startIssuer("client_secret_post");
+  t.after(async () => {
+    if (available) await issuer.close();
+  });
+  let available = true;
+  const g = await setup(t, issuer.issuer);
+  const path = `/shell/api/apps/${g.appId}/access`;
+  const cookie = await g.signIn(OWNER);
+  const shell = (action = "", body?: unknown, login = cookie) =>
+    g.send(
+      new URL(path + action, g.control),
+      {
+        cookie: login,
+        ...(body === undefined ? {} : { origin: g.control, "content-type": "application/json" }),
+      },
+      body === undefined ? "GET" : "POST",
+      body === undefined ? undefined : JSON.stringify(body),
+    );
+  const provider = { provider: "alternate" };
+  assert.deepEqual(JSON.parse((await shell()).body), {
+    origin: NOTES,
+    alternate: false,
+    active: null,
+    providers: [{ id: "alternate", label: "Organización", linked: false }],
+  });
+  assert.equal((await shell("/activate", provider)).status, 409);
+  assert.equal((await shell("/link", { ...provider, issuer: issuer.issuer, binding: randomUUID() })).status, 400);
+  assert.equal((await shell("", undefined, await g.signIn("other@example.test"))).status, 404);
+  const baseline = await g.open(NOTES, OWNER);
+  const otherApp = await g.open(OTHER, OWNER);
+  const binding = randomUUID();
+  const link = await shell("/link", { ...provider, binding });
+  assert.equal(link.status, 200);
+  const location = new URL(JSON.parse(link.body).location);
+  assert.equal(location.origin, NOTES);
+  assert.equal((await g.app(OTHER, location.pathname + location.search)).status, 403);
+  const authorize = await g.send(location);
+  assert.equal(authorize.status, 303);
+  assert.equal((await g.send(location)).status, 403, "the start code was spent");
+
+  const finish = async (login: Reply, subject: string) => {
+    const url = new URL(login.headers.location ?? "");
+    assert.equal(url.origin, issuer.issuer);
+    url.searchParams.set("test_email", OWNER);
+    url.searchParams.set("test_subject", subject);
+    const callback = new URL((await fetch(url, { redirect: "manual" })).headers.get("location") ?? "");
+    return { callback, request: () => g.send(callback, { cookie: cookieOf(login, "__Host-agos_app_oidc") }) };
+  };
+  const linked = await (await finish(authorize, "verified-owner")).request();
+  assert.equal(linked.status, 303);
+  const back = new URL(linked.headers.location ?? "");
+  assert.equal(back.origin, g.control);
+  const code = new URLSearchParams(back.hash.slice(1)).get("link");
+  assert.ok(code);
+  assert.equal((await shell("/complete", { code, binding: randomUUID() })).status, 409);
+  assert.equal(
+    (await shell("/complete", { code, binding }, await g.signIn(OWNER))).status,
+    409,
+    "a different Shell session cannot complete the link",
+  );
+  assert.equal((await shell("/complete", { code, binding })).status, 204);
+  assert.equal((await shell("/complete", { code, binding })).status, 409, "the proof was spent");
+  assert.equal((await shell("/activate", provider)).status, 204);
+  assert.equal((await g.app(NOTES, "/.agos/api/list", baseline.cookie)).status, 401);
+  assert.equal((await g.app(OTHER, "/.agos/api/list", otherApp.cookie)).status, 200);
+
+  const attempt = async (subject: string) => finish(await g.app(NOTES, "/"), subject);
+  const unrelated = await (await attempt("same-email-unlinked-subject")).request();
+  assert.equal(unrelated.status, 403);
+  assert.equal(cookieOf(unrelated, "__Host-agos_app"), "");
+  assert.equal(unrelated.headers.location, undefined);
+  issuer.fault("issuer");
+  assert.equal((await (await attempt("verified-owner")).request()).status, 403);
+  issuer.fault(undefined);
+  const login = await attempt("verified-owner");
+  assert.equal((await g.send(login.callback)).status, 403, "the provider attempt is browser-bound");
+  const accepted = await login.request();
+  assert.equal(accepted.status, 303);
+  const gatewayCookie = cookieOf(accepted, "__Host-agos_app");
+  assert.ok(gatewayCookie);
+  const count = issuer.requests();
+  assert.equal((await g.app(NOTES, "/.agos/api/list", gatewayCookie)).status, 200);
+  assert.equal(issuer.requests(), count);
+  assert.equal(
+    (
+      await g.send(new URL("/shell/session", g.control), {
+        cookie: gatewayCookie.replace("__Host-agos_app", "agos_session"),
+      })
+    ).status,
+    401,
+  );
+  assert.equal((await g.send(new URL("/shell/session", g.control), { cookie })).status, 204);
+
+  assert.equal((await shell("/unlink", provider)).status, 204);
+  assert.equal((await g.app(NOTES, "/.agos/api/list", gatewayCookie)).status, 401);
+  assert.equal((await (await attempt("verified-owner")).request()).status, 403);
+  await issuer.close();
+  available = false;
+  const outage = await g.app(NOTES, "/");
+  assert.equal(outage.status, 403);
+  assert.equal(outage.headers.location, undefined, "missing provider must not fall back to Shell login");
+  assert.equal((await shell("/restore", {})).status, 204);
+  assert.equal((await g.open(NOTES, OWNER)).redeemed.status, 303);
+});
 
 test("the App Gateway opens an App for its owner and refuses everything else before the runtime runs", async (t) => {
   const g = await setup(t);

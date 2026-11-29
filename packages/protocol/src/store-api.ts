@@ -48,7 +48,10 @@ export type AuditKind =
   | "app.unpublish"
   | "app_session.create"
   | "app_session.end"
-  | "app_access.refused";
+  | "app_access.refused"
+  | "app_access.policy"
+  | "app_access.link"
+  | "app_access.unlink";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;

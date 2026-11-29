@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type createReply, replayReply } from "@ag-os/agent";
-import { StoreInputError } from "@ag-os/protocol";
+import { type AppId, StoreInputError, sha256 } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle } from "./chat-store.ts";
 import type { createOidc } from "./oidc.ts";
@@ -91,7 +91,7 @@ function parseRenameBody(input: Record<string, unknown>): string | undefined {
 
 export function createShell(
   origin: string,
-  { chats, appDrafts }: Pick<Store, "chats" | "appDrafts">,
+  { chats, appDrafts, appAccess }: Pick<Store, "chats" | "appDrafts" | "appAccess">,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
@@ -155,6 +155,43 @@ export function createShell(
         return sendJson(response, 200, { apps: appDrafts.apps(user) });
       }
 
+      const accessMatch = path.match(
+        /^\/shell\/api\/apps\/([A-Za-z0-9-]+)\/access(?:\/(link|complete|activate|restore|unlink))?$/,
+      );
+      if (accessMatch?.[1]) {
+        const id = accessMatch[1] as AppId;
+        const action = accessMatch[2];
+        if (request.method !== (action ? "POST" : "GET")) return response.writeHead(405).end();
+        const settings = appAccess.settings(user, id);
+        if (!settings) {
+          return appDrafts.app(user, id) && !action ? response.writeHead(204).end() : response.writeHead(404).end();
+        }
+        if (!action) return sendJson(response, 200, settings);
+        const body = await readJsonObject(request);
+        if (typeof body === "number") return response.writeHead(body).end();
+        if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+        const { provider, code, binding } = body;
+        const fields = Object.keys(body).length;
+        const bound = typeof binding === "string" && /^[0-9a-f-]{36}$/.test(binding) && sha256(session + binding);
+        if (action === "link" && fields === 2 && typeof provider === "string" && bound) {
+          const location = appAccess.startLink(user, id, provider, bound);
+          return location ? sendJson(response, 200, { location }) : response.writeHead(409).end();
+        }
+        let changed: boolean;
+        if (action === "complete" && fields === 2 && typeof code === "string" && bound) {
+          changed = appAccess.completeLink(user, id, code, bound);
+        } else if (action === "activate" && fields === 1 && typeof provider === "string") {
+          changed = appAccess.changePolicy(user, id, provider);
+        } else if (action === "unlink" && fields === 1 && typeof provider === "string") {
+          changed = appAccess.unlink(user, id, provider);
+        } else if (action === "restore" && fields === 0) {
+          changed = appAccess.changePolicy(user, id, null);
+        } else {
+          return response.writeHead(400).end();
+        }
+        return changed ? response.writeHead(204).end() : response.writeHead(409).end();
+      }
+
       const draftMatch = path.match(/^\/shell\/api\/drafts\/([A-Za-z0-9-]+)\/(cancel|confirm)$/);
       if (request.method === "POST" && draftMatch?.[1]) {
         const body = await readJsonObject(request);
@@ -186,6 +223,7 @@ export function createShell(
         if (request.method !== (method === "view" ? "GET" : "POST")) return response.writeHead(405).end();
         const appId = appDrafts.app(user, appMatch[1]);
         if (!appId) return sendJson(response, 404, { error: "App no disponible." });
+        if (appAccess.published(user.orgId, appId)) return response.writeHead(403).end();
         let args: (string | number | boolean)[] = [];
         if (method !== "view") {
           const body = await readJsonObject(request);
