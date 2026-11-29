@@ -60,7 +60,7 @@ How to read these numbers:
 - For scale, a container that only runs `/bin/true` took a median of 116.0 ms from create to removal, and one that boots Node and exits took 126.7 ms, over 10 runs each. The probe times the whole `docker run` command, removal included, so it does not isolate what bounds the cold start.
 - The isolate cold start is a load into a `workerd` process that is already running. The spike did not profile what bounds it.
 - The two memory figures are different kinds of number. The isolate figure is the marginal growth of the `workerd` process RSS per added app, over 50 apps, in a process that may still cache earlier stopped apps. The container figure is the median `docker stats` value over 10 idle containers, which leaves out engine overhead outside the container's cgroup.
-- Neither side was tuned, and there is no warm pool. Linux was not measured.
+- Neither side was tuned, and there is no warm pool. The Linux numbers are below.
 
 ## Findings for the kernel design
 
@@ -74,11 +74,35 @@ How to read these numbers:
 8. The host side has no resource limits of its own. The stdio transport buffers a guest line of any length, and guest stderr goes to a host file without a size cap. The container's memory limit covers neither.
 9. The workerd driver passes `--experimental` to `workerd serve`. The spike did not test whether the Worker Loader binding needs the flag.
 
+### Linux
+
+Measured on 2026-11-29 on one x86_64 virtual machine: Ubuntu 22.04, kernel 6.8.0-1060-aws, 8 cores, 31 GiB, load average about 0.3, Node 26.13.1, workerd 2026-11-13, and Docker 29.9.2 with runc on cgroup v2. The files are in `results/linux/`. The Mac files in `results/` are unchanged.
+
+| Driver | Pass | Fail | Unproven |
+|---|---|---|---|
+| docker | 43 | 0 | 3 |
+| workerd | 38 | 0 | 0 |
+
+The three unproven docker rows are `net fetch-host-decoy`, `net tcp-host-decoy`, and `net decoy-saw-no-sandbox-traffic`. Their control reaches the decoy through `host.docker.internal`, a name that Docker defines on a Mac and not on Linux. The control failed, so the block proves nothing there. The other network rows, which use public targets, passed with their controls.
+
+The docker suite first hung on Linux. `docker rm -f` waits until the engine has drained the stdout of the container, and the driver called it with `execFileSync`, which stopped the process that drains. The driver now calls it without blocking.
+
+| | workerd isolate | Docker container |
+|---|---|---|
+| Cold start, median of 60 | 5.8 ms (5.1 to 6.4) | 168.6 ms (161.2 to 253.6) |
+| Driver start plus first app, median of 3 | 45.1 ms (43.6 to 54.6) | 260.8 ms (256.4 to 269.4) |
+| Call into the app, median of 3 rounds of 200 | 0.3 ms (0.2 to 0.5) | 0.2 ms (0.2 to 0.3) |
+| Call that uses one capability, median of 3 rounds of 200 | 0.6 ms (0.5 to 0.6) | 0.4 ms (0.4 to 0.4) |
+| Memory per idle app, median of 3 | 2.0 MiB (2.0 to 2.0) | 17.5 MiB (17.5 to 17.5) |
+
+The run had the same three alternating rounds and 0 errors. A container that only runs `/bin/true` took a median of 121.8 ms (106.5 to 127.9) and one that boots Node and exits took 145.4 ms (138.0 to 168.3), over 10 runs each, so most of the container cold start is the engine and not the guest. Nothing was tuned and nothing was profiled, so these numbers give the order of magnitude on this machine and no more. The results hold on Linux: the isolate starts about 30 times faster and takes about a ninth of the memory.
+
+`spikes/isolate-boundary/` puts workerd inside a second boundary, runs it under gVisor, and answers the resource questions below.
+
 ## What the spike does not prove
 
-- Linux hosts, and container runtimes stronger than runc, such as gVisor or a microVM.
-- Resource exhaustion: CPU, memory, disk, message size, and more than 51 isolates.
-- A second boundary around `workerd`.
+- A microVM runtime. `spikes/isolate-boundary/` covers Linux, runc, and gVisor.
+- Resource exhaustion of disk and message size. `spikes/isolate-boundary/` covers CPU, memory, and 500 isolates.
 - Hostile protocol traffic beyond one garbage test, and cancellation of a call that is already running.
 - Cap'n Web between the kernel and `workerd`.
 - Guests written in a language other than JavaScript.
