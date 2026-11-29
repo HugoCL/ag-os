@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { JsonValue, OrgId } from "@ag-os/protocol";
 import { GuestError } from "@ag-os/protocol";
+import type { SqlMode } from "./sqlite.ts";
 
 export const KV_MAX_VALUE_BYTES = 1024 * 1024;
 export const KV_MAX_KEYS = 10_000;
@@ -10,12 +11,14 @@ export const KV_LIST_PAGE_BYTES = 256 * 1024;
 
 export type ResourceRef = { org: OrgId; id: string };
 
-export type ResourceMethod = {
+type ControlMethod = {
   args(args: JsonValue[]): boolean;
   result(value: JsonValue): boolean;
   run(db: DatabaseSync, resource: ResourceRef, args: JsonValue[]): JsonValue;
 };
 
+type AppMethod = { sql: SqlMode; args(args: JsonValue[]): boolean };
+export type ResourceMethod = ControlMethod | AppMethod;
 export type ResourceType = { methods: Readonly<Record<string, ResourceMethod>> };
 
 const isKey = (value: JsonValue | undefined): value is string =>
@@ -98,7 +101,20 @@ const kv: ResourceType = {
   },
 };
 
-export const RESOURCE_TYPES: Readonly<Record<string, ResourceType>> = { kv };
+const sqlArgs = (args: JsonValue[]) =>
+  typeof args[0] === "string" &&
+  args[0].trim().length > 0 &&
+  !args[0].includes("\0") &&
+  (args.length === 1 || (args.length === 2 && Array.isArray(args[1])));
+
+const sqlite: ResourceType = {
+  methods: {
+    query: { sql: "query", args: sqlArgs },
+    exec: { sql: "exec", args: sqlArgs },
+  },
+};
+
+export const RESOURCE_TYPES: Readonly<Record<string, ResourceType>> = { kv, sqlite };
 
 export function resourceType(name: string): ResourceType | undefined {
   return Object.hasOwn(RESOURCE_TYPES, name) ? RESOURCE_TYPES[name] : undefined;

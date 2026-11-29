@@ -36,7 +36,7 @@ const usage = `Uso:
   agos app start <app-id>
   agos app invoke <process-id> <método> [argumentos JSON]
   agos app stop <process-id>
-  agos resource create <workspace-id> kv
+  agos resource create <workspace-id> <kv|sqlite>
   agos grant create <app-id> <resource-id> <binding> <método,método...>
   agos grant revoke <grant-id>
   agos audit list`;
