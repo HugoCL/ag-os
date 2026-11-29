@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
+import { modelConfig } from "@ag-os/agent";
 import type { IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
@@ -67,7 +68,14 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
     AGOS_MAX_PROCESS_MEMORY_BYTES: "134217728",
     AGOS_MAX_WORKSPACE_PROCESSES: "2",
     AGOS_MIN_AUDIT_RETENTION_DAYS: "10",
-    ...(modelEndpoint ? { AGOS_MODEL_ENDPOINT: modelEndpoint, AGOS_MODEL_NAME: "test-model" } : {}),
+    ...(modelEndpoint
+      ? {
+          AGOS_MODEL_ENDPOINT: modelEndpoint,
+          AGOS_MODEL_NAME: "test-model",
+          AGOS_MODEL_API_KEY: undefined,
+          AGOS_MODEL_TOOLS: "display-ui",
+        }
+      : {}),
   };
   let close: (() => Promise<void>) | undefined;
   const sockets: WebSocket[] = [];
@@ -97,7 +105,7 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
         dir,
         port,
         identity: identityConfig(env),
-        model: modelEndpoint ? { endpoint: modelEndpoint, model: "test-model", apiKey: undefined } : undefined,
+        model: modelEndpoint ? modelConfig(env) : undefined,
         storeOptions: { bounds: policyBounds(env) },
         drivers: { container: () => driver },
       })
@@ -224,6 +232,21 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   await waitForDisconnect(3);
   assert.equal((await chat({ prompt: "Hola" }, expiring)).status, 401);
   assert.equal(model.calls.length, 4);
+
+  const catalogSession = await app.signIn("member@example.test");
+  const generated = await (
+    await chat({ prompt: "Organiza una mudanza en una lista de tareas" }, catalogSession)
+  ).text();
+  assert.match(
+    generated,
+    /"type":"tool-output-available","toolCallId":"call_surface","output":\{"version":1,"blocks":\[/,
+  );
+  assert.match(generated, /"kind":"checklist","title":"Antes de la mudanza"/);
+
+  const refused = await (await chat({ prompt: "Muestra una vista no compatible" }, catalogSession)).text();
+  assert.match(refused, /"type":"tool-(input|output)-error"/);
+  assert.doesNotMatch(refused, /"type":"tool-output-available"/);
+  assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {
