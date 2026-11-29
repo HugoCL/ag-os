@@ -5,7 +5,17 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createReply, type modelConfig } from "@ag-os/agent";
-import type { AdminApi, Identity, IdentityApi, OrgId, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import type {
+  AdminApi,
+  Identity,
+  IdentityApi,
+  JsonValue,
+  OrgId,
+  ProcessApi,
+  ProcessId,
+  RuntimeDriver,
+  StoreApi,
+} from "@ag-os/protocol";
 import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
@@ -23,6 +33,8 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
+import type { AppGrant } from "./app-access.ts";
+import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -264,19 +276,62 @@ function connect(socket: WebSocket, api: ControlApi) {
   });
 }
 
+/** Keeps one process per publication, started as the user who owns the App now; an owner change starts a fresh one. */
+export function appRunner(kernel: Kernel) {
+  const processes = new Map<string, { scope: Identity; id: Promise<ProcessId> }>();
+  const drop = (key: string, current: { scope: Identity; id: Promise<ProcessId> }) => {
+    if (processes.get(key) === current) processes.delete(key);
+    void current.id.then((id) => kernel.stopProcess(current.scope, id)).catch(() => {});
+  };
+  return async (grant: AppGrant, method: string, args: JsonValue[]) => {
+    const key = grant.publication.id;
+    let current = processes.get(key);
+    if (current && current.scope.id !== grant.identity.id) drop(key, current);
+    if (!current || current.scope.id !== grant.identity.id) {
+      current = {
+        scope: grant.identity,
+        id: kernel.startApp(grant.identity, grant.publication.appId).then((process) => process.id),
+      };
+      processes.set(key, current);
+    }
+    try {
+      return await kernel.invoke(grant.identity, await current.id, method, args);
+    } catch (error) {
+      drop(key, current);
+      throw error;
+    }
+  };
+}
+
 export async function startOrganization(
-  options: ServerOptions & { identity: ReturnType<typeof identityConfig>; model?: ReturnType<typeof modelConfig> },
+  options: ServerOptions & {
+    identity: ReturnType<typeof identityConfig>;
+    apps?: AppGatewayConfig | undefined;
+    model?: ReturnType<typeof modelConfig>;
+  },
 ) {
   const shell = createShell(options.identity.redirect.origin, options.model && createReply(options.model));
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
-  const close = () => {
+  const appServer = createServer();
+  async function close() {
+    if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));
     shell.close();
-    return closeControl();
-  };
+    await closeControl();
+  }
   try {
     const org = store.localOrg();
     maintain(org);
-    const oidc = await createOidc(options.identity, store.identity, org, shell.signOut);
+    const controlOrigin = options.identity.redirect.origin;
+    const controlHost = new URL(controlOrigin).hostname;
+    if ([...(options.apps?.routes.keys() ?? [])].some((origin) => new URL(origin).hostname === controlHost)) {
+      throw new Error("Una app no puede usar el host de control.");
+    }
+    store.appAccess.publish(org, options.apps?.routes ?? new Map());
+    const gateway =
+      options.apps &&
+      createAppGateway({ access: store.appAccess, config: options.apps, controlOrigin, run: appRunner(kernel) });
+    const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
+    store.appAccess.trustIssuer(org, oidc.issuer);
     server.on("request", (request, response) => {
       void shell.handle(request, response, oidc).catch(() => {
         if (!response.headersSent) response.writeHead(500);
@@ -304,7 +359,22 @@ export async function startOrganization(
       );
       sockets.handleUpgrade(request, socket, head, (webSocket) => connect(webSocket, api));
     });
-    return { address: await listen(), close };
+    let appAddress: AddressInfo | undefined;
+    if (gateway && options.apps) {
+      const { port } = options.apps;
+      appServer.on("request", (request, response) => {
+        void gateway.handle(request, response).catch(() => {
+          if (!response.headersSent) response.writeHead(503);
+          response.end();
+        });
+      });
+      appServer.on("upgrade", (_request, socket) => socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"));
+      appAddress = await new Promise<AddressInfo>((resolve, reject) => {
+        appServer.once("error", reject);
+        appServer.listen(port, LOCAL_HOST, () => resolve(appServer.address() as AddressInfo));
+      });
+    }
+    return { address: await listen(), appAddress, close };
   } catch (error) {
     await close();
     throw error;

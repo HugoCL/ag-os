@@ -1,0 +1,353 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { type AddressInfo, createServer } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { type TestContext, test } from "node:test";
+import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import { newWebSocketRpcSession } from "capnweb";
+import WebSocket from "ws";
+import { appGatewayConfig } from "./app-gateway.ts";
+import { identityConfig } from "./oidc.ts";
+import { policyBounds } from "./policy.ts";
+import { startOrganization } from "./server.ts";
+import { clientId, clientSecret, startIssuer } from "./test-issuer.ts";
+
+type Api = StoreApi & ProcessApi & IdentityApi;
+const NOTES = "https://notes.apps.test";
+const OTHER = "https://other.apps.test";
+const OWNER = "owner@example.test";
+const runs = { spawned: 0, invoked: 0 };
+
+const driver: RuntimeDriver = {
+  runtime: "container",
+  async spawn(_spec, calls) {
+    runs.spawned++;
+    const { promise, resolve } = Promise.withResolvers<"stopped">();
+    const kv = async (method: string, args: JsonValue[]) => {
+      const result = await calls.call("NOTES", method, args);
+      if (result.status !== "done") throw new Error("kv");
+      return result.value;
+    };
+    return {
+      exited: promise,
+      async invoke(method, args) {
+        runs.invoked++;
+        const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
+        if (method === "list") return notes;
+        await kv("put", ["notes", [...notes, args[0] as JsonValue]]);
+        return [...notes, args[0] as JsonValue];
+      },
+      stop: async () => resolve("stopped"),
+    };
+  },
+  async shutdown() {},
+};
+
+async function freePort() {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as AddressInfo;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
+
+type Reply = { status: number; headers: IncomingHttpHeaders; body: string };
+const cookieOf = (reply: Reply, name: string) =>
+  (reply.headers["set-cookie"] ?? []).find((value) => value.startsWith(`${name}=`))?.split(";")[0] ?? "";
+
+async function setup(t: TestContext) {
+  const issuer = await startIssuer();
+  const dir = mkdtempSync(join(homedir(), ".agos-gateway-test-"));
+  const [port, appPort] = [await freePort(), await freePort()];
+  const control = `http://127.0.0.1:${port}`;
+  let now = Date.now();
+  const env = {
+    ...process.env,
+    AGOS_DEV_OIDC_HTTP: "1",
+    AGOS_OIDC_ISSUER: issuer.issuer,
+    AGOS_OIDC_CLIENT_ID: clientId,
+    AGOS_OIDC_CLIENT_SECRET: clientSecret,
+    AGOS_OIDC_REDIRECT_URI: `${control}/auth/callback`,
+    AGOS_ALLOWED_ORIGINS: control,
+    AGOS_APP_GATEWAY_PORT: String(appPort),
+    AGOS_APP_SESSION_TTL_SECONDS: "600",
+  };
+  const start = (routes?: string) =>
+    startOrganization({
+      dir,
+      port,
+      identity: identityConfig(env),
+      apps: appGatewayConfig({ ...env, AGOS_APP_ROUTES: routes }),
+      storeOptions: { bounds: policyBounds(env), clock: () => now },
+      drivers: { container: () => driver },
+    });
+  let server = await start();
+  const sockets: WebSocket[] = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.terminate();
+    await server.close();
+    await issuer.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const send = (url: URL, headers: Record<string, string> = {}, method = "GET", body?: string) =>
+    new Promise<Reply>((resolve, reject) => {
+      const local = url.protocol === "https:" ? new URL(`http://127.0.0.1:${appPort}`) : url;
+      const call = httpRequest(
+        local,
+        { method, path: url.pathname + url.search, headers: { host: url.host, ...headers } },
+        (response) => {
+          let text = "";
+          response.on("data", (chunk) => {
+            text += chunk;
+          });
+          response.on("end", () =>
+            resolve({ status: response.statusCode ?? 0, headers: response.headers, body: text }),
+          );
+        },
+      );
+      call.on("error", reject);
+      call.end(body);
+    });
+  const app = (
+    origin: string,
+    path: string,
+    cookie = "",
+    init: { method?: string; origin?: string; body?: unknown } = {},
+  ) =>
+    send(
+      new URL(path, origin),
+      {
+        cookie,
+        ...(init.origin ? { origin: init.origin } : {}),
+        ...(init.body ? { "content-type": "application/json" } : {}),
+      },
+      init.method,
+      init.body ? JSON.stringify(init.body) : undefined,
+    );
+
+  /** Signs in at the control origin without an App; the Shell path. */
+  async function signIn(email: string) {
+    const login = await send(new URL("/auth/login", control));
+    const authorization = new URL(login.headers.location ?? "");
+    authorization.searchParams.set("test_email", email);
+    const callback = new URL((await fetch(authorization, { redirect: "manual" })).headers.get("location") ?? "");
+    const done = await send(callback, { cookie: cookieOf(login, "agos_oidc") });
+    assert.equal(done.status, 200);
+    return cookieOf(done, "agos_session");
+  }
+
+  /** Opens an App the way a browser does: App origin, control login, single-use handoff back. */
+  async function open(origin: string, email: string, controlCookie = "") {
+    const first = await app(origin, "/");
+    assert.equal(first.status, 303);
+    const login = cookieOf(first, "__Host-agos_app_login");
+    const toControl = new URL(first.headers.location ?? "");
+    assert.equal(toControl.origin, control);
+    let back = await send(toControl, { cookie: controlCookie });
+    let session = controlCookie;
+    if (new URL(back.headers.location ?? "").origin !== origin) {
+      const authorization = new URL(back.headers.location ?? "");
+      authorization.searchParams.set("test_email", email);
+      const callback = new URL((await fetch(authorization, { redirect: "manual" })).headers.get("location") ?? "");
+      back = await send(callback, { cookie: cookieOf(back, "agos_oidc") });
+      session = cookieOf(back, "agos_session");
+    }
+    assert.equal(back.status, 303);
+    const handoff = new URL(back.headers.location ?? "");
+    assert.equal(handoff.origin, origin);
+    const redeemed = await send(handoff, { cookie: login });
+    return { redeemed, handoff, login, control: session, cookie: cookieOf(redeemed, "__Host-agos_app") };
+  }
+
+  async function rpc(headers: Record<string, string>) {
+    const socket = new WebSocket(`${control.replace("http:", "ws:")}/rpc`, { headers });
+    sockets.push(socket);
+    const [code] = await Promise.race([
+      once(socket, "open").then(() => [0]),
+      once(socket, "unexpected-response").then(([, response]) => [response.statusCode]),
+    ]);
+    return code === 0 ? newWebSocketRpcSession<Api>(socket as unknown as globalThis.WebSocket) : (code as number);
+  }
+
+  // Deploy two trusted Apps as the owner, then publish them on exact origins.
+  const ownerControl = await signIn(OWNER);
+  const owner = (await rpc({ cookie: ownerControl, origin: control })) as ReturnType<
+    typeof newWebSocketRpcSession<Api>
+  >;
+  const place = await owner.createWorkspace("Taller");
+  const bundle = await owner.uploadBundle("main.js", [
+    { path: "main.js", bytes: readFileSync(new URL("./gateway-app.js", import.meta.url)) },
+  ]);
+  const ids = [];
+  for (const name of ["Notas", "Otra"]) {
+    const created = await owner.createApp(name, place.id, bundle.id, "container");
+    const resource = await owner.createResource(place.id, "kv");
+    await owner.createGrant(created.id, resource.id, "NOTES", ["get", "put"]);
+    ids.push(created.id);
+  }
+  await server.close();
+  await assert.rejects(start(`http://127.0.0.1:${appPort + 1}=${ids[0]}`), /host de control/);
+  server = await start(`${NOTES}=${ids[0]},${OTHER}=${ids[1]}`);
+  assert.ok(server.appAddress);
+  return {
+    app,
+    open,
+    signIn,
+    rpc,
+    send,
+    control,
+    workspace: place.id,
+    db: join(dir, "control.sqlite"),
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+
+test("the App Gateway opens an App for its owner and refuses everything else before the runtime runs", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  assert.equal(owner.redeemed.status, 303);
+  assert.ok(owner.cookie);
+  const header = owner.redeemed.headers["set-cookie"]?.find((value) => value.startsWith("__Host-agos_app=")) ?? "";
+  for (const flag of ["; Path=/;", "; HttpOnly;", "; SameSite=Lax;", "; Secure"]) assert.ok(header.includes(flag));
+  assert.ok(!header.includes("Domain="));
+
+  // Control: the owner reads, writes, and sees the trusted renderer.
+  const page = await g.app(NOTES, "/", owner.cookie);
+  assert.equal(page.status, 200);
+  assert.match(page.body, /renderer\.js/);
+  assert.equal(page.headers["cache-control"], "no-store");
+  assert.equal(page.headers["referrer-policy"], "same-origin");
+  const write = await g.app(NOTES, "/.agos/api/add", owner.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "hola" },
+  });
+  assert.equal(write.status, 200);
+  assert.deepEqual(JSON.parse((await g.app(NOTES, "/.agos/api/list", owner.cookie)).body), ["hola"]);
+  const ran = () => runs.invoked;
+
+  await t.test("unknown hosts get nothing", async () => {
+    const before = ran();
+    assert.equal((await g.app("https://evil.apps.test", "/.agos/api/list", owner.cookie)).status, 404);
+    assert.equal(ran(), before);
+  });
+
+  await t.test("writes from another origin or without one are refused", async () => {
+    const before = ran();
+    for (const origin of ["https://evil.apps.test", OTHER, ""]) {
+      const reply = await g.app(NOTES, "/.agos/api/add", owner.cookie, { method: "POST", origin, body: { text: "x" } });
+      assert.equal(reply.status, 403);
+    }
+    assert.equal(ran(), before);
+  });
+
+  await t.test("only approved operations reach the App", async () => {
+    const before = ran();
+    assert.equal((await g.app(NOTES, "/.agos/api/stop", owner.cookie)).status, 404);
+    assert.equal((await g.app(NOTES, "/.agos/api/list", owner.cookie, { method: "POST", origin: NOTES })).status, 404);
+    assert.equal(
+      (await g.app(NOTES, "/.agos/api/add", owner.cookie, { method: "POST", origin: NOTES, body: { text: 1 } })).status,
+      400,
+    );
+    assert.equal(ran(), before);
+  });
+
+  await t.test("a session for another App is refused on this one", async () => {
+    const before = ran();
+    assert.equal((await g.app(OTHER, "/.agos/api/list", owner.cookie)).status, 401);
+    assert.equal(ran(), before);
+    const other = await g.open(OTHER, OWNER, owner.control);
+    assert.equal((await g.app(OTHER, "/.agos/api/list", other.cookie)).status, 200);
+  });
+
+  await t.test("a handoff works once, for one browser, on one App", async () => {
+    const fresh = await g.open(NOTES, OWNER, owner.control);
+    assert.equal(fresh.redeemed.status, 303);
+    assert.equal((await g.send(fresh.handoff, { cookie: fresh.login })).status, 403);
+    const first = await g.app(NOTES, "/");
+    const toControl = new URL(first.headers.location ?? "");
+    const back = await g.send(toControl, { cookie: owner.control });
+    const handoff = new URL(back.headers.location ?? "");
+    assert.equal((await g.send(handoff, { cookie: "__Host-agos_app_login=another-browser" })).status, 403);
+    const wrongApp = new URL(handoff.pathname + handoff.search, OTHER);
+    assert.equal((await g.send(wrongApp, { cookie: cookieOf(first, "__Host-agos_app_login") })).status, 403);
+    assert.equal((await g.send(handoff, { cookie: cookieOf(first, "__Host-agos_app_login") })).status, 403);
+  });
+
+  await t.test("a signed-in non-owner gets no App session and the App does not run", async () => {
+    const before = ran();
+    const member = await g.open(NOTES, "member@example.test");
+    assert.equal(member.redeemed.status, 403);
+    assert.equal(member.cookie, "");
+    assert.equal(ran(), before);
+  });
+
+  await t.test("Shell and RPC refuse an App session; the App refuses a control session", async () => {
+    assert.equal(await g.rpc({ cookie: `agos_session=${owner.cookie.split("=")[1]}`, origin: g.control }), 401);
+    assert.equal(await g.rpc({ authorization: `Bearer ${owner.cookie.split("=")[1]}` }), 401);
+    const api = await g.rpc({ cookie: owner.control, origin: g.control });
+    assert.notEqual(typeof api, "number");
+    assert.equal((await g.app(NOTES, "/.agos/api/list", `__Host-agos_app=${owner.control.split("=")[1]}`)).status, 401);
+  });
+
+  await t.test("an expired App session is refused", async () => {
+    const session = await g.open(NOTES, OWNER, owner.control);
+    assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 200);
+    g.advance(601_000);
+    const before = ran();
+    assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 401);
+    assert.equal(ran(), before);
+  });
+
+  await t.test("a revoked App session is refused", async () => {
+    const session = await g.open(NOTES, OWNER, owner.control);
+    assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 200);
+    const out = await g.app(NOTES, "/.agos/logout", session.cookie, { method: "POST", origin: NOTES });
+    assert.equal(out.status, 200);
+    assert.match(out.body, /Sesión cerrada/);
+    const before = ran();
+    assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 401);
+    assert.equal(ran(), before);
+  });
+
+  await t.test("a former owner is refused on the next request", async () => {
+    const session = await g.open(NOTES, OWNER, owner.control);
+    assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 200);
+    const member = await g.signIn("heir@example.test");
+    assert.ok(member);
+    const db = new DatabaseSync(g.db);
+    db.prepare("UPDATE workspace SET owner_id = (SELECT id FROM user WHERE email = ?) WHERE id = ?").run(
+      "heir@example.test",
+      g.workspace,
+    );
+    db.close();
+    const before = ran();
+    assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 403);
+    assert.equal(ran(), before);
+  });
+
+  await t.test("the audit log records decisions without credentials", () => {
+    const db = new DatabaseSync(g.db, { readOnly: true });
+    const rows = db.prepare("SELECT kind, detail FROM audit_event WHERE kind LIKE 'app%'").all();
+    db.close();
+    const kinds = new Set(rows.map((row) => row.kind));
+    for (const kind of ["app.publish", "app_session.create", "app_session.end", "app_access.refused"]) {
+      assert.ok(kinds.has(kind), kind);
+    }
+    const text = JSON.stringify(rows);
+    for (const secret of [
+      owner.cookie.split("=")[1],
+      owner.control.split("=")[1],
+      owner.handoff.searchParams.get("code"),
+    ]) {
+      assert.ok(secret && !text.includes(secret));
+    }
+  });
+});
