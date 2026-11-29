@@ -275,7 +275,7 @@ function connect(socket: WebSocket, api: ControlApi) {
 }
 
 /** Keeps one process per publication, started as the user who owns the App now; an owner change starts a fresh one. */
-function appRunner(kernel: Kernel) {
+export function appRunner(kernel: Kernel) {
   const processes = new Map<string, { scope: Identity; id: Promise<ProcessId> }>();
   const drop = (key: string, current: { scope: Identity; id: Promise<ProcessId> }) => {
     if (processes.get(key) === current) processes.delete(key);
