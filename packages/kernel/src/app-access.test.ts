@@ -168,3 +168,15 @@ test("a write whose App session ends while its body is still arriving never reac
   assert.deepEqual(calls, ["add"]);
   assert.equal(refusals(), 1);
 });
+
+test("a failed audit insert keeps the App session when it ends", (t) => {
+  const origin = "https://notes.apps.example";
+  const { store, file, session } = fixture(t, origin);
+  const value = session("the-browser");
+  assert.equal(typeof store.appAccess.authorize(origin, value), "object");
+  using db = new DatabaseSync(file);
+  db.exec(`CREATE TRIGGER fail_session_end_audit BEFORE INSERT ON audit_event
+    WHEN NEW.kind = 'app_session.end' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  assert.throws(() => store.appAccess.endSession(origin, value), /audit unavailable/);
+  assert.equal(typeof store.appAccess.authorize(origin, value), "object");
+});
