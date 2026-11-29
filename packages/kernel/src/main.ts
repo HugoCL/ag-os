@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { modelConfig } from "@ag-os/agent";
 import { createContainerDriver } from "@ag-os/driver-container";
 import { createIsolateDriver } from "@ag-os/driver-isolate";
 import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
@@ -30,7 +31,7 @@ try {
   };
   const kernel = devLocalOwner
     ? await startLocalOwner({ ...options, devLocalOwner })
-    : await startOrganization({ ...options, identity: identityConfig() });
+    : await startOrganization({ ...options, identity: identityConfig(), model: modelConfig() });
   console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${RPC_PATH}`);
   const stop = () => {
     process.off("SIGINT", stop);

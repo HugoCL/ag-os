@@ -9,9 +9,9 @@
   },
   "scripts": {
     "agos": "node packages/cli/src/agos.ts",
-    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm skills:check",
+    "check": "pnpm lint && pnpm typecheck && pnpm --filter @ag-os/shell build && pnpm test && pnpm skills:check",
     "lint": "biome check",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && pnpm --filter @ag-os/shell typecheck",
     "test": "node --test \"packages/*/src/**/*.test.ts\"",
     "skills:sync": "node scripts/skills/sync.mjs",
     "skills:check": "node scripts/skills/check.mjs",

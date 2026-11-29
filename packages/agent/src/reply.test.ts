@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { modelConfig } from "./reply.ts";
+
+function configure(endpoint: string) {
+  return modelConfig({ AGOS_MODEL_ENDPOINT: endpoint, AGOS_MODEL_NAME: "test-model" });
+}
+
+test("requires HTTPS for remote model endpoints and permits loopback HTTP", () => {
+  for (const endpoint of [
+    "https://models.example.test/v1",
+    "http://localhost:8123/v1",
+    "http://127.0.0.1:8123/v1",
+    "http://127.255.0.42:8123/v1",
+    "http://[::1]:8123/v1",
+  ]) {
+    assert.equal(configure(endpoint)?.endpoint, endpoint);
+  }
+  for (const endpoint of [
+    "http://models.example.test/v1",
+    "http://192.168.1.1/v1",
+    "http://localhost.example.test/v1",
+    "http://127.example.test/v1",
+    "http://[::2]/v1",
+  ]) {
+    assert.throws(() => configure(endpoint), /requiere HTTPS o HTTP en loopback/);
+  }
+});
+
+test("rejects model endpoint queries and fragments even when empty", () => {
+  for (const delimiter of ["?", "#", "?key=value", "#section"]) {
+    assert.throws(() => configure(`https://models.example.test/v1${delimiter}`), /consulta ni fragmento/);
+  }
+});
