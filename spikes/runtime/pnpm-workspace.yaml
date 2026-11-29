@@ -1,0 +1,3 @@
+# workerd's postinstall swaps the placeholder bin/workerd for the real platform binary
+allowBuilds:
+  workerd: true

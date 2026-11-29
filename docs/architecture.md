@@ -1,0 +1,253 @@
+# ag-os architecture
+
+This document explains the design that the tickets in `.scratch/kernel-spine/` build. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. It covers the first part of ag-os, which is the kernel, its two runtime drivers, sign-in, and the audit log. The agent, the model gateway, connectors to external systems, and the web shell are not designed yet.
+
+## What the kernel protects
+
+ag-os runs code that an agent wrote and that nobody reviewed. That code is untrusted. The kernel is the only trusted program that untrusted code can talk to.
+
+```
+ browser or CLI                 external systems
+       |  API (Cap'n Web)             ^
+       v                              |  connectors hold the credentials
+ +-------------------------------------------------+
+ |  kernel   identity . grants . dispatch . audit  |
+ +-------------------------------------------------+
+       |  guest protocol, one channel per process
+       v
+ +----------------------+   +----------------------+
+ | container driver     |   | isolate driver       |
+ | one container an app |   | workerd, inside a    |
+ |                      |   | second boundary      |
+ +----------------------+   +----------------------+
+   apps and agent code. No network, no host disk, no credentials.
+```
+
+## Rules the design keeps
+
+1. Untrusted code never runs in the kernel process.
+2. A new app can reach nothing. Authority comes only from a grant.
+3. Every capability call goes through one function, `dispatch`.
+4. The kernel parses every value that crosses a boundary against a schema, in both directions.
+5. A driver carries calls. It holds no policy and never chooses the identity of a process.
+6. A decision and its audit event commit in the same transaction. A change that cannot be recorded does not happen. When an effect is outside the control database, the kernel commits an event that says the effect is starting, performs the effect, and then commits the outcome. A start with no outcome means that the outcome is unknown. The event that says an effect is starting is on disk before the effect begins.
+7. Sign-in settings and safety limits come from the environment. An admin session cannot change them.
+8. Every row belongs to an org.
+
+## Packages
+
+| Package | Owns |
+|---|---|
+| `packages/protocol` | Branded ids, JSON value types, the bundle format, the guest protocol codec, and limits. No policy. |
+| `packages/kernel` | Storage, the data model, the audit log, the capability registry, grants, `dispatch`, identity, the API server, and admin policy. |
+| `packages/conformance` | The escape and capability suite that every driver must pass, and the bench. It grows from `spikes/runtime/harness`. |
+| `packages/driver-container` | Runs one container per process. |
+| `packages/driver-isolate` | Runs processes as workerd dynamic workers inside a second boundary. |
+| `packages/guest` | The code that runs next to the app inside a sandbox and builds its `env`. |
+| `packages/cli` | `agos`, the command line client of the API. Every live check in the tickets drives the kernel through it. |
+
+The toolchain is small on purpose. Node 26 runs TypeScript files directly, so there is no build step. Tests use `node:test`. SQLite is `node:sqlite`. Each dependency is a supply chain risk in a security product, so a new one needs a reason in its pull request.
+
+## Data model
+
+The kernel keeps one SQLite database for control data. Every table has an `org_id`. The kernel generates every id.
+
+| Table | Holds | Notes |
+|---|---|---|
+| `org` | A tenant. | One deployment can hold one org at first. The column exists from the start. |
+| `user` | A person, keyed by OIDC issuer and subject. | `role` is `admin` or `member`. |
+| `session`, `api_token` | Browser sessions and tokens for the CLI. | Only a hash of each token is stored. |
+| `workspace` | A group of apps with an owner. | |
+| `bundle`, `bundle_file`, `blob` | Immutable app code. | The bundle id is the SHA-256 of its manifest, in the form below. |
+| `app` | An app instance. | Names its runtime, `isolate` or `container`, and its current bundle. |
+| `process` | One run of an app. | States are `starting`, `running`, `stopping`, `stopped`, and `failed`. |
+| `resource` | A thing that a grant points at. | Belongs to one workspace. Has a type, such as `kv` or `sqlite`, and a config. |
+| `grant` | Authority. An app, a binding name, a resource, a method list, and whether writes need approval. | The app and the resource are in the same workspace. Revoking sets `revoked_at`. A binding name is unique per app among live grants. |
+| `action` | A write that waits for approval or was decided. | One reducer owns the states and transitions below. |
+| `observation` | A record of what a process read. | Written with the audit event of the call. Sharing checks will read it later. |
+| `audit_event` | The append-only log. | Each row stores the hash of the previous row. |
+
+Git history for app code, blueprints, and sharing come later. A blueprint will be a bundle id.
+
+Every id that arrives in an API call is checked against the caller before it is used. A filter by org on each query is not enough, because a call can name a row of another workspace.
+
+### The bundle manifest
+
+The manifest of a bundle is the UTF-8 text of `JSON.stringify({ entry, files })`. `entry` is the path of the entry file. `files` is an array of `[path, hash]` pairs, sorted by path in byte order, where `hash` is the SHA-256 of the file in lowercase hex. The bundle id is the SHA-256 of that text in lowercase hex. A path uses `/`, is relative, and has no empty, `.`, or `..` segment.
+
+### The states of an action
+
+| From | To | When |
+|---|---|---|
+| `proposed` | `approved` or `denied` | A person decides, or the grant is revoked. |
+| `approved` | `applying` or `denied` | The kernel checks the grant again. It commits `applying` before it calls the resource, or `denied` when the check fails. |
+| `applying` | `applied` or `failed` | The resource answered. |
+| `applying` | `unknown` | The kernel started and found the action in `applying`. It does not call the resource. |
+| `unknown` | `approved` or `denied` | A person retries or drops the action. |
+
+The kernel never applies an action twice on its own. It does not promise exactly once for an effect outside the control database. A person who retries an `unknown` action is told that the first attempt may have taken effect, and the retry is a new decision in the audit log.
+
+Before the kernel moves an action to `applying`, it checks again that the grant is live, that the resource type is enabled, and that the app still exists. It does this at approval, at recovery, and at a retry. If a check fails, the action becomes `denied`.
+
+## How a capability call travels
+
+1. The guest sends a `call` frame on its channel. The driver passes it to the `GuestCalls` object that the kernel bound to that process at spawn. The driver never names a process.
+2. `dispatch` loads the process and the live grant for the binding. A missing grant, a revoked grant, or a stopped process ends the call.
+3. It checks the method against the resource type and against the method list of the grant.
+4. It parses the arguments with the schema of the method.
+5. If the method is a write and the grant asks for approval, it stores an action in state `proposed` and returns the pending form of the result. The resource is not called.
+6. Otherwise it calls the resource and parses the value with the schema of the method.
+7. In one transaction it writes the observation, for a read, and the audit event. A write to something outside the control database is bracketed as rule 6 says.
+8. It returns one of three forms, which are a value, a pending action, or an error. An error has a code and a short message with no host path and no stack.
+
+```ts
+// packages/protocol
+type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+type CallResult =
+  | { status: "done"; value: JsonValue }
+  | { status: "pending"; actionId: ActionId }
+  | { status: "error"; code: string; message: string };
+
+interface GuestCalls {
+  // Bound by the kernel to one process. The driver cannot pass a process id.
+  call(binding: string, method: string, args: JsonValue[]): Promise<CallResult>;
+}
+
+interface Bundle {
+  id: BundleId;
+  entry: BundlePath;
+  files: ReadonlyMap<BundlePath, Uint8Array>;
+}
+
+interface ProcessSpec {
+  processId: ProcessId;
+  appId: AppId;
+  runtime: "isolate" | "container";
+  bundle: Bundle;                 // paths already validated by the kernel
+  bindings: readonly string[];    // names only
+  limits: ProcessLimits;          // the default limits below
+}
+
+interface RuntimeDriver {
+  readonly runtime: "isolate" | "container";
+  spawn(spec: ProcessSpec, kernel: GuestCalls): Promise<ProcessHandle>;
+  shutdown(): Promise<void>;
+}
+
+interface ProcessHandle {
+  invoke(method: string, args: JsonValue[]): Promise<JsonValue>;
+  stop(): Promise<void>;
+  readonly exited: Promise<ExitReason>;
+}
+
+// packages/kernel
+interface ResourceType<Config> {
+  name: string;
+  config: Schema<Config>;
+  methods: Record<string, { effect: "read" | "write"; args: Schema<JsonValue[]>; result: Schema<JsonValue> }>;
+  open(config: Config, context: ResourceContext): ResourceInstance;
+}
+```
+
+## The guest protocol
+
+The channel between the kernel and a sandbox carries frames of JSON, one per line, with a size limit that the kernel enforces before it parses.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| kernel to guest | `hello` | The entry file and the binding names. |
+| guest to kernel | `ready` | The app is loaded. |
+| kernel to guest | `invoke` | Call a method of the app. |
+| guest to kernel | `call` | Use a capability. |
+| both | `result` | The answer to an `invoke` or a `call`. The answer to a `call` has the three forms of `CallResult`. |
+
+A frame that is too large, is not JSON, or has an unknown shape is a protocol violation. The kernel stops the process and writes an audit event.
+
+The spike ran Cap'n Web on the channel of its container driver and it worked. Its workerd driver did not use Cap'n Web. The design uses a smaller protocol here for three reasons. A guest in any language must be able to speak it. The kernel must bound every frame from a hostile peer. The channel needs none of the features that make Cap'n Web useful, such as passing object references. Cap'n Web stays on the API between the kernel and the browser or the CLI, where both sides are ours.
+
+## The app contract
+
+An app in JavaScript or TypeScript is a bundle whose entry file has a default export that is a class. The guest shim builds one instance with `new App(env)`. `env` has one property per binding, and its keys are exactly the binding names. `env[name][method](...args)` returns a promise. The promise resolves with the value when the call is done, resolves with `{ pending: actionId }` when the write waits for a person, and rejects with an error that carries the code. The kernel invokes a method of the instance by name with JSON arguments and gets a JSON value back. The guest app in `spikes/runtime/harness/app` follows this contract.
+
+An app in another language speaks the guest protocol directly. That is not built or tested yet.
+
+## Runtime drivers
+
+The container driver runs one container per process with no network, a read-only root, no Linux capabilities, a non-root user, and limits on memory, CPU, and process count. The channel is the standard input and output of the container. The container runtime is a setting, so that a deployment can choose runc, gVisor, or a microVM runtime.
+
+The isolate driver runs apps as workerd dynamic workers with `globalOutbound: null`. The README of workerd says that workerd "is not a hardened sandbox" and that possibly malicious code must run inside a secure sandbox such as a virtual machine. The driver therefore puts each workerd process inside a second boundary, and one workerd process serves one workspace only. The kernel accepts a call on a channel only for a process that it started on that same channel. A supervisor channel therefore speaks only for the isolate processes of its workspace, and each container process has a channel of its own. After an escape from workerd, an attacker can act as any isolate app of that workspace. The attacker cannot act as a container app or as an app of another workspace. A person who needs an app kept apart from the other apps of its workspace after such an escape runs it as a container.
+
+runc is the weakest second boundary that ag-os supports. A container shares the kernel of the host, so a production deployment should choose gVisor or a microVM runtime. Ticket 02 settles the shape of the boundary with a prototype before ticket 06 builds the driver.
+
+Both drivers run the same conformance suite. The container driver passes every row. The isolate driver passes every row except the ones that ticket 06 lists here with their reason. A row that asserts a block needs a control that shows the same probe working with the sandbox off.
+
+### Default limits
+
+The kernel sets these for every process, and a guest cannot raise them. They are starting values. Ticket 05 changes one when a measurement says so. An admin can lower them for an org.
+
+| Limit | Default |
+|---|---|
+| Memory of a container | 256 MiB |
+| CPUs of a container | 1 |
+| Processes inside a container | 64 |
+| Size of one frame | 1 MiB |
+| Concurrent capability calls of one process | 16 |
+| Capability calls of one process | 200 per second |
+| Time of one `invoke` | 30 seconds |
+| Standard error kept for one process | 1 MiB |
+| Size of one bundle file, and of one bundle | 2 MiB and 20 MiB |
+| Running processes in one workspace | 20 |
+| Stored bundle bytes in one workspace | 200 MiB |
+| Size of one app database, with its log and temporary files | 100 MiB |
+| Time of one SQL statement, and size of one result | 5 seconds and 1 MiB |
+| Actions in `proposed` for one grant | 100 |
+| One `kv` resource | 1 MiB for one value, and 10,000 keys |
+| SQL worker threads | 4, each with a memory limit of 256 MiB |
+| Running processes on the host | 200 |
+| Free space on the data volume | Under 10 percent, the kernel refuses new bundles and new app data |
+
+## App state
+
+App state is a kernel capability, the `sqlite` resource type, and not a feature of a runtime. Each app has one SQLite file. The type has two methods. `query` is a read, and it runs so that SQLite itself refuses a statement that changes the database. `exec` is a write, so a grant can make it wait for a person. Statements run in worker threads, never on the main thread of the kernel, so that a slow statement cannot stop the kernel. An authorizer allows a fixed list of operations and denies the rest, which blocks `ATTACH` and `VACUUM INTO`. A statement has a time limit and a result size limit.
+
+The authorizer allows these SQLite operations and denies every other one. Ticket 07 can extend the list with a decision record.
+
+| Allowed | SQLite authorizer codes |
+|---|---|
+| Reading | `SQLITE_SELECT`, `SQLITE_READ`, `SQLITE_RECURSIVE` |
+| Writing rows, in `exec` only | `SQLITE_INSERT`, `SQLITE_UPDATE`, `SQLITE_DELETE` |
+| Changing the schema, in `exec` only | `SQLITE_CREATE_TABLE`, `SQLITE_DROP_TABLE`, `SQLITE_ALTER_TABLE`, `SQLITE_CREATE_INDEX`, `SQLITE_DROP_INDEX`, `SQLITE_CREATE_VIEW`, `SQLITE_DROP_VIEW`, `SQLITE_REINDEX`, `SQLITE_ANALYZE` |
+| Transactions, in `exec` only | `SQLITE_TRANSACTION`, `SQLITE_SAVEPOINT` |
+| Functions | `SQLITE_FUNCTION` for every built-in function except `load_extension` |
+| Pragmas | `SQLITE_PRAGMA` for `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list` |
+
+This list denies `ATTACH` and `DETACH`, every other pragma, virtual tables, triggers, and temporary tables.
+
+## Identity and roles
+
+Sign-in is OpenID Connect with the authorization code flow and PKCE. The issuer, the client, and the list of first admins come from environment variables. A session is a random token in an `HttpOnly` cookie, and the kernel stores only its hash. The CLI uses API tokens with an expiry. An admin gets an extra API object. A member who asks for it gets nothing.
+
+A web page that a person visits can try to reach the API from the browser of that person. The API therefore accepts a cookie session only from an origin on its allow list, on the WebSocket upgrade and on every route that changes state. The local owner mode for development listens on the loopback address and needs a random token from a file that only the user of the kernel can read.
+
+## Audit and observations
+
+Every sign-in, grant change, admin change, process start and stop, capability call, approval, and protocol violation writes one audit event. Each event stores the hash of the event before it, and `agos audit verify` recomputes the chain. The database runs in WAL mode. An ordinary event commits with `synchronous = NORMAL`, so a power loss can drop the last events but cannot reorder or alter earlier ones. The event that says an effect outside the control database is starting commits with `synchronous = FULL`, so that it is on disk before the effect begins.
+
+The hash chain detects an accident and a partial edit. A person who can rewrite the whole database can recompute every hash, so the chain alone does not stop that person. `agos audit checkpoint` prints the sequence number and the hash of the last event, for an operator to store somewhere else. `agos audit verify --checkpoint` then fails when the log no longer contains that event.
+
+## Open questions
+
+Ticket 02 of the kernel spine settles all five with a prototype.
+
+| Question | How ticket 02 settles it |
+|---|---|
+| What second boundary goes around workerd, and how does the kernel reach the supervisor through it? | It compares a container over standard input and output, a container with a unix socket in a shared directory, and gVisor. |
+| Can open-source workerd limit the CPU and memory of one dynamic worker? | It reads `workerd.capnp` and runs a busy loop and a memory balloon. |
+| Do the spike results hold on Linux? | It reruns the spike suites on a Linux machine. |
+| Does workerd need `--experimental` for the Worker Loader binding? | It runs without the flag. |
+| Can one dynamic worker be stopped without stopping its workerd process? | It tries. If not, the isolate driver restarts the workerd process of the workspace to stop an app. |
+
+## Not designed yet
+
+The agent loop, the model gateway, connectors and the approval simulation, sharing and observer checks, blueprints, workflows, the context library, and the web shell. `docs/cloudflare-os.md` lists how Cloudflare OS does each one.

@@ -1,0 +1,18 @@
+{
+  "name": "ag-os",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=26",
+    "pnpm": ">=11"
+  },
+  "scripts": {
+    "skills:sync": "node scripts/skills/sync.mjs",
+    "skills:check": "node scripts/skills/check.mjs",
+    "skills:link": "node scripts/skills/link.mjs"
+  },
+  "devDependencies": {
+    "skills": "1.9.0"
+  }
+}

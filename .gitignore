@@ -1,0 +1,7 @@
+node_modules/
+.tmp/
+.DS_Store
+
+# Local Claude Code links made by `pnpm skills:link`. Committing them would duplicate the skills.
+/.claude/skills/
+/.claude/agents/

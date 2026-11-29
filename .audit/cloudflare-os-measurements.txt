@@ -1,0 +1,19 @@
+commit: c09a7f9a66e62d41c7b5a4a86fdff12c80b8062e 2026-11-28
+
+source lines, tests and generated files excluded
+  workshop-backend: 50724
+  workshop-frontend: 118080
+  workshop-shared: 11857
+  gatekeeper-kit: 11293
+  workshop-backend/src/overseer.ts: 16179
+
+workerd API references in workshop-backend/src
+  DurableObject: 180
+  ctx\.storage: 67
+  WorkerEntrypoint: 28
+  transactionSync: 22
+  ctx\.facets: 12
+
+gatekeeper packages, the kit included: 22
+bundled blueprints: workspace-docs workspace-sheets workspace-slides 
+agent tools: createExternalResource createGadget createWorktree describeBinding editFile executeCode grep listBlueprints listConnectableResources observeUserChanges readFile requestConnection setGadgetBinding webFetch writeFile 

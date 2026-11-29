@@ -1,0 +1,9 @@
+{
+  "name": "ag-os-runtime-spike",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "capnweb": "^0.13.1",
+    "workerd": "1.20261113.1"
+  }
+}
