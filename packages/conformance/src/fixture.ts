@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Kernel } from "../../kernel/src/kernel.ts";
 import { Store } from "../../kernel/src/store.ts";
-import type { RuntimeDriver } from "../../protocol/src/index.ts";
+import type { BundleFile, JsonValue, OrgId, ProcessId, RuntimeDriver } from "../../protocol/src/index.ts";
 
 /** The guest app of the runtime spike, read as it is: the suite runs it with no change to its logic. */
 const SPIKE_APP = new URL("../../../spikes/runtime/harness/app/", import.meta.url);
@@ -38,8 +38,36 @@ export function session(makeDriver: MakeDriver, sandbox: boolean) {
     app,
     async close() {
       await kernel.shutdown();
-      store.close();
+      await store.close();
       rmSync(dir, { recursive: true, force: true });
     },
+  };
+}
+
+export const sqliteApp: BundleFile = {
+  path: "sqlite-app.js",
+  bytes: new Uint8Array(readFileSync(new URL("../sqlite-app.js", import.meta.url))),
+};
+
+export function sqliteFixture(store: Store, org: OrgId) {
+  const workspace = store.createWorkspace(org, "Datos");
+  const bundle = store.uploadBundle(org, sqliteApp.path, [sqliteApp]);
+  const resource = store.createResource(org, workspace.id, "sqlite");
+  return {
+    app(name: string) {
+      const app = store.createApp(org, name, workspace.id, bundle.id, "container");
+      store.createGrant(org, app.id, resource.id, "DB", ["query", "exec"]);
+      return app;
+    },
+  };
+}
+
+export function sqliteSession(makeDriver: MakeDriver) {
+  const base = session(makeDriver, true);
+  return {
+    ...base,
+    ...sqliteFixture(base.store, base.org),
+    call: (process: ProcessId, method: string, sql: string, ...params: JsonValue[]) =>
+      base.kernel.invoke(base.org, process, "sql", params.length ? [method, sql, params] : [method, sql]),
   };
 }

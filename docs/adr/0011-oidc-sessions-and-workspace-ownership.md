@@ -1,4 +1,4 @@
-# 0010. Bind credentials and workspace access to the user
+# 0011. Bind credentials and workspace access to the user
 
 Status. Proposed in ticket 08.
 

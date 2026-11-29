@@ -42,7 +42,7 @@ function fixture(t: { after(fn: () => void | Promise<void>): void }) {
   const kernel = new Kernel(store, { container: () => driver });
   t.after(async () => {
     await kernel.shutdown();
-    store.close();
+    await store.close();
   });
   const app = (name: string) => {
     const created = store.createApp(org, name, workspace.id, bundle.id, "container");

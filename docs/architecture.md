@@ -224,13 +224,19 @@ The authorizer allows these SQLite operations and denies every other one. Ticket
 
 This list denies `ATTACH` and `DETACH`, every other pragma, virtual tables, triggers, and temporary tables.
 
+A `sqlite` grant addresses the calling app's database, even when two apps have grants to the same resource. Both methods take one statement and an optional array with one value per `?` placeholder. Named and numbered placeholders are not supported. A call uses a fresh connection, so explicit transactions do not span calls. `exec` returns JSON `null`; `query` returns an array of row objects by column name. Use distinct aliases for columns with the same name.
+
+Use `{"blob":"AP8="}` for a blob (padded base64) and `{"integer":"9223372036854775807"}` for a signed 64-bit integer (decimal text). Results use JSON numbers for integers that fit in the safe integer range and the tagged object for larger integers. Bind a tagged integer to preserve its SQLite integer type. JSON booleans bind as 0 or 1, and nonfinite SQLite real results become JSON `null`.
+
+Each `exec` that reaches the worker pool has a `capability.effect.start` audit event with a call ID. The matching `capability.call` records the result or marks it unknown if the worker could have stopped after commit. A start without a matching call is unfinished; it is not evidence of a rollback. See [ADR 0010](adr/0010-bound-app-sql-workers.md) for the worker and storage limits.
+
 ## Identity and roles
 
 Sign-in is OpenID Connect with the authorization code flow and PKCE. The issuer, the client, and the list of first admins come from environment variables. A session is a random token in an `HttpOnly` cookie, and the kernel stores only its hash. The CLI uses API tokens with an expiry. An admin gets an extra API object. A member who asks for it gets nothing.
 
 A web page that a person visits can try to reach the API from the browser of that person. The API therefore accepts a cookie session only from an origin on its allow list, on the WebSocket upgrade and on every route that changes state. The local owner mode for development listens on the loopback address and needs a random token from a file that only the user of the kernel can read.
 
-Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object exposes org audit, not access to members' workspaces. See [ADR 0010](adr/0010-oidc-sessions-and-workspace-ownership.md).
+Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object exposes org audit, not access to members' workspaces. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md).
 
 ## Audit and observations
 

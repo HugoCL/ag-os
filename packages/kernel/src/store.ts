@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   App,
@@ -22,7 +23,8 @@ import type {
 import { canonicalBundle, GuestError, parseJsonValue, StoreInputError, sha256 } from "@ag-os/protocol";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
-import { resourceType } from "./resources.ts";
+import { type ResourceMethod, resourceType } from "./resources.ts";
+import { type SqlMode, SqlPool } from "./sqlite.ts";
 
 const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
@@ -55,21 +57,25 @@ function nameFrom(value: unknown): string {
 
 export class Store {
   #db: DatabaseSync;
+  #sql = new SqlPool();
+  #appState: string;
   readonly identity: IdentityStore;
 
   constructor(path: string) {
+    this.#appState = join(dirname(path), "app-state");
     this.#db = new DatabaseSync(path);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);
     } catch (error) {
-      this.close();
+      this.#db.close();
       throw error;
     }
   }
 
-  close(): void {
+  async close(): Promise<void> {
+    await this.#sql.close();
     this.#db.close();
   }
 
@@ -350,27 +356,63 @@ export class Store {
     });
   }
 
-  /**
-   * The only path from a guest to a resource. The effect and its audit event commit together; a refused
-   * call still writes its audit event.
-   */
-  dispatch(org: OrgId, processId: ProcessId, binding: string, method: string, args: unknown): CallResult {
+  async dispatch(
+    org: OrgId,
+    processId: ProcessId,
+    binding: string,
+    method: string,
+    args: unknown,
+  ): Promise<CallResult> {
     try {
-      return transaction(this.#db, () => {
-        const result = this.#call(org, processId, binding, method, args);
-        const detail =
-          result.status === "error"
-            ? { binding, method, status: result.status, code: result.code }
-            : { binding, method, status: result.status };
-        this.#appendAudit(org, "capability.call", processId, detail);
-        return result;
-      });
+      const call = this.#resolveCall(org, processId, binding, method, args);
+      if (!("implementation" in call)) {
+        return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call));
+      }
+      const { implementation, appId, resourceId, args: parsed } = call;
+      if ("sql" in implementation)
+        return await this.#dispatchSql(org, processId, binding, implementation.sql, appId, parsed);
+      return transaction(this.#db, () =>
+        this.#recordCall(org, processId, binding, method, this.#runControl(implementation, org, resourceId, parsed)),
+      );
     } catch {
       return refuse("internal");
     }
   }
 
-  #call(org: OrgId, processId: ProcessId, binding: string, method: string, rawArgs: unknown): CallResult {
+  #recordCall(org: OrgId, process: ProcessId, binding: string, method: string, result: CallResult, callId?: string) {
+    const detail: Record<string, JsonValue> = { binding, method, status: result.status };
+    if (callId) detail.callId = callId;
+    if (result.status === "error") {
+      detail.code = result.code;
+      if (callId && (result.code === "sql_timeout" || result.code === "sql_worker")) detail.status = "unknown";
+    }
+    this.#appendAudit(org, "capability.call", process, detail);
+    return result;
+  }
+
+  async #dispatchSql(org: OrgId, process: ProcessId, binding: string, mode: SqlMode, app: AppId, args: JsonValue[]) {
+    const callId = mode === "exec" ? randomUUID() : undefined;
+    if (callId) {
+      this.#db.exec("PRAGMA synchronous = FULL");
+      try {
+        transaction(this.#db, () =>
+          this.#appendAudit(org, "capability.effect.start", process, { binding, method: mode, callId }),
+        );
+      } finally {
+        this.#db.exec("PRAGMA synchronous = NORMAL");
+      }
+    }
+    const result = await this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
+    return transaction(this.#db, () => this.#recordCall(org, process, binding, mode, result, callId));
+  }
+
+  #resolveCall(
+    org: OrgId,
+    processId: ProcessId,
+    binding: string,
+    method: string,
+    rawArgs: unknown,
+  ): CallResult | { implementation: ResourceMethod; appId: AppId; resourceId: string; args: JsonValue[] } {
     const process = this.#db
       .prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?")
       .get(org, processId);
@@ -395,10 +437,24 @@ export class Store {
     if (!(JSON.parse(grant.methods as string) as string[]).includes(method)) return refuse("method_not_granted");
     const args = parseJsonValue(rawArgs);
     if (!args.ok || !Array.isArray(args.value) || !resourceMethod.args(args.value)) return refuse("invalid_arguments");
+    return {
+      implementation: resourceMethod,
+      appId: process.app_id as AppId,
+      resourceId: grant.resource_id as string,
+      args: args.value,
+    };
+  }
+
+  #runControl(
+    method: Extract<ResourceMethod, { run: unknown }>,
+    org: OrgId,
+    id: string,
+    args: JsonValue[],
+  ): CallResult {
     this.#db.exec("SAVEPOINT effect");
     try {
-      const value = resourceMethod.run(this.#db, { org, id: grant.resource_id as string }, args.value);
-      if (!resourceMethod.result(value)) throw new Error("invalid result");
+      const value = method.run(this.#db, { org, id }, args);
+      if (!method.result(value)) throw new Error("invalid result");
       this.#db.exec("RELEASE effect");
       return { status: "done", value };
     } catch (error) {
