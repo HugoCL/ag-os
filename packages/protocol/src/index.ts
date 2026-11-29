@@ -51,7 +51,11 @@ export type {
 } from "./runtime.ts";
 export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError } from "./runtime.ts";
 export type {
+  Action,
+  ActionDecision,
+  ActionState,
   App,
+  Approval,
   AuditCheckpoint,
   AuditEvent,
   AuditFilter,

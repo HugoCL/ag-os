@@ -13,13 +13,14 @@ export type ResourceRef = { org: OrgId; id: string };
 
 type ControlMethod = {
   read?: true;
+  write?: true;
   addsData?: boolean;
   args(args: JsonValue[]): boolean;
   result(value: JsonValue): boolean;
   run(db: DatabaseSync, resource: ResourceRef, args: JsonValue[]): JsonValue;
 };
 
-type AppMethod = { addsData?: boolean; sql: SqlMode; args(args: JsonValue[]): boolean };
+type AppMethod = { addsData?: boolean; write?: true; sql: SqlMode; args(args: JsonValue[]): boolean };
 export type ResourceMethod = ControlMethod | AppMethod;
 export type ResourceType = { methods: Readonly<Record<string, ResourceMethod>> };
 
@@ -40,6 +41,7 @@ const kv: ResourceType = {
       },
     },
     put: {
+      write: true,
       addsData: true,
       args: (args) => args.length === 2 && isKey(args[0]) && args[1] !== undefined,
       result: (value) => value === null,
@@ -64,6 +66,7 @@ const kv: ResourceType = {
       },
     },
     delete: {
+      write: true,
       args: (args) => args.length === 1 && isKey(args[0]),
       result: (value) => typeof value === "boolean",
       run(db, resource, [key]) {
@@ -115,7 +118,7 @@ const sqlArgs = (args: JsonValue[]) =>
 const sqlite: ResourceType = {
   methods: {
     query: { sql: "query", args: sqlArgs },
-    exec: { addsData: true, sql: "exec", args: sqlArgs },
+    exec: { addsData: true, sql: "exec", write: true, args: sqlArgs },
   },
 };
 

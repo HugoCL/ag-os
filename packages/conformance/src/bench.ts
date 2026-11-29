@@ -39,6 +39,32 @@ async function time(runs: number, warmup: number, body: () => unknown) {
   return summary(samples);
 }
 
+async function compareReads(label: string, reads: Record<"auto" | "manual", () => Promise<boolean>>, calls: number) {
+  const medians = { auto: [] as number[], manual: [] as number[] };
+  const failures = { auto: 0, manual: 0 };
+  const repeats = 8;
+  const warmup = calls / 10;
+  for (let run = 0; run < repeats; run++) {
+    const order = run % 2 === 0 ? (["auto", "manual"] as const) : (["manual", "auto"] as const);
+    for (const approval of order) {
+      const result = await time(calls, warmup, async () => {
+        if (!(await reads[approval]())) failures[approval]++;
+      });
+      medians[approval].push(result.median);
+    }
+  }
+  const auto = summary(medians.auto);
+  const manual = summary(medians.manual);
+  const gap = Math.abs(manual.median - auto.median);
+  const noise = Math.min(auto.max - auto.min, manual.max - manual.min);
+  const valid = failures.auto + failures.manual === 0 && gap <= noise;
+  const format = (r: typeof auto) => `${r.median.toFixed(6)} (${r.min.toFixed(6)}..${r.max.toFixed(6)})`;
+  console.log(
+    `| ${label} | ${format(auto)} | ${format(manual)} | ${gap.toFixed(6)} | ${noise.toFixed(6)} | ${repeats} x ${calls} | ${failures.auto}/${failures.manual} of ${repeats * (calls + warmup)} per grant | ${valid ? "within" : "FAIL"} |`,
+  );
+  if (!valid) process.exitCode = 1;
+}
+
 async function probeHealth(url: string, runs: number, intervalMs: number) {
   const samples: number[] = [];
   for (let index = 0; index < runs; index++) {
@@ -67,7 +93,12 @@ try {
   const { app } = coreBench.app("Banco");
   const hostile = bench.hostile("Hostil");
   const warm = await coreBench.kernel.startApp(coreBench.org, app.id);
-  await coreBench.kernel.invoke(coreBench.org, warm.id, "putNote", ["k", "v"]);
+  assert.equal(await coreBench.kernel.invoke(coreBench.org, warm.id, "putNote", ["k", "v"]), true);
+  const manualApp = coreBench.app("Banco manual", ["get", "put"], undefined, "manual").app;
+  const manual = await coreBench.kernel.startApp(coreBench.org, manualApp.id);
+  const pending = await coreBench.store.dispatch(coreBench.org, manual.id, "NOTES", "put", ["k", "v"]);
+  assert.equal(pending.status, "pending");
+  assert.equal((await coreBench.store.decideAction(coreBench.org, pending.actionId, "approve")).state, "applied");
   const database = await sqlite.kernel.startApp(sqlite.org, sqlite.app("Banco SQL").id);
   const health = await healthDuringSql(makeDriver);
   assert.deepEqual(health.result, { status: "error", code: "sql_timeout" });
@@ -153,6 +184,25 @@ try {
     );
     if (verdict === "OVER") process.exitCode = 1;
   }
+  console.log(
+    "\n| read path | auto median (range) ms | manual median (range) ms | absolute gap ms | smaller range width ms | runs x reads per grant | incorrect reads auto/manual | verdict |\n|---|---|---|---|---|---|---|---|",
+  );
+  const dispatchRead = (id: typeof warm.id) => async () => {
+    const result = await coreBench.store.dispatch(coreBench.org, id, "NOTES", "get", ["k"]);
+    return result.status === "done" && result.value === "v";
+  };
+  const containerRead = (id: typeof warm.id) => async () =>
+    (await coreBench.kernel.invoke(coreBench.org, id, "getNote", ["k"])) === "v";
+  await compareReads(
+    "kernel dispatch (kv get)",
+    { auto: dispatchRead(warm.id), manual: dispatchRead(manual.id) },
+    5000,
+  );
+  await compareReads(
+    "container invoke (kv get)",
+    { auto: containerRead(warm.id), manual: containerRead(manual.id) },
+    500,
+  );
 } finally {
   await coreBench.close();
   await sqlite.close();

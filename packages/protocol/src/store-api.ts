@@ -1,4 +1,4 @@
-import type { AppId, BundleId, GrantId, OrgId, ProcessId, ResourceId, UserId, WorkspaceId } from "./ids.ts";
+import type { ActionId, AppId, BundleId, GrantId, OrgId, ProcessId, ResourceId, UserId, WorkspaceId } from "./ids.ts";
 import type { JsonValue } from "./json.ts";
 
 export type Runtime = "isolate" | "container";
@@ -7,7 +7,18 @@ export type App = { id: AppId; name: string; workspaceId: WorkspaceId; bundleId:
 export type Bundle = { id: BundleId };
 export type BundleFile = { path: string; bytes: Uint8Array };
 export type Resource = { id: ResourceId; workspaceId: WorkspaceId; type: string };
-export type Grant = { id: GrantId; appId: AppId; resourceId: ResourceId; binding: string; methods: string[] };
+export type Approval = "auto" | "manual";
+export type Grant = {
+  id: GrantId;
+  appId: AppId;
+  resourceId: ResourceId;
+  binding: string;
+  methods: string[];
+  approval: Approval;
+};
+export type ActionState = "proposed" | "approved" | "denied" | "applying" | "applied" | "failed" | "unknown";
+export type ActionDecision = "approve" | "deny" | "retry" | "drop";
+export type Action = { id: ActionId; grantId: GrantId; method: string; args: JsonValue[]; state: ActionState };
 export type ProcessInfo = { id: ProcessId; appId: AppId };
 export type ProcessRecord = { id: ProcessId; appId: AppId; state: "running" | "stopped"; exitReason: string | null };
 export type AuditKind =
@@ -28,6 +39,7 @@ export type AuditKind =
   | "resource.create"
   | "grant.create"
   | "grant.revoke"
+  | "action.transition"
   | "process.start"
   | "process.stop"
   | "capability.effect.start"
@@ -38,7 +50,7 @@ export type AuditEvent = {
   at: string;
   kind: AuditKind;
   subjectId: string;
-  actorId?: UserId | "anonymous";
+  actorId?: UserId | "anonymous" | "kernel" | "local-owner";
   /** Absent when the event has none, so the hash is the SHA-256 of the event without `hash`. */
   detail?: JsonValue;
   previousHash: string | null;
@@ -57,8 +69,10 @@ export interface StoreApi {
   createApp(name: string, workspaceId: string, bundleId: string, runtime: string): App;
   listApps(): App[];
   createResource(workspaceId: string, type: string): Resource;
-  createGrant(appId: string, resourceId: string, binding: string, methods: string[]): Grant;
+  createGrant(appId: string, resourceId: string, binding: string, methods: string[], approval?: Approval): Grant;
   revokeGrant(grantId: string): Grant;
+  listActions(workspaceId?: string): Action[];
+  decideAction(id: string, decision: ActionDecision): Promise<Action>;
   listAudit(filter?: AuditFilter): AuditEvent[];
   auditCheckpoint(): AuditCheckpoint | null;
   verifyAudit(checkpoint?: AuditCheckpoint): { verified: number };
