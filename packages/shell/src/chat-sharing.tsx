@@ -130,7 +130,15 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
           {!issued && (
             <form onSubmit={(event) => void issue(event)} className="share-form">
               <label htmlFor="share-email">Correo del destinatario</label>
-              <input id="share-email" name="email" type="email" required maxLength={254} />
+              <input
+                id="share-email"
+                name="email"
+                type="text"
+                inputMode="email"
+                pattern=".+@.+"
+                required
+                maxLength={254}
+              />
               <small>El destinatario debe haber iniciado sesión en tu organización.</small>
               <button type="submit" className="primary" disabled={busy}>
                 Crear enlace privado
