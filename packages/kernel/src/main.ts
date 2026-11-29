@@ -13,7 +13,7 @@ try {
   const config = localOwnerConfig();
   const options = {
     ...config,
-    bounds: policyBounds(),
+    storeOptions: { bounds: policyBounds() },
     drivers: {
       container: () => {
         const workDir = join(config.dir, "runtime");

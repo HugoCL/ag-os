@@ -13,6 +13,8 @@ export type ProcessLimits = {
   cpus: number;
   pids: number;
   frameBytes: number;
+  maxConcurrentCalls: number;
+  maxCallsPerSecond: number;
   invokeMs: number;
   stderrBytes: number;
 };
@@ -22,8 +24,24 @@ export const DEFAULT_LIMITS: ProcessLimits = {
   cpus: 1,
   pids: 64,
   frameBytes: 1024 * 1024,
+  maxConcurrentCalls: 16,
+  maxCallsPerSecond: 200,
   invokeMs: 30_000,
   stderrBytes: 1024 * 1024,
+};
+
+export type HostLimits = {
+  workspaceProcesses: number;
+  workspaceBundleBytes: number;
+  hostProcesses: number;
+  minFreeDiskFraction: number;
+};
+
+export const DEFAULT_HOST_LIMITS: HostLimits = {
+  workspaceProcesses: 20,
+  workspaceBundleBytes: 200 * 1024 * 1024,
+  hostProcesses: 200,
+  minFreeDiskFraction: 0.1,
 };
 
 export type ProcessBundle = { id: BundleId; entry: string; files: ReadonlyMap<string, Uint8Array> };
@@ -39,7 +57,7 @@ export type ProcessSpec = {
   limits: ProcessLimits;
 };
 
-export type ExitReason = "stopped" | "exited" | "protocol_violation";
+export type ExitReason = "stopped" | "exited" | "oom" | "timeout" | "protocol_violation";
 
 export interface ProcessHandle {
   invoke(method: string, args: JsonValue[]): Promise<JsonValue>;

@@ -4,12 +4,19 @@ import type {
   ProcessHandle,
   ProcessId,
   ProcessInfo,
+  ProcessLimits,
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
 import { GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
+import { CallLimiter } from "./limits.ts";
 import type { Store } from "./store.ts";
+
+export type KernelOptions = {
+  limits?: Partial<ProcessLimits>;
+  clock?: () => number;
+};
 
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
@@ -20,12 +27,17 @@ type Running = { scope: Scope; info: ProcessInfo; handle: ProcessHandle };
 export class Kernel {
   #store: Store;
   #drivers: Partial<Record<Runtime, () => RuntimeDriver>>;
+  #limits: Partial<ProcessLimits>;
+  #clock: (() => number) | undefined;
   #started = new Map<Runtime, RuntimeDriver>();
   #running = new Map<ProcessId, Running>();
 
-  constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>) {
+  constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>, options: KernelOptions = {}) {
     this.#store = store;
     this.#drivers = drivers;
+    this.#limits = options.limits ?? {};
+    this.#clock = options.clock;
+    this.#store.reconcileRunningProcesses();
   }
 
   #driver(runtime: Runtime): RuntimeDriver {
@@ -42,8 +54,31 @@ export class Kernel {
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
     const { process, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
+    for (const key of Object.keys(limits) as (keyof ProcessLimits)[]) {
+      limits[key] = Math.min(limits[key], this.#limits[key] ?? limits[key]);
+    }
+    const clock = this.#clock ?? (() => performance.now());
+    const limiter = new CallLimiter(limits.maxConcurrentCalls, limits.maxCallsPerSecond, clock);
+    const lastRefusalAudit = new Map<string, number>();
     const calls: GuestCalls = {
-      call: async (binding, method, args) => this.#store.dispatch(org, process.id, binding, method, args),
+      call: async (binding, method, args) => {
+        const slot = limiter.acquire();
+        if (!slot.ok) {
+          const now = clock();
+          const prev = lastRefusalAudit.get(slot.code);
+          if (prev === undefined || now - prev >= 1000) {
+            lastRefusalAudit.set(slot.code, now);
+            this.#store.recordCapabilityRefusal(org, process.id, binding, method, slot.code);
+          }
+          return { status: "error", code: slot.code, message: slot.message };
+        }
+        try {
+          await Promise.resolve();
+          return await this.#store.dispatch(org, process.id, binding, method, args);
+        } finally {
+          slot.release();
+        }
+      },
     };
     let handle: ProcessHandle;
     try {
@@ -51,8 +86,9 @@ export class Kernel {
         { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits },
         calls,
       );
-    } catch {
-      this.#store.endProcess(scope, process.id, "start_failed");
+    } catch (error) {
+      const reason = error instanceof GuestError ? error.code : "start_failed";
+      this.#store.endProcess(scope, process.id, reason);
       throw new StoreInputError("La app no pudo iniciar.");
     }
     this.#running.set(process.id, { scope, info: process, handle });

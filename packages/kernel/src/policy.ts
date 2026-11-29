@@ -1,8 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { OrgId, ProcessLimits } from "@ag-os/protocol";
-import { DEFAULT_LIMITS, StoreInputError } from "@ag-os/protocol";
+import { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, StoreInputError } from "@ag-os/protocol";
 
-const limits = { ...DEFAULT_LIMITS, workspaceProcesses: 20, workspaceBundleBytes: 200 * 1024 * 1024 };
+const limits = {
+  ...DEFAULT_LIMITS,
+  workspaceProcesses: DEFAULT_HOST_LIMITS.workspaceProcesses,
+  workspaceBundleBytes: DEFAULT_HOST_LIMITS.workspaceBundleBytes,
+};
 type Limit = keyof typeof limits;
 
 const envNames: Record<Limit, string> = {
@@ -10,6 +14,8 @@ const envNames: Record<Limit, string> = {
   cpus: "AGOS_MAX_PROCESS_CPUS",
   pids: "AGOS_MAX_PROCESS_PIDS",
   frameBytes: "AGOS_MAX_PROCESS_FRAME_BYTES",
+  maxConcurrentCalls: "AGOS_MAX_PROCESS_CONCURRENT_CALLS",
+  maxCallsPerSecond: "AGOS_MAX_PROCESS_CALLS_PER_SECOND",
   invokeMs: "AGOS_MAX_PROCESS_INVOKE_MS",
   stderrBytes: "AGOS_MAX_PROCESS_STDERR_BYTES",
   workspaceProcesses: "AGOS_MAX_WORKSPACE_PROCESSES",

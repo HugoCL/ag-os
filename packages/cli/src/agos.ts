@@ -41,7 +41,7 @@ import WebSocket from "ws";
 const usage = `Uso:
   agos workspace create <nombre>
   agos workspace list
-  agos bundle upload <entrada> [otros archivos...]
+  agos bundle upload [--workspace <workspace-id>] <entrada> [otros archivos...]
   agos app create <nombre> <workspace-id> <bundle-id> <container|isolate>
   agos app list
   agos app start <app-id>
@@ -147,6 +147,13 @@ function command([group, action, ...args]: string[]): Invoke {
       if (args.length === 0) return (api) => api.listWorkspaces();
       break;
     case "bundle upload":
+      if (first === "--workspace") {
+        if (second !== undefined && third !== undefined) {
+          const files = bundleFiles(args.slice(2));
+          return (api) => api.uploadBundle(third, files, second);
+        }
+        break;
+      }
       if (first !== undefined) {
         const files = bundleFiles(args);
         return (api) => api.uploadBundle(first, files);

@@ -60,6 +60,8 @@ Use `pnpm agos --help` for the admin, observations, and audit commands. Limits a
 | `cpus` | `AGOS_MAX_PROCESS_CPUS` | 1 |
 | `pids` | `AGOS_MAX_PROCESS_PIDS` | 64 |
 | `frameBytes` | `AGOS_MAX_PROCESS_FRAME_BYTES` | 1 MiB |
+| `maxConcurrentCalls` | `AGOS_MAX_PROCESS_CONCURRENT_CALLS` | 16 |
+| `maxCallsPerSecond` | `AGOS_MAX_PROCESS_CALLS_PER_SECOND` | 200 |
 | `invokeMs` | `AGOS_MAX_PROCESS_INVOKE_MS` | 30,000 ms |
 | `stderrBytes` | `AGOS_MAX_PROCESS_STDERR_BYTES` | 1 MiB |
 | `workspaceProcesses` | `AGOS_MAX_WORKSPACE_PROCESSES` | 20 |

@@ -86,7 +86,7 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
         dir,
         port,
         identity: identityConfig(env),
-        bounds: policyBounds(env),
+        storeOptions: { bounds: policyBounds(env) },
         drivers: { container: () => driver },
       })
     ).close;
@@ -157,6 +157,10 @@ test("admin policy respects environment bounds and role changes take effect on o
     await memberApi.stopProcess(process.id);
   }
   await admin.setLimit("workspaceBundleBytes", 1);
+  await assert.rejects(
+    async () => memberApi.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1, 2) }], workspace.id),
+    /Límite de bytes/,
+  );
   const bigger = await memberApi.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1, 2) }]);
   await assert.rejects(
     async () => memberApi.createApp("Grande", workspace.id, bigger.id, "container"),
@@ -235,7 +239,7 @@ test("admin CLI scenario: policy, observations, retention, checkpoint and tamper
   await agos(["admin", "retention", "10"]);
 
   const workspace = await agos(["workspace", "create", "Auditoría"]);
-  const bundle = await agos(["bundle", "upload", "sqlite-app.js"]);
+  const bundle = await agos(["bundle", "upload", "--workspace", workspace.id, "sqlite-app.js"]);
   const guest = await agos(["app", "create", "Lectura", workspace.id, bundle.id, "container"]);
   const resource = await agos(["resource", "create", workspace.id, "sqlite"]);
   const grant = await agos(["grant", "create", guest.id, resource.id, "DB", "query"]);

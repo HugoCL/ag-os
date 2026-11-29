@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { JsonValue, ProcessId } from "../../protocol/src/index.ts";
 import { type MakeDriver, session, spikeApp } from "./fixture.ts";
+import { runHostileRows } from "./hostile-suite.ts";
 
 export type Verdict = "PASS" | "FAIL" | "UNPROVEN";
 export type Row = { id: string; verdict: Verdict; detail: string };
@@ -295,6 +296,7 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
     process.off("uncaughtException", onError);
     process.off("unhandledRejection", onError);
   }
+  rows.push(...(await runHostileRows(makeDriver)));
   check("host no-uncaught-errors", hostErrors.length === 0, hostErrors.join(" | "));
   return rows;
 }
