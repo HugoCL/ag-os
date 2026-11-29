@@ -136,7 +136,7 @@ const migrations = [
     ) STRICT;
     ALTER TABLE bundle ADD COLUMN local_owner INTEGER NOT NULL DEFAULT 1 CHECK (local_owner IN (0, 1));
     ALTER TABLE audit_event ADD COLUMN actor_id TEXT;
-    CREATE UNIQUE INDEX audit_refused_attempt ON audit_event (org_id, subject_id) WHERE kind = 'auth.refused';
+    CREATE UNIQUE INDEX audit_refused_attempt ON audit_event (org_id, subject_id, actor_id) WHERE kind = 'auth.refused';
   `,
 ];
 

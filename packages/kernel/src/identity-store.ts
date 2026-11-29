@@ -52,17 +52,19 @@ export class IdentityStore {
 
   refuse(org: OrgId, issuer: string, subject: string | undefined, attempt: string) {
     transaction(this.#db, () => {
-      const recorded = this.#db
-        .prepare("SELECT 1 FROM audit_event WHERE org_id = ? AND subject_id = ? AND kind = 'auth.refused'")
-        .get(org, attempt);
-      if (recorded) return;
       const user =
         subject === undefined
           ? undefined
           : (this.#db
               .prepare("SELECT id FROM user WHERE org_id = ? AND issuer = ? AND subject = ?")
               .get(org, issuer, subject)?.id as UserId | undefined);
-      this.#audit(org, "auth.refused", attempt, null, user ?? "anonymous");
+      const actor = user ?? "anonymous";
+      const recorded = this.#db
+        .prepare(
+          "SELECT 1 FROM audit_event WHERE org_id = ? AND subject_id = ? AND actor_id = ? AND kind = 'auth.refused'",
+        )
+        .get(org, attempt, actor);
+      if (!recorded) this.#audit(org, "auth.refused", attempt, null, actor);
     });
   }
 

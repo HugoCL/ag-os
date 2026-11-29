@@ -173,13 +173,24 @@ test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket
       }
     });
   }
-  await t.test("sign-in 401 for wrong state or a different browser; one audit entry per attempt", async () => {
+  await t.test("sign-in 401 for wrong state or browser; anonymous refusals don't hide known users", async () => {
+    const old = await app.begin("member@example.test");
     const { callback, attempt } = await app.begin("member@example.test");
     assert.equal((await app.request(callback.href)).status, 401);
-    const wrong = new URL(callback);
-    wrong.searchParams.set("state", "wrong");
-    assert.equal((await app.request(wrong.href, { headers: { cookie: attempt } })).status, 401);
-    assert.equal((await app.request(wrong.href, { headers: { cookie: attempt } })).status, 401);
+    assert.equal((await app.request(old.callback.href, { headers: { cookie: attempt } })).status, 401);
+    assert.equal((await app.request(old.callback.href, { headers: { cookie: attempt } })).status, 401);
+    issuer.fault("email");
+    try {
+      assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 401);
+    } finally {
+      issuer.fault(undefined);
+    }
+    const refusals = (await adminObject.listAudit()).filter((event) => event.kind === "auth.refused").slice(-2);
+    assert.deepEqual(
+      refusals.map((event) => event.actorId),
+      ["anonymous", member.id],
+    );
+    assert.equal(refusals[0]?.subjectId, refusals[1]?.subjectId);
   });
   const events = await adminObject.listAudit();
   assert.deepEqual(
@@ -192,7 +203,7 @@ test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket
   );
   assert.deepEqual(
     events.filter((event) => event.kind === "auth.refused").map((event) => event.actorId),
-    ["anonymous", "anonymous", "anonymous", "anonymous", "anonymous", member.id, "anonymous"],
+    ["anonymous", "anonymous", "anonymous", "anonymous", "anonymous", member.id, "anonymous", member.id],
   );
   for (const { hash: digest, ...event } of events.map((event) => JSON.parse(JSON.stringify(event)))) {
     assert.equal(digest, hash(JSON.stringify(event)));
