@@ -178,7 +178,7 @@ The container driver runs one container per process with no network, a read-only
 
 The isolate driver runs apps as workerd dynamic workers with `globalOutbound: null`. The README of workerd says that workerd "is not a hardened sandbox" and that possibly malicious code must run inside a secure sandbox such as a virtual machine. The driver therefore puts each workerd process inside a second boundary, and one workerd process serves one workspace only. The kernel accepts a call on a channel only for a process that it started on that same channel. A supervisor channel therefore speaks only for the isolate processes of its workspace, and each container process has a channel of its own. After an escape from workerd, an attacker can act as any isolate app of that workspace. The attacker cannot act as a container app or as an app of another workspace. A person who needs an app kept apart from the other apps of its workspace after such an escape runs it as a container.
 
-runc is the weakest second boundary that ag-os supports. A container shares the kernel of the host, so a production deployment should choose gVisor or a microVM runtime. Ticket 02 settles the shape of the boundary with a prototype before ticket 06 builds the driver.
+runc is the weakest second boundary that ag-os supports. A container shares the kernel of the host, so a production deployment should choose gVisor or a microVM runtime. Ticket 02 chose a container that the kernel reaches through standard input and output. Ticket 06 builds the driver.
 
 Both drivers run the same conformance suite. The container driver passes every row. The isolate driver passes every row except the ones that ticket 06 lists here with their reason. A row that asserts a block needs a control that shows the same probe working with the sandbox off.
 
@@ -238,15 +238,15 @@ The hash chain detects an accident and a partial edit. A person who can rewrite 
 
 ## Open questions
 
-Ticket 02 of the kernel spine settles all five with a prototype.
+Ticket 02 of the kernel spine settled all five with the prototype in `spikes/isolate-boundary/`. Its README has the runs.
 
-| Question | How ticket 02 settles it |
+| Question | Answer |
 |---|---|
-| What second boundary goes around workerd, and how does the kernel reach the supervisor through it? | It compares a container over standard input and output, a container with a unix socket in a shared directory, and gVisor. |
-| Can open-source workerd limit the CPU and memory of one dynamic worker? | It reads `workerd.capnp` and runs a busy loop and a memory balloon. |
-| Do the spike results hold on Linux? | It reruns the spike suites on a Linux machine. |
-| Does workerd need `--experimental` for the Worker Loader binding? | It runs without the flag. |
-| Can one dynamic worker be stopped without stopping its workerd process? | It tries. If not, the isolate driver restarts the workerd process of the workspace to stop an app. |
+| What second boundary goes around workerd, and how does the kernel reach the supervisor through it? | A container with the flags of the container driver, reached through its standard input and output. gVisor in production. See [ADR 0005](adr/0005-workerd-inside-a-second-boundary.md). |
+| Can open-source workerd limit the CPU and memory of one dynamic worker? | No. The limits are those of the container around the workerd process of the workspace. |
+| Do the spike results hold on Linux? | Yes. Three rows of the docker suite are unproven there, because their control needs `host.docker.internal`. |
+| Does workerd need `--experimental` for the Worker Loader binding? | Yes. It exits at start without the flag. |
+| Can one dynamic worker be stopped without stopping its workerd process? | No. The isolate driver restarts the workerd process of the workspace, and it does so when a call passes its deadline. |
 
 ## Not designed yet
 

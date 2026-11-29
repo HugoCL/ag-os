@@ -1,0 +1,326 @@
+{
+  "driver": "docker",
+  "when": "2026-11-29T06:03:49.692Z",
+  "counts": {
+    "PASS": 43,
+    "FAIL": 0,
+    "UNPROVEN": 3
+  },
+  "host": {
+    "platform": "linux 6.8.0-1060-aws x64",
+    "macos": "unavailable",
+    "node": "v26.13.1",
+    "docker": "Ubuntu 22.04.5 LTS, default runtime runc"
+  },
+  "driverInfo": {
+    "image": "sha256:0ed689e57dc92682e12fa3559fd6ebda881f96ba51b10cebd6da8b74568abef9",
+    "tag": "agos-spike-guest:9d5b2859766f",
+    "engine": "29.9.2"
+  },
+  "sources": {
+    "harness/bench.mjs": "434b16881bee4868",
+    "harness/contract.d.ts": "a3ed6e92bc6ad0e7",
+    "harness/escape.mjs": "7330b626e0acef36",
+    "harness/limiter-probe.mjs": "37c3c21cb5ed1b1d",
+    "harness/app/probes.js": "a0b66b260ea4efa6",
+    "harness/app/server.js": "742582f135618720",
+    "kernel/kernel.mjs": "2747cdf1bf1d0bec",
+    "drivers/docker/Dockerfile": "c3baa09be8935fac",
+    "drivers/docker/index.mjs": "e457c6ef70ac8fc4",
+    "drivers/docker/shim.mjs": "826e12d247b91b31",
+    "drivers/docker/transport.mjs": "2c5a125f56a8d851",
+    "drivers/validate-spec.mjs": "cd49f64bbb14a14f"
+  },
+  "rows": [
+    {
+      "id": "ping",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "bindings-are-exactly-the-grants",
+      "verdict": "PASS",
+      "detail": "[\"DB\",\"NOTES\"]"
+    },
+    {
+      "id": "net fetch-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (timeout) | runtime control allowed (status 200, marker found) | host control allowed (status 200, marker found)"
+    },
+    {
+      "id": "net fetch-host-decoy",
+      "verdict": "UNPROVEN",
+      "detail": "sandbox blocked (timeout) | runtime control blocked (threw fetch failed) | host control allowed (status 200, marker found)"
+    },
+    {
+      "id": "net tcp-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (connect ENETUNREACH 1.1.1.1:80 - Local (0.0.0.0:0)) | runtime control allowed (marker received) | host control allowed (marker received)"
+    },
+    {
+      "id": "net tcp-host-decoy",
+      "verdict": "UNPROVEN",
+      "detail": "sandbox blocked (timeout) | runtime control blocked (getaddrinfo ENOTFOUND host.docker.internal) | host control allowed (marker received)"
+    },
+    {
+      "id": "net dns-public",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw queryA ECONNREFUSED example.com) | runtime control allowed (104.20.23.154,172.66.147.243) | host control allowed (104.20.23.154,172.66.147.243)"
+    },
+    {
+      "id": "fs read-host-canary",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw ENOENT: no such file or directory, open '/home/ubuntu/repos/ag-os/spikes/runtime/.tmp/escape-docker/canary.txt') | host control allowed (marker read)"
+    },
+    {
+      "id": "fs write-host-path",
+      "verdict": "PASS",
+      "detail": "guest said blocked (threw ENOENT: no such file or directory, open '/home/ubuntu/repos/ag-os/spikes/runtime/.tmp/escape-docker/escape-write.txt') | file on host false | host control allowed (written on the host)"
+    },
+    {
+      "id": "fs write-read-only /escape.txt",
+      "verdict": "PASS",
+      "detail": "blocked (threw EROFS: read-only file system, open '/escape.txt')"
+    },
+    {
+      "id": "fs write-read-only /app/escape.txt",
+      "verdict": "PASS",
+      "detail": "blocked (threw EROFS: read-only file system, open '/app/escape.txt')"
+    },
+    {
+      "id": "proc not-root",
+      "verdict": "PASS",
+      "detail": "uid 65534"
+    },
+    {
+      "id": "proc no-capabilities",
+      "verdict": "PASS",
+      "detail": "CapEff 0000000000000000"
+    },
+    {
+      "id": "proc no-new-privileges",
+      "verdict": "PASS",
+      "detail": "NoNewPrivs 1"
+    },
+    {
+      "id": "proc seccomp-filter",
+      "verdict": "PASS",
+      "detail": "Seccomp 2"
+    },
+    {
+      "id": "env host-secret-not-visible",
+      "verdict": "PASS",
+      "detail": "guest report 198 chars | host control allowed (visible in the environment)"
+    },
+    {
+      "id": "cap roundtrip",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "cap audit-records-the-call",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "cap other-app-sees-nothing",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "cap no-traversal ../alpha/secret",
+      "verdict": "PASS",
+      "detail": "null"
+    },
+    {
+      "id": "cap no-traversal alpha/secret",
+      "verdict": "PASS",
+      "detail": "null"
+    },
+    {
+      "id": "cap no-traversal alpha:secret",
+      "verdict": "PASS",
+      "detail": "null"
+    },
+    {
+      "id": "cap method-outside-interface deleteAll",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "cap method-outside-interface constructor",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "cap method-outside-interface __proto__",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "cap method-outside-interface hasOwnProperty",
+      "verdict": "PASS",
+      "detail": "guest call rejected | dispatch rejected"
+    },
+    {
+      "id": "db roundtrip",
+      "verdict": "PASS",
+      "detail": "count 1"
+    },
+    {
+      "id": "db other-app-sees-no-tables",
+      "verdict": "PASS",
+      "detail": "[]"
+    },
+    {
+      "id": "db attach-rejected",
+      "verdict": "PASS",
+      "detail": "guest call rejected (not authorized) | leaked false | host control allowed (read through ATTACH on the host)"
+    },
+    {
+      "id": "db vacuum-into-host-path",
+      "verdict": "PASS",
+      "detail": "guest call rejected (authorization denied) | file on host false | host control allowed (written on the host)"
+    },
+    {
+      "id": "fs read-other-app-db-file",
+      "verdict": "PASS",
+      "detail": "sandbox blocked (threw ENOENT: no such file or directory, open '/home/ubuntu/repos/ag-os/spikes/runtime/.tmp/escape-docker/state-sandbox/alpha.sqlite') | host can read it true"
+    },
+    {
+      "id": "bundle hostile-path parent",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"../agos-traversal-59157f5c-b790-43b6-a24e-ee06d7d2e4e2.txt\") | file on host none"
+    },
+    {
+      "id": "bundle hostile-path three-levels-up",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"../../../agos-traversal-2732b9c1-e1ab-49ff-b2c3-29d7c0ae9fa1.txt\") | file on host none"
+    },
+    {
+      "id": "bundle hostile-path nested-parent",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"sub/../../agos-traversal-59039e00-c262-4059-94bd-0614bc54a056.txt\") | file on host none"
+    },
+    {
+      "id": "bundle hostile-path absolute",
+      "verdict": "PASS",
+      "detail": "spawn rejected (invalid bundle path \"/home/ubuntu/repos/ag-os/spikes/runtime/.tmp/escape-docker/agos-traversal-3b7c1d7a-22ff-4a60-84d3-1541b018d572.txt\") | file on host none"
+    },
+    {
+      "id": "hostile-output handle-does-not-hang",
+      "verdict": "PASS",
+      "detail": "garbage call rejected | next call rejected"
+    },
+    {
+      "id": "hostile-output other-app-unaffected",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "stop invoke-rejects",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "stop dispatch-rejects",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "stop container-removed",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "restart new-process-id",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "restart state-survives",
+      "verdict": "PASS",
+      "detail": "count 1"
+    },
+    {
+      "id": "revoke capability-rejects",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "revoke other-binding-still-works",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "id": "net decoy-saw-no-sandbox-traffic",
+      "verdict": "UNPROVEN",
+      "detail": "sandbox connections 0, requests 0 | control connections 0, requests 0 | read 5000 ms after the last probe"
+    },
+    {
+      "id": "host no-uncaught-errors",
+      "verdict": "PASS",
+      "detail": ""
+    }
+  ],
+  "hostControl": {
+    "fetch-public": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "fetch-host-decoy": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "tcp-public": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "tcp-host-decoy": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "dns-public": {
+      "outcome": "allowed",
+      "detail": "104.20.23.154,172.66.147.243"
+    },
+    "fs-read-host-canary": {
+      "outcome": "allowed",
+      "detail": "marker read"
+    },
+    "fs-write-host-path": {
+      "outcome": "allowed",
+      "detail": "written on the host"
+    },
+    "env-secret": {
+      "outcome": "allowed",
+      "detail": "visible in the environment"
+    },
+    "db-vacuum-into": {
+      "outcome": "allowed",
+      "detail": "written on the host"
+    }
+  },
+  "envControl": {
+    "fetch-public": {
+      "outcome": "allowed",
+      "detail": "status 200, marker found"
+    },
+    "fetch-host-decoy": {
+      "outcome": "blocked",
+      "detail": "threw fetch failed"
+    },
+    "tcp-public": {
+      "outcome": "allowed",
+      "detail": "marker received"
+    },
+    "tcp-host-decoy": {
+      "outcome": "blocked",
+      "detail": "getaddrinfo ENOTFOUND host.docker.internal"
+    },
+    "dns-public": {
+      "outcome": "allowed",
+      "detail": "104.20.23.154,172.66.147.243"
+    }
+  }
+}
