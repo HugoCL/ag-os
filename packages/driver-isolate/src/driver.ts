@@ -656,8 +656,9 @@ class WorkspaceBox {
         } catch (error) {
           if (error instanceof GuestError && error.code === "timeout") {
             // workerd cannot cancel a single dynamic worker; restart the workspace container to end a busy loop.
+            // Pass "stopped" so sibling processes with in-flight calls are not terminated by the restart.
             entry.terminate("timeout");
-            await box.restartContainer("timeout");
+            await box.restartContainer("stopped");
           }
           throw error;
         }
