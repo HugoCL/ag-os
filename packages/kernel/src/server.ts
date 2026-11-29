@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { createServer, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { OrgId, StoreApi } from "@ag-os/protocol";
 import {
   LOCAL_AUTH_HEX,
@@ -23,6 +24,21 @@ import { Store } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
 const CHALLENGE_TTL_MS = 10_000;
+const SQLITE_BUSY = 5;
+
+function lockState(dir: string): DatabaseSync {
+  const lock = new DatabaseSync(join(dir, "owner-lock.sqlite"), { timeout: 0 });
+  try {
+    lock.exec("BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (error instanceof Error && "errcode" in error && error.errcode === SQLITE_BUSY) {
+      throw new Error("Otro kernel ya está usando el directorio de estado.");
+    }
+    throw error;
+  }
+}
 
 class OwnerApi extends RpcTarget implements StoreApi {
   #store: Store;
@@ -74,9 +90,10 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
       if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
     }
   }
-  const store = new Store(join(options.dir, "control.sqlite"));
   const server = createServer();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+  const lock = lockState(options.dir);
+  let store: Store | undefined;
   async function close() {
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
@@ -90,12 +107,17 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
       try {
         removeToken();
       } finally {
-        store.close();
+        try {
+          store?.close();
+        } finally {
+          lock.close();
+        }
       }
     }
   }
 
   try {
+    store = new Store(join(options.dir, "control.sqlite"));
     const api = new OwnerApi(store, store.localOrg());
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

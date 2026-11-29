@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -30,6 +32,43 @@ test("removes the owner token on shutdown", async (t) => {
   const tokenFile = join(dir, "owner.token");
   assert.equal(existsSync(tokenFile), true);
   await kernel.close();
+  assert.equal(existsSync(tokenFile), false);
+});
+
+test("preserves the live kernel's token and takes over after a crash", { timeout: 5000 }, async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  const tokenFile = join(dir, "owner.token");
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const owner = spawn(process.execPath, [main, "--dev-local-owner"], {
+    env: { ...process.env, AGOS_STATE_DIR: dir, AGOS_PORT: "0" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const exited = once(owner, "exit");
+  t.after(async () => {
+    owner.kill("SIGKILL");
+    await exited;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const lines = createInterface({ input: owner.stdout });
+  const [ready] = await Promise.race([once(lines, "line"), exited]);
+  assert.match(String(ready), /^Kernel en /);
+  const token = readFileSync(tokenFile, "utf8");
+  const options = { devLocalOwner: true, dir, port: 0 };
+  const second = startLocalOwner(options).then(async (kernel) => {
+    await kernel.close();
+  });
+  await assert.rejects(second, /Otro kernel ya está usando el directorio de estado/);
+  assert(readFileSync(tokenFile, "utf8") === token);
+
+  owner.kill("SIGKILL");
+  await exited;
+  assert(existsSync(tokenFile));
+  const replacement = await startLocalOwner(options);
+  try {
+    assert(readFileSync(tokenFile, "utf8") !== token);
+  } finally {
+    await replacement.close();
+  }
   assert.equal(existsSync(tokenFile), false);
 });
 
