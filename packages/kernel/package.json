@@ -13,6 +13,7 @@
     "@ag-os/driver-container": "workspace:*",
     "@ag-os/driver-isolate": "workspace:*",
     "@ag-os/protocol": "workspace:*",
+    "@ai-sdk/mcp": "2.0.105",
     "capnweb": "0.13.1",
     "jose": "6.2.18",
     "openid-client": "6.9.1",

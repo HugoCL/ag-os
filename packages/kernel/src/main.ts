@@ -5,6 +5,7 @@ import { createContainerDriver } from "@ag-os/driver-container";
 import { createIsolateDriver } from "@ag-os/driver-isolate";
 import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
 import { appGatewayConfig } from "./app-gateway.ts";
+import { sourcePolicy } from "./chat-sources.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startLocalOwner, startOrganization } from "./server.ts";
@@ -14,6 +15,8 @@ try {
   const devLocalOwner = args.length === 1 && args[0] === "--dev-local-owner";
   if (args.length && !devLocalOwner) throw new Error("Uso: kernel [--dev-local-owner]");
   const config = localOwnerConfig();
+  const model = devLocalOwner ? undefined : modelConfig();
+  const sources = devLocalOwner ? undefined : sourcePolicy();
   const options = {
     ...config,
     storeOptions: { bounds: policyBounds() },
@@ -35,7 +38,9 @@ try {
     : await startOrganization({
         ...options,
         identity: identityConfig(),
-        model: modelConfig(),
+        model,
+        sources,
+        allowExternalSourceModel: process.env.AGOS_MCP_ALLOW_EXTERNAL_MODEL === "1",
         apps: appGatewayConfig(),
       });
   console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${RPC_PATH}`);

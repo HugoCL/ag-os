@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createContainerDriver } from "@ag-os/driver-container";
 import { api, checkedJson, identityEnv, ownerEmail, signIn, spec } from "./app-draft-live.mjs";
 import { compileChecklist } from "./app-drafts.ts";
+import { createChatSources } from "./chat-sources.ts";
 import { Kernel } from "./kernel.ts";
 import { createOidc, identityConfig } from "./oidc.ts";
 import { appRunner } from "./server.ts";
@@ -32,7 +33,14 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 
 try {
   const org = store.localOrg();
-  const shell = createShell(origin, store, appRunner(kernel), undefined);
+  const shell = createShell(
+    origin,
+    store,
+    appRunner(kernel),
+    undefined,
+    createChatSources(store.chats, undefined),
+    true,
+  );
   const oidc = await createOidc(identityConfig(identityEnv(origin, issuer.issuer)), store.identity, org, shell.signOut);
   server.on("request", (request, response) => {
     void shell.handle(request, response, oidc).catch(() => response.writeHead(500).end());
