@@ -441,15 +441,23 @@ function Shell() {
 
   useEffect(() => {
     if (session !== "signed-in") return;
+    let cancelled = false;
     void fetch("/shell/api/workspaces")
       .then((response) => (response.ok ? response.json() : null))
       .then((data: { workspaces: Workspace[] } | null) => {
-        if (!data) return;
-        setWorkspaces(data.workspaces);
-        const first = data.workspaces[0]?.id ?? null;
+        if (cancelled) return;
+        const list = data?.workspaces ?? [];
+        setWorkspaces(list);
+        const first = list[0]?.id ?? null;
         setWorkspaceId((current) => current ?? first);
+        void refreshChats(list.length > 1 ? first : null);
+      })
+      .catch(() => {
+        if (!cancelled) void refreshChats();
       });
-    void refreshChats();
+    return () => {
+      cancelled = true;
+    };
   }, [session, refreshChats]);
 
   useEffect(() => {
