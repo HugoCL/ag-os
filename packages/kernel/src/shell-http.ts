@@ -197,6 +197,7 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
       if (!parsed) return response.writeHead(400).end();
 
       if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+      if (active.size >= maxActive) return response.writeHead(429).end();
 
       const started = chats.beginTurn(user, chatId, parsed.requestId, parsed.prompt);
       if (started.status === "not_found") return sendJson(response, 404, { error: "Chat no disponible." });
