@@ -7,7 +7,20 @@ export {
   StoreInputError,
   sha256,
 } from "./bundle.ts";
-export type { ActionId, AppId, BundleId, Id, OrgId, ProcessId, UserId, WorkspaceId } from "./ids.ts";
+export type { CallResult, Frame } from "./guest.ts";
+export { decodeFrame, encodeFrame, FrameReader, frameFrom, MAX_FRAME_BYTES, ProtocolViolation } from "./guest.ts";
+export type {
+  ActionId,
+  AppId,
+  BundleId,
+  GrantId,
+  Id,
+  OrgId,
+  ProcessId,
+  ResourceId,
+  UserId,
+  WorkspaceId,
+} from "./ids.ts";
 export type { JsonParseResult, JsonRejection, JsonValue } from "./json.ts";
 export { MAX_JSON_DEPTH, parseJsonValue } from "./json.ts";
 export {
@@ -23,4 +36,27 @@ export {
   matchesLocalOwnerProof,
   OWNER_TOKEN_FILE,
 } from "./local-owner.ts";
-export type { App, AuditEvent, AuditKind, Bundle, BundleFile, Runtime, StoreApi, Workspace } from "./store-api.ts";
+export type {
+  ExitReason,
+  GuestCalls,
+  ProcessBundle,
+  ProcessHandle,
+  ProcessLimits,
+  ProcessSpec,
+  RuntimeDriver,
+} from "./runtime.ts";
+export { DEFAULT_LIMITS, GuestError } from "./runtime.ts";
+export type {
+  App,
+  AuditEvent,
+  AuditKind,
+  Bundle,
+  BundleFile,
+  Grant,
+  ProcessApi,
+  ProcessInfo,
+  Resource,
+  Runtime,
+  StoreApi,
+  Workspace,
+} from "./store-api.ts";

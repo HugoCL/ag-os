@@ -1,0 +1,17 @@
+{
+  "name": "@ag-os/conformance",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/suite.ts",
+  "scripts": {
+    "container": "node src/run.ts container",
+    "bench": "node src/bench.ts"
+  },
+  "dependencies": {
+    "@ag-os/driver-container": "workspace:*",
+    "@ag-os/kernel": "workspace:*",
+    "@ag-os/protocol": "workspace:*"
+  }
+}

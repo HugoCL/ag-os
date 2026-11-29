@@ -1,17 +1,32 @@
-import type { AppId, BundleId, OrgId, WorkspaceId } from "./ids.ts";
+import type { AppId, BundleId, GrantId, OrgId, ProcessId, ResourceId, WorkspaceId } from "./ids.ts";
+import type { JsonValue } from "./json.ts";
 
 export type Runtime = "isolate" | "container";
 export type Workspace = { id: WorkspaceId; name: string };
 export type App = { id: AppId; name: string; workspaceId: WorkspaceId; bundleId: BundleId; runtime: Runtime };
 export type Bundle = { id: BundleId };
 export type BundleFile = { path: string; bytes: Uint8Array };
-export type AuditKind = "org.create" | "workspace.create" | "bundle.upload" | "app.create";
+export type Resource = { id: ResourceId; workspaceId: WorkspaceId; type: string };
+export type Grant = { id: GrantId; appId: AppId; resourceId: ResourceId; binding: string; methods: string[] };
+export type ProcessInfo = { id: ProcessId; appId: AppId };
+export type AuditKind =
+  | "org.create"
+  | "workspace.create"
+  | "bundle.upload"
+  | "app.create"
+  | "resource.create"
+  | "grant.create"
+  | "grant.revoke"
+  | "process.start"
+  | "process.stop"
+  | "capability.call";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;
   at: string;
   kind: AuditKind;
   subjectId: string;
+  detail: JsonValue | null;
   previousHash: string | null;
   hash: string;
 };
@@ -22,5 +37,15 @@ export interface StoreApi {
   uploadBundle(entry: string, files: BundleFile[]): Bundle;
   createApp(name: string, workspaceId: string, bundleId: string, runtime: string): App;
   listApps(): App[];
+  createResource(workspaceId: string, type: string): Resource;
+  createGrant(appId: string, resourceId: string, binding: string, methods: string[]): Grant;
+  revokeGrant(grantId: string): Grant;
   listAudit(): AuditEvent[];
+}
+
+/** What a person does with apps that run. These calls wait on a runtime driver. */
+export interface ProcessApi {
+  startApp(appId: string): Promise<ProcessInfo>;
+  invoke(processId: string, method: string, args: JsonValue[]): Promise<JsonValue>;
+  stopProcess(processId: string): Promise<ProcessInfo>;
 }

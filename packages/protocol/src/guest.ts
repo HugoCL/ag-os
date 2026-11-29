@@ -1,0 +1,135 @@
+import type { ActionId } from "./ids.ts";
+import { type JsonValue, parseJsonValue } from "./json.ts";
+
+/** Frames larger than this are a protocol violation. The reader checks it before it parses. */
+export const MAX_FRAME_BYTES = 1024 * 1024;
+
+export type CallResult =
+  | { status: "done"; value: JsonValue }
+  | { status: "pending"; actionId: ActionId }
+  | { status: "error"; code: string; message: string };
+
+export type Frame =
+  | { type: "hello"; entry: string; bindings: string[] }
+  | { type: "ready" }
+  | { type: "invoke"; id: number; method: string; args: JsonValue[] }
+  | { type: "call"; id: number; binding: string; method: string; args: JsonValue[] }
+  | { type: "result"; id: number; result: CallResult };
+
+export class ProtocolViolation extends Error {}
+
+const isId = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
+const isName = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256;
+const isArgs = (value: unknown): value is JsonValue[] => Array.isArray(value);
+
+function hasExactly(value: Record<string, unknown>, keys: string[]): boolean {
+  const own = Object.keys(value);
+  return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function callResult(value: unknown): CallResult | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const result = value as Record<string, unknown>;
+  switch (result.status) {
+    case "done":
+      return hasExactly(result, ["status", "value"]) ? (result as CallResult) : undefined;
+    case "pending":
+      return hasExactly(result, ["status", "actionId"]) && isName(result.actionId) ? (result as CallResult) : undefined;
+    case "error":
+      return hasExactly(result, ["status", "code", "message"]) &&
+        isName(result.code) &&
+        typeof result.message === "string"
+        ? (result as CallResult)
+        : undefined;
+  }
+  return undefined;
+}
+
+/** Checks the shape of a parsed value. Every frame has exactly the keys of its type. */
+export function frameFrom(value: unknown): Frame {
+  const parsed = parseJsonValue(value);
+  if (!parsed.ok || typeof parsed.value !== "object" || parsed.value === null || Array.isArray(parsed.value)) {
+    throw new ProtocolViolation("Trama con forma desconocida.");
+  }
+  const frame = parsed.value;
+  const ok = (() => {
+    switch (frame.type) {
+      case "hello":
+        return (
+          hasExactly(frame, ["type", "entry", "bindings"]) &&
+          isName(frame.entry) &&
+          Array.isArray(frame.bindings) &&
+          frame.bindings.every(isName)
+        );
+      case "ready":
+        return hasExactly(frame, ["type"]);
+      case "invoke":
+        return (
+          hasExactly(frame, ["type", "id", "method", "args"]) &&
+          isId(frame.id) &&
+          isName(frame.method) &&
+          isArgs(frame.args)
+        );
+      case "call":
+        return (
+          hasExactly(frame, ["type", "id", "binding", "method", "args"]) &&
+          isId(frame.id) &&
+          isName(frame.binding) &&
+          isName(frame.method) &&
+          isArgs(frame.args)
+        );
+      case "result":
+        return hasExactly(frame, ["type", "id", "result"]) && isId(frame.id) && callResult(frame.result) !== undefined;
+    }
+    return false;
+  })();
+  if (!ok) throw new ProtocolViolation("Trama con forma desconocida.");
+  return frame as Frame;
+}
+
+export function encodeFrame(frame: Frame): string {
+  const line = `${JSON.stringify(frameFrom(frame))}\n`;
+  if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new ProtocolViolation("Trama demasiado grande.");
+  return line;
+}
+
+export function decodeFrame(line: string): Frame {
+  if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new ProtocolViolation("Trama demasiado grande.");
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    throw new ProtocolViolation("La trama no es JSON.");
+  }
+  return frameFrom(value);
+}
+
+/**
+ * Splits a byte stream into frames, one per line. It throws a ProtocolViolation as soon as a line
+ * grows past the limit, so a peer that never sends a newline cannot fill the memory of the reader.
+ */
+export class FrameReader {
+  #pending: Buffer[] = [];
+  #pendingBytes = 0;
+
+  push(chunk: Uint8Array): Frame[] {
+    const frames: Frame[] = [];
+    let start = 0;
+    for (let at = chunk.indexOf(10); at >= 0; at = chunk.indexOf(10, start)) {
+      this.#append(chunk.subarray(start, at));
+      const line = Buffer.concat(this.#pending).toString("utf8");
+      this.#pending = [];
+      this.#pendingBytes = 0;
+      frames.push(decodeFrame(line));
+      start = at + 1;
+    }
+    this.#append(chunk.subarray(start));
+    return frames;
+  }
+
+  #append(part: Uint8Array) {
+    this.#pendingBytes += part.byteLength;
+    if (this.#pendingBytes > MAX_FRAME_BYTES) throw new ProtocolViolation("Trama demasiado grande.");
+    if (part.byteLength > 0) this.#pending.push(Buffer.from(part));
+  }
+}

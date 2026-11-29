@@ -37,5 +37,9 @@ export function localOwnerConfig() {
   const port = Number(process.env.AGOS_PORT ?? 8740);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("AGOS_PORT no es un puerto válido.");
   const root = fileURLToPath(new URL("../../../", import.meta.url));
-  return { port, dir: resolve(root, process.env.AGOS_STATE_DIR ?? join(homedir(), ".agos")) };
+  const containerRuntime = process.env.AGOS_CONTAINER_RUNTIME ?? "runc";
+  if (!/^[a-z][a-z0-9_-]{0,63}$/.test(containerRuntime)) {
+    throw new Error("AGOS_CONTAINER_RUNTIME no es un runtime válido.");
+  }
+  return { port, dir: resolve(root, process.env.AGOS_STATE_DIR ?? join(homedir(), ".agos")), containerRuntime };
 }

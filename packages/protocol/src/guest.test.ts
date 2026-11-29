@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Frame } from "./guest.ts";
+import { decodeFrame, encodeFrame, FrameReader, MAX_FRAME_BYTES, ProtocolViolation } from "./guest.ts";
+import type { ActionId } from "./ids.ts";
+
+const frames: Frame[] = [
+  { type: "hello", entry: "server.js", bindings: ["NOTES"] },
+  { type: "ready" },
+  { type: "invoke", id: 0, method: "getNote", args: ["a"] },
+  { type: "call", id: 1, binding: "NOTES", method: "get", args: ["a", { b: [1, null] }] },
+  { type: "result", id: 1, result: { status: "done", value: "hola" } },
+  { type: "result", id: 2, result: { status: "pending", actionId: "accion-1" as ActionId } },
+  { type: "result", id: 3, result: { status: "error", code: "no_grant", message: "No hay una grant." } },
+];
+
+test("encodes and decodes the five frame types and the three call results", () => {
+  for (const frame of frames) {
+    const line = encodeFrame(frame);
+    assert.ok(line.endsWith("\n"));
+    assert.deepEqual(decodeFrame(line.slice(0, -1)), frame);
+  }
+});
+
+test("refuses a frame that is too large, is not JSON, or has an unknown shape", () => {
+  const big = JSON.stringify({ type: "invoke", id: 0, method: "m", args: ["x".repeat(MAX_FRAME_BYTES)] });
+  assert.throws(() => decodeFrame(big), { message: "Trama demasiado grande." });
+  assert.throws(() => encodeFrame(JSON.parse(big)), ProtocolViolation);
+  assert.throws(() => decodeFrame("this is not a frame"), { message: "La trama no es JSON." });
+  for (const shape of [
+    { not: "a message" },
+    [],
+    null,
+    "ready",
+    { type: "bye" },
+    { type: "ready", extra: 1 },
+    { type: "invoke", id: -1, method: "m", args: [] },
+    { type: "invoke", id: 1.5, method: "m", args: [] },
+    { type: "invoke", id: 0, method: "", args: [] },
+    { type: "invoke", id: 0, method: "m", args: {} },
+    { type: "call", id: 0, binding: "NOTES", method: "get", args: [], processId: "otro" },
+    { type: "call", id: 0, method: "get", args: [] },
+    { type: "hello", entry: "a.js", bindings: [1] },
+    { type: "result", id: 0, result: { status: "done" } },
+    { type: "result", id: 0, result: { status: "done", value: 1, extra: true } },
+    { type: "result", id: 0, result: { status: "pending" } },
+    { type: "result", id: 0, result: { status: "error", code: "x" } },
+    { type: "result", id: 0, result: { status: "maybe", value: 1 } },
+  ]) {
+    assert.throws(
+      () => decodeFrame(JSON.stringify(shape)),
+      { message: "Trama con forma desconocida." },
+      JSON.stringify(shape),
+    );
+  }
+});
+
+test("splits a stream into frames and stops a line that never ends before it fills memory", () => {
+  const reader = new FrameReader();
+  const bytes = Buffer.from(encodeFrame(frames[0] as Frame) + encodeFrame(frames[1] as Frame));
+  assert.deepEqual(reader.push(bytes.subarray(0, 10)), []);
+  assert.deepEqual(reader.push(bytes.subarray(10)), [frames[0], frames[1]]);
+  const endless = new FrameReader();
+  const chunk = Buffer.alloc(64 * 1024, 0x78);
+  assert.throws(
+    () => {
+      for (let sent = 0; sent <= MAX_FRAME_BYTES; sent += chunk.byteLength) endless.push(chunk);
+    },
+    { message: "Trama demasiado grande." },
+  );
+});

@@ -1,0 +1,327 @@
+import { type ChildProcessByStdio, execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { promisify } from "node:util";
+import type {
+  CallResult,
+  ExitReason,
+  Frame,
+  GuestCalls,
+  JsonValue,
+  ProcessHandle,
+  ProcessSpec,
+  RuntimeDriver,
+} from "@ag-os/protocol";
+import { bundlePath, encodeFrame, FrameReader, GuestError } from "@ag-os/protocol";
+
+const run = promisify(execFile);
+const ROOT = new URL("../../../", import.meta.url);
+const GUEST_FILES = [
+  "packages/guest/src/shim.ts",
+  "packages/protocol/src/guest.ts",
+  "packages/protocol/src/json.ts",
+  "packages/protocol/src/ids.ts",
+];
+const START_MS = 30_000;
+const NOT_RUNNING = () => new GuestError("process_stopped", "El proceso no está en ejecución.");
+
+export type ContainerDriverOptions = {
+  /** The OCI runtime that Docker uses, from the AGOS_CONTAINER_RUNTIME setting. */
+  runtime: string;
+  /** Private directory for bundle copies and the image build context. */
+  workDir: string;
+  baseImage?: string;
+  /** False only for conformance controls: the same container with every restriction off. */
+  sandbox?: boolean;
+};
+
+/** The docker run flags for one process. Exported so a test can read the restrictions. */
+export function containerArgs(
+  spec: ProcessSpec,
+  options: { runtime: string; image: string; codeDir: string; name: string; sandbox: boolean },
+): string[] {
+  const { limits } = spec;
+  const common = [
+    "run",
+    "-i",
+    "--rm",
+    "--name",
+    options.name,
+    "--label",
+    `agos.process=${spec.processId}`,
+    "--runtime",
+    options.runtime,
+    "--pids-limit",
+    String(limits.pids),
+    "--memory",
+    String(limits.memoryBytes),
+    "--memory-swap",
+    String(limits.memoryBytes),
+    "--cpus",
+    String(limits.cpus),
+  ];
+  const restrictions = options.sandbox
+    ? [
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        "65534:65534",
+        "--volume",
+        `${options.codeDir}:/app:ro`,
+      ]
+    : [
+        "--add-host",
+        "host.docker.internal:host-gateway",
+        "--security-opt",
+        "seccomp=unconfined",
+        "--user",
+        "0:0",
+        "--volume",
+        `${options.codeDir}:/app:rw`,
+      ];
+  return [...common, ...restrictions, options.image];
+}
+
+function guestFiles(): Map<string, string> {
+  const files = new Map(GUEST_FILES.map((path) => [path, readFileSync(new URL(path, ROOT), "utf8")]));
+  files.set("package.json", '{ "type": "module" }\n');
+  return files;
+}
+
+async function buildImage(workDir: string, baseImage: string): Promise<string> {
+  const files = guestFiles();
+  const dockerfile = `FROM ${baseImage}
+COPY guest /guest
+USER 65534:65534
+ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "/guest/packages/guest/src/shim.ts"]
+`;
+  const hash = createHash("sha256").update(dockerfile);
+  for (const [path, text] of [...files].sort(([a], [b]) => a.localeCompare(b))) hash.update(`${path}\0${text}\0`);
+  const image = `agos-guest:${hash.digest("hex").slice(0, 16)}`;
+  try {
+    await run("docker", ["image", "inspect", image]);
+    return image;
+  } catch {}
+  const context = mkdtempSync(join(workDir, "image-"));
+  try {
+    writeFileSync(join(context, "Dockerfile"), dockerfile);
+    for (const [path, text] of files) {
+      mkdirSync(dirname(join(context, "guest", path)), { recursive: true });
+      writeFileSync(join(context, "guest", path), text, { mode: 0o644 });
+    }
+    await run("docker", ["build", "-q", "-t", image, context]);
+    return image;
+  } finally {
+    rmSync(context, { recursive: true, force: true });
+  }
+}
+
+function writeBundle(codeDir: string, files: ProcessSpec["bundle"]["files"]) {
+  chmodSync(codeDir, 0o755);
+  for (const [path, bytes] of files) {
+    if (bundlePath(path) !== path) throw new Error("Ruta de bundle no válida.");
+    mkdirSync(dirname(join(codeDir, path)), { recursive: true, mode: 0o755 });
+    writeFileSync(join(codeDir, path), bytes, { mode: 0o644 });
+  }
+}
+
+class ContainerProcess implements ProcessHandle {
+  readonly exited: Promise<ExitReason>;
+  #child: ChildProcessByStdio<Writable, Readable, Readable>;
+  #name: string;
+  #kernel: GuestCalls;
+  #invokeMs: number;
+  #reader = new FrameReader();
+  #invokes = new Map<number, { resolve(value: JsonValue): void; reject(error: Error): void }>();
+  #nextInvoke = 0;
+  #reason: ExitReason | undefined;
+  #alive = true;
+  #ready: { resolve(): void; reject(error: Error): void } | undefined;
+
+  constructor(
+    child: ChildProcessByStdio<Writable, Readable, Readable>,
+    name: string,
+    kernel: GuestCalls,
+    invokeMs: number,
+    stderrBytes: number,
+  ) {
+    this.#child = child;
+    this.#name = name;
+    this.#kernel = kernel;
+    this.#invokeMs = invokeMs;
+    let stderr = 0;
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.byteLength;
+      if (stderr > stderrBytes) child.stderr.destroy();
+    });
+    child.stdin.on("error", () => {});
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (!this.#alive) return;
+      try {
+        for (const frame of this.#reader.push(chunk)) this.#receive(frame);
+      } catch {
+        this.#violate();
+      }
+    });
+    this.exited = new Promise((resolve) => {
+      child.once("close", () => {
+        this.#alive = false;
+        const reason = this.#reason ?? "exited";
+        this.#ready?.reject(new GuestError("start_failed", "La app no pudo iniciar."));
+        for (const invoke of this.#invokes.values())
+          invoke.reject(new GuestError("process_exited", "El proceso terminó."));
+        this.#invokes.clear();
+        resolve(reason);
+      });
+    });
+  }
+
+  start(entry: string, bindings: readonly string[]): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => void this.#kill("exited"), START_MS);
+      this.#ready = {
+        resolve: () => {
+          clearTimeout(timer);
+          this.#ready = undefined;
+          resolve();
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          this.#ready = undefined;
+          reject(error);
+        },
+      };
+      this.#send({ type: "hello", entry, bindings: [...bindings] });
+    });
+  }
+
+  #send(frame: Frame) {
+    this.#child.stdin.write(encodeFrame(frame));
+  }
+
+  #receive(frame: Frame) {
+    if (frame.type === "ready" && this.#ready) return this.#ready.resolve();
+    if (frame.type === "call" && !this.#ready)
+      return void this.#answer(frame.id, frame.binding, frame.method, frame.args);
+    if (frame.type === "result" && frame.result.status !== "pending" && this.#invokes.has(frame.id)) {
+      const invoke = this.#invokes.get(frame.id);
+      this.#invokes.delete(frame.id);
+      if (frame.result.status === "done") invoke?.resolve(frame.result.value);
+      else invoke?.reject(new GuestError(frame.result.code, frame.result.message));
+      return;
+    }
+    this.#violate();
+  }
+
+  async #answer(id: number, binding: string, method: string, args: JsonValue[]) {
+    let result: CallResult;
+    try {
+      result = await this.#kernel.call(binding, method, args);
+    } catch {
+      result = { status: "error", code: "internal", message: "Error interno del kernel." };
+    }
+    if (!this.#alive) return;
+    try {
+      this.#send({ type: "result", id, result });
+    } catch {
+      this.#send({
+        type: "result",
+        id,
+        result: { status: "error", code: "limit_exceeded", message: "Resultado demasiado grande." },
+      });
+    }
+  }
+
+  #violate() {
+    void this.#kill("protocol_violation");
+  }
+
+  invoke(method: string, args: JsonValue[]): Promise<JsonValue> {
+    if (!this.#alive || this.#reason) return Promise.reject(NOT_RUNNING());
+    return new Promise((resolve, reject) => {
+      const id = this.#nextInvoke++;
+      const timer = setTimeout(() => {
+        reject(new GuestError("timeout", "La app no respondió a tiempo."));
+        void this.#kill("exited");
+      }, this.#invokeMs);
+      this.#invokes.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+      try {
+        this.#send({ type: "invoke", id, method, args });
+      } catch {
+        this.#invokes.delete(id);
+        clearTimeout(timer);
+        reject(new GuestError("invalid_arguments", "Argumentos no válidos."));
+      }
+    });
+  }
+
+  async #kill(reason: ExitReason) {
+    if (!this.#alive) return;
+    this.#reason ??= reason;
+    this.#alive = false;
+    await run("docker", ["rm", "-f", this.#name]).catch(() => {});
+    this.#child.kill("SIGKILL");
+  }
+
+  async stop(): Promise<void> {
+    await this.#kill("stopped");
+    await this.exited;
+  }
+}
+
+export function createContainerDriver(options: ContainerDriverOptions): RuntimeDriver {
+  const sandbox = options.sandbox ?? true;
+  let image: Promise<string> | undefined;
+  const live = new Set<ContainerProcess>();
+  return {
+    runtime: "container",
+    async spawn(spec: ProcessSpec, kernel: GuestCalls): Promise<ProcessHandle> {
+      image ??= buildImage(options.workDir, options.baseImage ?? "node:26-alpine");
+      image.catch(() => {
+        image = undefined;
+      });
+      const name = `agos-${randomUUID()}`;
+      const codeDir = mkdtempSync(join(options.workDir, "code-"));
+      try {
+        writeBundle(codeDir, spec.bundle.files);
+        const args = containerArgs(spec, { runtime: options.runtime, image: await image, codeDir, name, sandbox });
+        const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+        const handle = new ContainerProcess(child, name, kernel, spec.limits.invokeMs, spec.limits.stderrBytes);
+        live.add(handle);
+        void handle.exited.finally(() => {
+          live.delete(handle);
+          rmSync(codeDir, { recursive: true, force: true });
+        });
+        try {
+          await handle.start(spec.bundle.entry, spec.bindings);
+        } catch (error) {
+          await handle.stop();
+          throw error;
+        }
+        return handle;
+      } catch (error) {
+        rmSync(codeDir, { recursive: true, force: true });
+        throw error;
+      }
+    },
+    async shutdown() {
+      await Promise.all([...live].map((handle) => handle.stop()));
+    },
+  };
+}
