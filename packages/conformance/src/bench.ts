@@ -13,11 +13,11 @@ import { healthDuringSql } from "./sqlite-health.ts";
 
 // Budgets from .scratch/kernel-spine/spec.md.
 const target: Runtime = process.argv[2] === "isolate" ? "isolate" : "container";
+const HEALTH_P95_BUDGET = 10;
 const BUDGETS =
   target === "isolate"
-    ? { dispatch: 1, call: 5, warmWorkspaceStart: 100, newWorkspaceStart: 1000, sqlite: 5, health: 50 }
-    : { dispatch: 1, call: 5, coldStart: 1000, sqlite: 5, health: 50 };
-const HEALTH_P95_BUDGET = 50;
+    ? { dispatch: 0.25, call: 4, warmWorkspaceStart: 30, newWorkspaceStart: 1000, sqlite: 4, health: HEALTH_P95_BUDGET }
+    : { dispatch: 0.25, call: 2, coldStart: 500, sqlite: 4, health: HEALTH_P95_BUDGET };
 const runtime = localOwnerConfig().containerRuntime;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

@@ -67,19 +67,17 @@ The **Blocked by** lines say what each ticket needs. They matter again once the 
 
 ## Perf budgets
 
-`main` has none of these features, so each budget is an absolute number. The baseline is the spike on one Mac. The budgets are loose on purpose, because nobody has measured Linux yet. The ticket that first measures a number on CI tightens its budget in the same pull request.
+Run `bash scripts/kernel-spine/11-benchmark.sh` after `pnpm install` to measure both drivers. The baseline below is one [GitHub Actions benchmark run](https://github.com/HugoCL/ag-os/actions/runs/46246783226/job/141295621958) on Ubuntu 24.04 with runc and Node 26.13.1. Ranges are the minimum and maximum sample, not the variation across CI runs. Ceilings allow for runner and Docker scheduling variation. The benchmark fails at or above the ceiling.
 
-| Metric | Spike baseline | Fails above |
-|---|---|---|
-| `dispatch` inside the kernel, `kv` read, median | not measured | 1 ms |
-| Capability call from a container app, median | 0.3 ms | 5 ms |
-| Capability call from an isolate app, median | 0.2 ms | 5 ms |
-| Container cold start, median | 119.9 ms | 1000 ms |
-| Isolate cold start in a running workspace process, median | 2.7 ms | 100 ms |
-| Kernel health call while a guest misbehaves, 95th percentile | not measured | 50 ms |
-| `select 1` through the `sqlite` capability, median | 0.2 to 0.3 ms with the query on the main thread of the kernel, `dbCallMs` in `spikes/runtime/results/bench-both.json` | 5 ms |
-
-Report every number with its unit, the run count, the range, and what bounds it, as the `benchmark-checklist` skill asks.
+| Metric | CI result | Samples | Range | Timed work | Ceiling |
+|---|---:|---:|---:|---|---:|
+| Kernel `dispatch` for a `kv` read, median, container / isolate | 0.082 / 0.085 ms | 5,000 each | 0.074–10.486 / 0.074–17.405 ms | In-process lookup, authorization, and audit transaction. No guest channel. | 0.25 ms |
+| Container capability call, median | 0.721 ms | 500 | 0.460–3.792 ms | An invocation and one audited `kv` read over the container stdio channel. | 2 ms |
+| Isolate capability call, median | 1.751 ms | 500 | 1.437–5.136 ms | An invocation and one audited `kv` read through the workerd supervisor and relay. | 4 ms |
+| Container cold start, median | 156.130 ms | 10 | 144.697–176.375 ms | Docker container start, guest load, and first successful ping. Images are already built. | 500 ms |
+| Isolate cold start in a running workspace, median | 9.771 ms | 20 | 9.343–10.668 ms | Worker load and first successful ping. The workspace boundary and workerd process are already running. | 30 ms |
+| Kernel health under guest load, highest workload p95 | 2.165 ms | 40 per workload | 0.291–2.586 ms | Loopback `/health` with a busy loop, memory balloon, or call flood in either runtime, plus a container output flood. The highest p95 was for the container call flood. | 10 ms |
+| `SELECT 1` through the `sqlite` capability, median, container / isolate | 1.120 / 2.127 ms | 500 each | 0.845–4.501 / 1.840–5.615 ms | Guest channel, SQLite worker round trip, and audited result. | 4 ms |
 
 ## Prototype evidence
 
