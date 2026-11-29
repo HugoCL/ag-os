@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { SourceReference } from "@ag-os/agent";
 import type { Identity, OrgId, UserId, Workspace, WorkspaceId } from "@ag-os/protocol";
 import { transaction } from "./migrations.ts";
 
@@ -12,6 +13,7 @@ export type ChatSummary = {
   workspaceId: WorkspaceId;
   ownerId: UserId;
   title: string;
+  externallySourced: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -24,9 +26,12 @@ export type ChatTurn = {
   state: TurnState;
   userMessage: string;
   assistantMessage: string | null;
+  sourceIds: string[];
   createdAt: number;
   updatedAt: number;
 };
+
+type SourceRecord = SourceReference & { sourceId: string; sourceKey: string; excerpt: string };
 
 export type ChatDetail = {
   chat: ChatSummary;
@@ -40,7 +45,7 @@ export type ModelHistoryMessage = {
 
 export type BeginTurnResult =
   | { status: "started"; chat: ChatSummary; turn: ChatTurn; history: ModelHistoryMessage[] }
-  | { status: "duplicate"; turn: ChatTurn }
+  | { status: "duplicate"; chat: ChatSummary; turn: ChatTurn }
   | { status: "in_flight" }
   | { status: "not_found" };
 
@@ -57,6 +62,7 @@ function toSummary(row: Record<string, unknown>): ChatSummary {
     workspaceId: row.workspaceId as WorkspaceId,
     ownerId: row.ownerId as UserId,
     title: row.title as string,
+    externallySourced: row.externallySourced === 1,
     createdAt: Number(row.createdAt),
     updatedAt: Number(row.updatedAt),
   };
@@ -71,6 +77,7 @@ function toTurn(row: Record<string, unknown>): ChatTurn {
     state: row.state as TurnState,
     userMessage: row.userMessage as string,
     assistantMessage: (row.assistantMessage as string | null) ?? null,
+    sourceIds: row.sourceIds ? JSON.parse(row.sourceIds as string) : [],
     createdAt: Number(row.createdAt),
     updatedAt: Number(row.updatedAt),
   };
@@ -89,8 +96,8 @@ function autoTitle(prompt: string): string {
   return clean.length <= AUTO_TITLE_LENGTH ? clean : `${clean.slice(0, AUTO_TITLE_LENGTH - 1).trimEnd()}…`;
 }
 
-const CHAT_SELECT = `id, org_id AS orgId, workspace_id AS workspaceId, owner_id AS ownerId, title, created_at AS createdAt, updated_at AS updatedAt`;
-const TURN_SELECT = `id, chat_id AS chatId, sequence, request_id AS requestId, state, user_message AS userMessage, assistant_message AS assistantMessage, created_at AS createdAt, updated_at AS updatedAt`;
+const CHAT_SELECT = `id, org_id AS orgId, workspace_id AS workspaceId, owner_id AS ownerId, title, externally_sourced AS externallySourced, created_at AS createdAt, updated_at AS updatedAt`;
+const TURN_SELECT = `id, chat_id AS chatId, sequence, request_id AS requestId, state, user_message AS userMessage, assistant_message AS assistantMessage, source_ids AS sourceIds, created_at AS createdAt, updated_at AS updatedAt`;
 
 export class ChatStore {
   #db: DatabaseSync;
@@ -101,7 +108,7 @@ export class ChatStore {
     this.#createWorkspace = createWorkspace;
   }
 
-  #ownedWorkspace(user: Identity, workspaceId: string): boolean {
+  ownsWorkspace(user: Identity, workspaceId: string): boolean {
     return (
       this.#db
         .prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ? AND owner_id = ?")
@@ -132,7 +139,7 @@ export class ChatStore {
     if (!title) return undefined;
     const workspaceId = input.workspaceId ?? this.ensureWorkspace(user).id;
     return transaction(this.#db, () => {
-      if (!this.#ownedWorkspace(user, workspaceId)) return undefined;
+      if (!this.ownsWorkspace(user, workspaceId)) return undefined;
       const now = Date.now();
       const id = randomUUID();
       this.#db
@@ -147,6 +154,7 @@ export class ChatStore {
         workspaceId: workspaceId as WorkspaceId,
         ownerId: user.id,
         title,
+        externallySourced: false,
         createdAt: now,
         updatedAt: now,
       };
@@ -155,7 +163,7 @@ export class ChatStore {
 
   listChats(user: Identity, workspaceId?: string): ChatSummary[] | undefined {
     if (workspaceId !== undefined) {
-      if (!this.#ownedWorkspace(user, workspaceId)) return undefined;
+      if (!this.ownsWorkspace(user, workspaceId)) return undefined;
       return this.#db
         .prepare(
           `SELECT ${CHAT_SELECT} FROM chat
@@ -175,16 +183,72 @@ export class ChatStore {
       .map(toSummary);
   }
 
-  getChat(user: Identity, chatId: string): ChatDetail | undefined {
+  getChatSummary(user: Identity, chatId: string): ChatSummary | undefined {
     const row = this.#db
       .prepare(`SELECT ${CHAT_SELECT} FROM chat WHERE org_id = ? AND owner_id = ? AND id = ?`)
       .get(user.orgId, user.id, chatId);
-    if (!row) return undefined;
+    return row ? toSummary(row) : undefined;
+  }
+
+  getChat(user: Identity, chatId: string): ChatDetail | undefined {
+    const chat = this.getChatSummary(user, chatId);
+    if (!chat) return undefined;
     const turns = this.#db
       .prepare(`SELECT ${TURN_SELECT} FROM chat_turn WHERE org_id = ? AND chat_id = ? ORDER BY sequence ASC`)
       .all(user.orgId, chatId)
       .map(toTurn);
-    return { chat: toSummary(row), turns };
+    return { chat, turns };
+  }
+
+  canReadSource(user: Identity, chatId: string, turnId: string, sourceId: string) {
+    const turn = this.#db
+      .prepare(
+        `SELECT turn.source_ids AS sourceIds FROM chat_turn turn
+         JOIN chat ON chat.org_id = turn.org_id AND chat.id = turn.chat_id
+         WHERE chat.org_id = ? AND chat.owner_id = ? AND chat.id = ? AND turn.id = ? AND turn.state = 'streaming'`,
+      )
+      .get(user.orgId, user.id, chatId, turnId);
+    return !!turn?.sourceIds && (JSON.parse(turn.sourceIds as string) as string[]).includes(sourceId);
+  }
+
+  recordSource(user: Identity, chatId: string, turnId: string, result: Omit<SourceRecord, "id">) {
+    return transaction(this.#db, () => {
+      if (!this.canReadSource(user, chatId, turnId, result.sourceId)) return undefined;
+      const id = randomUUID();
+      this.#db
+        .prepare(
+          `INSERT INTO chat_source_result (org_id, id, turn_id, source_id, source_key, label, excerpt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(user.orgId, id, turnId, result.sourceId, result.sourceKey, result.label, result.excerpt);
+      this.#db.prepare("UPDATE chat SET externally_sourced = 1 WHERE org_id = ? AND id = ?").run(user.orgId, chatId);
+      return { id, label: result.label };
+    });
+  }
+
+  sourceReferences(user: Identity, chatId: string): (Omit<SourceRecord, "excerpt"> & { turnId: string })[] {
+    return this.#db
+      .prepare(
+        `SELECT source.id, source.source_id AS sourceId, source.source_key AS sourceKey, source.label, source.turn_id AS turnId
+       FROM chat_source_result source
+       JOIN chat_turn turn ON turn.org_id = source.org_id AND turn.id = source.turn_id
+       JOIN chat ON chat.org_id = turn.org_id AND chat.id = turn.chat_id
+       WHERE chat.org_id = ? AND chat.owner_id = ? AND chat.id = ? ORDER BY source.source_id`,
+      )
+      .all(user.orgId, user.id, chatId) as (Omit<SourceRecord, "excerpt"> & { turnId: string })[];
+  }
+
+  sourceExcerpt(user: Identity, id: string): (SourceRecord & { workspaceId: string }) | undefined {
+    return this.#db
+      .prepare(
+        `SELECT source.id, source.source_id AS sourceId, source.source_key AS sourceKey, source.label,
+              source.excerpt, chat.workspace_id AS workspaceId
+       FROM chat_source_result source
+       JOIN chat_turn turn ON turn.org_id = source.org_id AND turn.id = source.turn_id
+       JOIN chat ON chat.org_id = turn.org_id AND chat.id = turn.chat_id
+       WHERE chat.org_id = ? AND chat.owner_id = ? AND source.id = ?`,
+      )
+      .get(user.orgId, user.id, id) as (SourceRecord & { workspaceId: string }) | undefined;
   }
 
   renameChat(user: Identity, chatId: string, rawTitle: string): ChatSummary | undefined {
@@ -221,17 +285,21 @@ export class ChatStore {
     });
   }
 
-  beginTurn(user: Identity, chatId: string, requestId: string, prompt: string): BeginTurnResult {
+  beginTurn(
+    user: Identity,
+    chatId: string,
+    requestId: string,
+    prompt: string,
+    sourceIds: string[] = [],
+  ): BeginTurnResult {
     return transaction(this.#db, () => {
-      const chatRow = this.#db
-        .prepare(`SELECT ${CHAT_SELECT} FROM chat WHERE org_id = ? AND owner_id = ? AND id = ?`)
-        .get(user.orgId, user.id, chatId);
-      if (!chatRow) return { status: "not_found" };
+      const chat = this.getChatSummary(user, chatId);
+      if (!chat || !this.ownsWorkspace(user, chat.workspaceId)) return { status: "not_found" };
 
       const existing = this.#db
         .prepare(`SELECT ${TURN_SELECT} FROM chat_turn WHERE org_id = ? AND chat_id = ? AND request_id = ?`)
         .get(user.orgId, chatId, requestId);
-      if (existing) return { status: "duplicate", turn: toTurn(existing) };
+      if (existing) return { status: "duplicate", chat, turn: toTurn(existing) };
 
       const streaming = this.#db
         .prepare("SELECT 1 FROM chat_turn WHERE org_id = ? AND chat_id = ? AND state = 'streaming'")
@@ -268,12 +336,21 @@ export class ChatStore {
       this.#db
         .prepare(
           `INSERT INTO chat_turn
-             (org_id, chat_id, sequence, id, request_id, state, user_message, assistant_message, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'streaming', ?, NULL, ?, ?)`,
+             (org_id, chat_id, sequence, id, request_id, state, user_message, assistant_message, created_at, updated_at, source_ids)
+           VALUES (?, ?, ?, ?, ?, 'streaming', ?, NULL, ?, ?, ?)`,
         )
-        .run(user.orgId, chatId, sequence, id, requestId, prompt, now, now);
+        .run(
+          user.orgId,
+          chatId,
+          sequence,
+          id,
+          requestId,
+          prompt,
+          now,
+          now,
+          sourceIds.length ? JSON.stringify(sourceIds) : null,
+        );
 
-      const chat = toSummary(chatRow);
       const nextTitle = chat.title === DEFAULT_CHAT_TITLE ? autoTitle(prompt) : chat.title;
       this.#db
         .prepare("UPDATE chat SET title = ?, updated_at = ? WHERE org_id = ? AND id = ?")
@@ -290,6 +367,7 @@ export class ChatStore {
           state: "streaming",
           userMessage: prompt,
           assistantMessage: null,
+          sourceIds,
           createdAt: now,
           updatedAt: now,
         },

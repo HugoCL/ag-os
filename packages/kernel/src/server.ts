@@ -35,6 +35,7 @@ import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import type { AppGrant } from "./app-access.ts";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
+import { createChatSources, type sourcePolicy } from "./chat-sources.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -309,10 +310,16 @@ export async function startOrganization(
     identity: ReturnType<typeof identityConfig>;
     apps?: AppGatewayConfig | undefined;
     model?: ReturnType<typeof modelConfig>;
+    sources?: ReturnType<typeof sourcePolicy>;
   },
 ) {
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
-  const shell = createShell(options.identity.redirect.origin, store.chats, options.model && createReply(options.model));
+  const shell = createShell(
+    options.identity.redirect.origin,
+    store.chats,
+    options.model && createReply(options.model),
+    createChatSources(store.chats, options.sources),
+  );
   const appServer = createServer();
   async function close() {
     if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));

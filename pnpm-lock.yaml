@@ -95,6 +95,9 @@ importers:
       '@ag-os/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@ai-sdk/mcp':
+        specifier: 2.0.105
+        version: 2.0.105(zod@4.1.13)
       capnweb:
         specifier: 0.13.1
         version: 0.13.1
@@ -150,6 +153,12 @@ packages:
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
+  '@ai-sdk/mcp@2.0.105':
+    resolution: {integrity: sha512-X9jQeoFcw2v1vFieCgmyWi+GwzMoVQ1bQ7eG2LZiVRVJ77TwJ3n5K3aXP1yvZYSbko9v8GbHvA4T1ZPzJDM16A==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
   '@ai-sdk/mcp@2.0.106':
     resolution: {integrity: sha512-/3ZwWBdLPqWAhAZPAL4h82+mYlOG+ryR7BI74t7t13ndyKIySVEbjltO3/SP4lEwUhkDlZhzz1yy6TP4ZnySRw==}
     engines: {node: '>=22'}
@@ -164,6 +173,12 @@ packages:
 
   '@ai-sdk/provider-utils@5.0.83':
     resolution: {integrity: sha512-5lInsmNnh64eKi2L3fQjPy5VnV2y69lwyGnZ3vfz82Tlkgy8pWsvYueUrSJGxi8gXOM67jB9tN7LtDjjEFsNLQ==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
+  '@ai-sdk/provider-utils@5.0.84':
+    resolution: {integrity: sha512-nj6xEZM7I1XdfRcMUPTKhYuZEGH8CVpzp9/dbBDtcsVFEF+qM+J4RoauGSQ9+1cARFunMtrZ0/4bMNsUBl55tA==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -880,6 +895,14 @@ snapshots:
       '@vercel/oidc': 3.2.0
       zod: 4.1.13
 
+  '@ai-sdk/mcp@2.0.105(zod@4.1.13)':
+    dependencies:
+      '@ai-sdk/provider': 4.0.39
+      '@ai-sdk/provider-utils': 5.0.84(zod@4.1.13)
+      cross-spawn: 7.0.6
+      pkce-challenge: 5.0.2
+      zod: 4.1.13
+
   '@ai-sdk/mcp@2.0.106(zod@4.1.13)':
     dependencies:
       '@ai-sdk/provider': 4.0.39
@@ -895,6 +918,14 @@ snapshots:
       zod: 4.1.13
 
   '@ai-sdk/provider-utils@5.0.83(zod@4.1.13)':
+    dependencies:
+      '@ai-sdk/provider': 4.0.39
+      '@standard-schema/spec': 1.1.0
+      '@workflow/serde': 4.1.0
+      eventsource-parser: 3.1.1
+      zod: 4.1.13
+
+  '@ai-sdk/provider-utils@5.0.84(zod@4.1.13)':
     dependencies:
       '@ai-sdk/provider': 4.0.39
       '@standard-schema/spec': 1.1.0

@@ -4,6 +4,7 @@ import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Message, MessageContent } from "./message";
+import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
 import { UiSurfacePart } from "./ui-surface-part";
 import "virtual:ag-os-theme.css";
@@ -29,7 +30,11 @@ type ChatTurn = {
   state: TurnState;
   userMessage: string;
   assistantMessage: string | null;
+  sourceIds: string[];
+  references?: SourceLabel[];
 };
+
+type ShellMessage = UIMessage<unknown, { sources: SourceParts }>;
 
 const turnStateLabel: Record<Exclude<TurnState, "completed">, string> = {
   streaming: "En curso",
@@ -43,8 +48,8 @@ function chatIdFromPath(pathname: string): string | null {
   return match?.[1] ?? null;
 }
 
-function turnsToMessages(turns: ChatTurn[]): { messages: UIMessage[]; states: Record<string, TurnState> } {
-  const messages: UIMessage[] = [];
+function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states: Record<string, TurnState> } {
+  const messages: ShellMessage[] = [];
   const states: Record<string, TurnState> = {};
   for (const turn of turns) {
     messages.push({
@@ -53,11 +58,16 @@ function turnsToMessages(turns: ChatTurn[]): { messages: UIMessage[]; states: Re
       parts: [{ type: "text", text: turn.userMessage }],
     });
     const assistantId = `${turn.id}-assistant`;
-    if (turn.assistantMessage !== null || turn.state !== "completed") {
+    if (turn.assistantMessage !== null || turn.state !== "completed" || turn.references?.length) {
       messages.push({
         id: assistantId,
         role: "assistant",
-        parts: [{ type: "text", text: turn.assistantMessage ?? "" }],
+        parts: [
+          { type: "text", text: turn.assistantMessage ?? "" },
+          ...(turn.references?.length
+            ? [{ type: "data-sources" as const, data: { references: turn.references, failures: [] } }]
+            : []),
+        ],
       });
       if (turn.state !== "completed") states[assistantId] = turn.state;
     }
@@ -81,6 +91,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const [loadState, setLoadState] = useState<"ready" | "loading" | "denied" | "error">(chatId ? "loading" : "ready");
   const [turnStates, setTurnStates] = useState<Record<string, TurnState>>({});
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
+  const [selectedSources, setSelectedSources] = useState<string[]>([]);
 
   const activeChatIdRef = useRef<string | null>(chatId);
   const createdChatIdRef = useRef<string | null>(null);
@@ -89,16 +100,16 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
 
   const transport = useMemo(
     () =>
-      new DefaultChatTransport({
+      new DefaultChatTransport<ShellMessage>({
         api: "/shell/api/chats",
-        prepareSendMessagesRequest({ messages }) {
+        prepareSendMessagesRequest({ messages, body }) {
           const targetId = activeChatIdRef.current;
           const user = messages.findLast((message) => message.role === "user");
           const prompt = user?.parts.map((part) => (part.type === "text" ? part.text : "")).join("") ?? "";
           const requestId = pendingRequestIdRef.current || crypto.randomUUID();
           return {
             api: `/shell/api/chats/${targetId}/messages`,
-            body: { prompt, requestId },
+            body: { prompt, requestId, sourceIds: body?.sourceIds },
           };
         },
       }),
@@ -128,7 +139,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     }
   }, []);
 
-  const { messages, setMessages, status, sendMessage, stop } = useChat({
+  const { messages, setMessages, status, sendMessage, stop } = useChat<ShellMessage>({
     transport,
     onFinish({ isAbort, isDisconnect, isError }) {
       const incomplete = isAbort || isDisconnect || isError;
@@ -207,7 +218,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     (lastTurn.state === "cancelled" || lastTurn.state === "failed" || lastTurn.state === "interrupted");
   const canRetry = !busy && (status === "error" || notice === "Respuesta detenida." || lastFailedOrStopped);
 
-  async function submitPrompt(text: string) {
+  async function submitPrompt(text: string, sourceIds = selectedSources) {
     const prompt = text.trim();
     if (busy || !prompt) return;
     let targetId = activeChatIdRef.current;
@@ -234,7 +245,8 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     }
     pendingRequestIdRef.current = crypto.randomUUID();
     setNotice("Generando respuesta…");
-    void sendMessage({ text: prompt });
+    setSelectedSources([]);
+    void sendMessage({ text: prompt }, { body: { sourceIds } });
   }
 
   function send(event: FormEvent<HTMLFormElement>) {
@@ -254,7 +266,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
         .join("") ??
       "";
     if (!prompt.trim()) return;
-    void submitPrompt(prompt);
+    void submitPrompt(prompt, selectedSources.length ? selectedSources : (lastTurn?.sourceIds ?? []));
   }
 
   if (loadState === "loading") {
@@ -323,9 +335,11 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
                     {text || (state && state !== "completed" ? "Sin respuesta completa." : "")}
                   </MessageContent>
                   {message.role === "assistant" &&
-                    message.parts.map((part) =>
-                      part.type === "tool-displayUi" ? <UiSurfacePart key={part.toolCallId} part={part} /> : null,
-                    )}
+                    message.parts.map((part) => {
+                      if (part.type === "tool-displayUi") return <UiSurfacePart key={part.toolCallId} part={part} />;
+                      if (part.type === "data-sources") return <SourceCitations key="sources" {...part.data} />;
+                      return null;
+                    })}
                 </Message>
               );
             })}
@@ -350,6 +364,13 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
         />
         <div className="composer-actions">
           <output>{notice}</output>
+          <SourcePicker
+            chatId={chatId}
+            workspaceId={workspaceId}
+            selected={selectedSources}
+            onSelect={setSelectedSources}
+            disabled={busy}
+          />
           {canRetry && (
             <button type="button" onClick={retry}>
               Reintentar
