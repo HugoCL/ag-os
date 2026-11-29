@@ -20,6 +20,7 @@ function fixture(t: TestContext, origin: string) {
   const org = store.createOrg();
   const value = store.identity.signIn(org, OLD, "owner", "owner@example.test", "member", Date.now() + 3_600_000);
   const owner = store.identity.authenticate(org, OLD, "session", value);
+  assert.ok(owner);
   const place = store.createWorkspace(owner, "Taller");
   const bundle = store.uploadBundle(owner, "main.js", [
     { path: "main.js", bytes: Buffer.from("export default class {}") },
