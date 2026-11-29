@@ -109,12 +109,23 @@ async function handleInit(message) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   // Forward workerd stdout and stderr to relay stderr so workerd never corrupts the JSON-line stdout channel.
+  let workerdOom = false;
+  let stderrTail = "";
+  const checkOom = (chunk) => {
+    if (workerdOom) return;
+    const text = stderrTail + chunk.toString("utf8");
+    if (/out of memory|allocation failed|heap limit/i.test(text)) workerdOom = true;
+    stderrTail = text.slice(-128);
+  };
+  workerd.stdout.on("data", checkOom);
+  workerd.stderr.on("data", checkOom);
   workerd.stdout.pipe(process.stderr);
   workerd.stderr.pipe(process.stderr);
   workerd.on("exit", (code, signal) => {
     workerdExited = true;
     send({ type: "exited", code, signal });
-    process.exit(signal === "SIGKILL" || code === 137 || code === 134 ? 137 : (code ?? 1));
+    const oom = workerdOom || signal === "SIGKILL" || signal === "SIGABRT" || code === 137 || code === 134;
+    process.exit(oom ? 137 : (code ?? 1));
   });
   for (;;) {
     const res = await askSupervisor("GET", "/ping");
