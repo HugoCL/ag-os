@@ -322,12 +322,16 @@ export async function startOrganization(
     const org = store.localOrg();
     maintain(org);
     const controlOrigin = options.identity.redirect.origin;
-    if (options.apps?.routes.has(controlOrigin)) throw new Error("Una app no puede usar el origen de control.");
+    const controlHost = new URL(controlOrigin).hostname;
+    if ([...(options.apps?.routes.keys() ?? [])].some((origin) => new URL(origin).hostname === controlHost)) {
+      throw new Error("Una app no puede usar el host de control.");
+    }
     store.appAccess.publish(org, options.apps?.routes ?? new Map());
     const gateway =
       options.apps &&
       createAppGateway({ access: store.appAccess, config: options.apps, controlOrigin, run: appRunner(kernel) });
     const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
+    store.appAccess.trustIssuer(org, oidc.issuer);
     server.on("request", (request, response) => {
       void shell.handle(request, response, oidc).catch(() => {
         if (!response.headersSent) response.writeHead(500);

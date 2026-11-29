@@ -191,6 +191,7 @@ async function setup(t: TestContext) {
     ids.push(created.id);
   }
   await server.close();
+  await assert.rejects(start(`http://127.0.0.1:${appPort + 1}=${ids[0]}`), /host de control/);
   server = await start(`${NOTES}=${ids[0]},${OTHER}=${ids[1]}`);
   assert.ok(server.appAddress);
   return {
