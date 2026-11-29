@@ -619,6 +619,9 @@ export class Store {
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {
+          if (!parseJsonValue([{ args: parsed }]).ok) {
+            return this.#recordCall(org, processId, binding, method, refuse("invalid_arguments"));
+          }
           const count = this.#db
             .prepare("SELECT count(*) AS count FROM action WHERE org_id = ? AND grant_id = ? AND state = 'proposed'")
             .get(org, grantId)?.count;

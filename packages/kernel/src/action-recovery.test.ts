@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { promisify } from "node:util";
+import { frameFrom, type JsonValue, MAX_JSON_DEPTH } from "@ag-os/protocol";
 import { startLocalOwner } from "./server.ts";
 import { SqlPool } from "./sqlite.ts";
 import { Store } from "./store.ts";
@@ -215,6 +216,28 @@ test("KV approval rolls back the effect when its outcome cannot commit", async (
       AND json_extract(detail, '$.actionId') = ? AND json_extract(detail, '$.status') = 'done'`)
     .get(id);
   assert.equal(outcome, undefined);
+});
+
+test("proposed KV arguments fit in the CLI action list", async (t) => {
+  const { dir, store, org, guest } = await fixture(t, "kv");
+  let boundary: JsonValue = 0;
+  for (let i = 0; i < MAX_JSON_DEPTH - 3; i++) boundary = [boundary];
+  const put = (value: JsonValue) => {
+    const frame = frameFrom({ type: "call", id: 1, binding: "WRITE", method: "put", args: ["key", value] });
+    assert.equal(frame.type, "call");
+    return store.dispatch(org, guest.id, frame.binding, frame.method, frame.args);
+  };
+  const tooDeep = await put([boundary]);
+  const accepted = await put(boundary);
+  assert.equal(accepted.status, "pending");
+  await store.close();
+  const cli = await restart(t, dir);
+  const { value } = await cli("list");
+  assert.equal(tooDeep.status, "error");
+  assert.equal(tooDeep.code, "invalid_arguments");
+  assert.equal(value.length, 2);
+  assert.equal(value[1].id, accepted.actionId);
+  assert.deepEqual(value[1].args, ["key", boundary]);
 });
 
 for (const code of ["sql_timeout", "sql_worker"]) {
