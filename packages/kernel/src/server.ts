@@ -11,6 +11,7 @@ import {
   LOCAL_AUTH_PROOF,
   LOCAL_AUTH_SERVER_NONCE,
   LOCAL_CHALLENGE_PATH,
+  LOCAL_HEALTH_PATH,
   LOCAL_HOST,
   LOCAL_RPC_PATH,
   localOwnerProof,
@@ -22,9 +23,9 @@ import {
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import type { Scope } from "./identity-store.ts";
-import { Kernel } from "./kernel.ts";
+import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
-import { Store } from "./store.ts";
+import { Store, type StoreOptions } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
 const CHALLENGE_TTL_MS = 10_000;
@@ -77,8 +78,8 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   listWorkspaces() {
     return this.#store.listWorkspaces(this.#scope());
   }
-  uploadBundle(entry: unknown, files: unknown) {
-    return this.#store.uploadBundle(this.#scope(), entry, files);
+  uploadBundle(entry: unknown, files: unknown, workspaceId?: unknown) {
+    return this.#store.uploadBundle(this.#scope(), entry, files, workspaceId);
   }
   createApp(name: unknown, workspaceId: unknown, bundleId: unknown, runtime: unknown) {
     return this.#store.createApp(this.#scope(), name, workspaceId, bundleId, runtime);
@@ -138,6 +139,8 @@ type ServerOptions = {
   dir: string;
   port: number;
   drivers?: { container?: () => RuntimeDriver };
+  storeOptions?: StoreOptions;
+  kernelOptions?: KernelOptions;
 };
 
 function createControl(options: ServerOptions) {
@@ -150,12 +153,12 @@ function createControl(options: ServerOptions) {
   const lock = lockState(options.dir);
   let store: Store;
   try {
-    store = new Store(join(options.dir, "control.sqlite"));
+    store = new Store(join(options.dir, "control.sqlite"), options.storeOptions);
   } catch (error) {
     lock.close();
     throw error;
   }
-  const kernel = new Kernel(store, options.drivers ?? {});
+  const kernel = new Kernel(store, options.drivers ?? {}, options.kernelOptions);
   const server = createServer();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
   async function close() {
@@ -271,7 +274,7 @@ export async function startLocalOwner(options: ServerOptions & { devLocalOwner: 
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
     const challenges = new Map<string, { serverNonce: string; expires: number }>();
     server.on("request", (request, response) => {
-      if (request.method === "GET" && request.url === "/health") return response.writeHead(204).end();
+      if (request.method === "GET" && request.url === LOCAL_HEALTH_PATH) return response.writeHead(204).end();
       if (request.method !== "GET" || request.url !== LOCAL_CHALLENGE_PATH) return response.writeHead(404).end();
       if (request.headers.origin !== allowedOrigin) return response.writeHead(403).end();
       const clientNonce = request.headers[LOCAL_AUTH_NONCE];

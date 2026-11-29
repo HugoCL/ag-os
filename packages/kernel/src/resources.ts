@@ -12,12 +12,13 @@ export const KV_LIST_PAGE_BYTES = 256 * 1024;
 export type ResourceRef = { org: OrgId; id: string };
 
 type ControlMethod = {
+  addsData?: boolean;
   args(args: JsonValue[]): boolean;
   result(value: JsonValue): boolean;
   run(db: DatabaseSync, resource: ResourceRef, args: JsonValue[]): JsonValue;
 };
 
-type AppMethod = { sql: SqlMode; args(args: JsonValue[]): boolean };
+type AppMethod = { addsData?: boolean; sql: SqlMode; args(args: JsonValue[]): boolean };
 export type ResourceMethod = ControlMethod | AppMethod;
 export type ResourceType = { methods: Readonly<Record<string, ResourceMethod>> };
 
@@ -37,6 +38,7 @@ const kv: ResourceType = {
       },
     },
     put: {
+      addsData: true,
       args: (args) => args.length === 2 && isKey(args[0]) && args[1] !== undefined,
       result: (value) => value === null,
       run(db, resource, [key, value]) {
@@ -110,7 +112,7 @@ const sqlArgs = (args: JsonValue[]) =>
 const sqlite: ResourceType = {
   methods: {
     query: { sql: "query", args: sqlArgs },
-    exec: { sql: "exec", args: sqlArgs },
+    exec: { addsData: true, sql: "exec", args: sqlArgs },
   },
 };
 

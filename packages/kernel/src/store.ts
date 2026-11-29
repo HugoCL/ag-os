@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
@@ -10,17 +11,26 @@ import type {
   CallResult,
   Grant,
   GrantId,
+  HostLimits,
   JsonValue,
   OrgId,
   ProcessBundle,
   ProcessId,
   ProcessInfo,
+  ProcessRecord,
   Resource,
   ResourceId,
   Workspace,
   WorkspaceId,
 } from "@ag-os/protocol";
-import { canonicalBundle, GuestError, parseJsonValue, StoreInputError, sha256 } from "@ag-os/protocol";
+import {
+  canonicalBundle,
+  DEFAULT_HOST_LIMITS,
+  GuestError,
+  parseJsonValue,
+  StoreInputError,
+  sha256,
+} from "@ag-os/protocol";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { type ResourceMethod, resourceType } from "./resources.ts";
@@ -37,6 +47,7 @@ const REFUSALS = {
   unknown_method: "El tipo de recurso no tiene ese método.",
   method_not_granted: "La grant no permite ese método.",
   invalid_arguments: "Argumentos no válidos.",
+  disk_full: "Espacio libre insuficiente en el volumen de datos.",
   internal: "Error interno del kernel.",
 } as const;
 
@@ -55,13 +66,31 @@ function nameFrom(value: unknown): string {
   return value;
 }
 
+export type StoreOptions = {
+  limits?: Partial<HostLimits>;
+  freeDiskFraction?: () => number;
+};
+
+function diskFreeAt(path: string): () => number {
+  if (path === ":memory:") return () => 1;
+  const dir = dirname(path);
+  return () => {
+    const fs = statfsSync(dir);
+    return fs.blocks > 0 ? fs.bavail / fs.blocks : 0;
+  };
+}
+
 export class Store {
   #db: DatabaseSync;
+  #limits: HostLimits;
+  #freeDiskFraction: () => number;
   #sql = new SqlPool();
   #appState: string;
   readonly identity: IdentityStore;
 
-  constructor(path: string) {
+  constructor(path: string, options: StoreOptions = {}) {
+    this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
+    this.#freeDiskFraction = options.freeDiskFraction ?? diskFreeAt(path);
     this.#appState = join(dirname(path), "app-state");
     this.#db = new DatabaseSync(path);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
@@ -118,10 +147,50 @@ export class Store {
       .map((row) => ({ ...row }) as Workspace);
   }
 
-  uploadBundle(scope: Scope, entry: unknown, files: unknown): { id: BundleId } {
+  uploadBundle(scope: Scope, entry: unknown, files: unknown, workspaceId?: unknown): { id: BundleId } {
     const { org, actor } = scopeOf(scope);
     const bundle = canonicalBundle(entry, files);
     return transaction(this.#db, () => {
+      if (
+        workspaceId !== undefined &&
+        (typeof workspaceId !== "string" ||
+          !this.#db
+            .prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ? AND owner_id IS ?")
+            .get(org, workspaceId, actor))
+      ) {
+        throw new StoreInputError("Workspace no disponible.");
+      }
+      if (this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) {
+        throw new StoreInputError("Espacio libre insuficiente en el volumen de datos.");
+      }
+      if (typeof workspaceId === "string") {
+        const existingHashes = new Set(
+          this.#db
+            .prepare(
+              `SELECT DISTINCT bf.blob_hash AS hash, length(bl.bytes) AS size
+              FROM workspace_bundle wb
+              JOIN bundle_file bf ON bf.org_id = wb.org_id AND bf.bundle_id = wb.bundle_id
+              JOIN blob bl ON bl.org_id = bf.org_id AND bl.hash = bf.blob_hash
+              WHERE wb.org_id = ? AND wb.workspace_id = ?`,
+            )
+            .all(org, workspaceId)
+            .map((row) => [row.hash as string, Number(row.size)] as const),
+        );
+        let total = 0;
+        const seen = new Set<string>();
+        for (const [hash, size] of existingHashes) {
+          seen.add(hash);
+          total += size;
+        }
+        for (const file of bundle.files) {
+          if (seen.has(file.hash)) continue;
+          seen.add(file.hash);
+          total += file.bytes.byteLength;
+        }
+        if (total > this.#limits.workspaceBundleBytes) {
+          throw new StoreInputError("Límite de almacenamiento de bundles del workspace alcanzado.");
+        }
+      }
       const insert = this.#db
         .prepare(
           "INSERT INTO bundle (org_id, id, manifest, local_owner) VALUES (?, ?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING",
@@ -138,6 +207,13 @@ export class Store {
           insertBlob.run(org, file.hash, file.bytes);
           insertFile.run(org, bundle.id, file.path, file.hash);
         }
+      }
+      if (typeof workspaceId === "string") {
+        this.#db
+          .prepare(
+            "INSERT INTO workspace_bundle (org_id, workspace_id, bundle_id) VALUES (?, ?, ?) ON CONFLICT (org_id, workspace_id, bundle_id) DO NOTHING",
+          )
+          .run(org, workspaceId, bundle.id);
       }
       if (actor !== null) {
         this.#db
@@ -314,11 +390,29 @@ export class Store {
       const app =
         typeof appId === "string"
           ? this.#db
-              .prepare(`SELECT a.bundle_id, a.runtime FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+              .prepare(`SELECT a.workspace_id, a.bundle_id, a.runtime FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
             WHERE a.org_id = ? AND a.id = ? AND w.owner_id IS ?`)
               .get(org, appId, actor)
           : undefined;
       if (!app) throw new StoreInputError("App no disponible.");
+      const workspaceRunning = Number(
+        this.#db
+          .prepare(
+            `SELECT count(*) AS count FROM process p
+            JOIN app a ON a.org_id = p.org_id AND a.id = p.app_id
+            WHERE p.org_id = ? AND a.workspace_id = ? AND p.state = 'running'`,
+          )
+          .get(org, app.workspace_id as string)?.count ?? 0,
+      );
+      if (workspaceRunning >= this.#limits.workspaceProcesses) {
+        throw new StoreInputError("Límite de procesos del workspace alcanzado.");
+      }
+      const hostRunning = Number(
+        this.#db.prepare("SELECT count(*) AS count FROM process WHERE state = 'running'").get()?.count ?? 0,
+      );
+      if (hostRunning >= this.#limits.hostProcesses) {
+        throw new StoreInputError("Límite de procesos del host alcanzado.");
+      }
       const bundleId = app.bundle_id as BundleId;
       const manifest = this.#db.prepare("SELECT manifest FROM bundle WHERE org_id = ? AND id = ?").get(org, bundleId);
       const files = new Map(
@@ -350,12 +444,40 @@ export class Store {
     const { org, actor } = scopeOf(scope);
     transaction(this.#db, () => {
       const ended = this.#db
-        .prepare("UPDATE process SET state = 'stopped' WHERE org_id = ? AND id = ? AND state = 'running'")
-        .run(org, processId);
+        .prepare(
+          "UPDATE process SET state = 'stopped', exit_reason = ? WHERE org_id = ? AND id = ? AND state = 'running'",
+        )
+        .run(reason, org, processId);
       if (ended.changes > 0) this.#appendAudit(org, "process.stop", processId, { reason }, actor ?? undefined);
     });
   }
 
+  reconcileRunningProcesses(reason = "kernel_restarted"): number {
+    return transaction(this.#db, () => {
+      const stale = this.#db.prepare("SELECT org_id, id FROM process WHERE state = 'running'").all() as {
+        org_id: OrgId;
+        id: ProcessId;
+      }[];
+      if (stale.length === 0) return 0;
+      this.#db.prepare("UPDATE process SET state = 'stopped', exit_reason = ? WHERE state = 'running'").run(reason);
+      for (const row of stale) {
+        this.#appendAudit(row.org_id, "process.stop", row.id, { reason });
+      }
+      return stale.length;
+    });
+  }
+
+  getProcess(org: OrgId, processId: ProcessId): ProcessRecord | undefined {
+    const row = this.#db
+      .prepare("SELECT id, app_id AS appId, state, exit_reason AS exitReason FROM process WHERE org_id = ? AND id = ?")
+      .get(org, processId);
+    return row ? ({ ...row } as ProcessRecord) : undefined;
+  }
+
+  /**
+   * The only path from a guest to a resource. Control-plane effects commit with their audit event;
+   * SQL effects write a start record before running and a result record when they finish.
+   */
   async dispatch(
     org: OrgId,
     processId: ProcessId,
@@ -377,6 +499,13 @@ export class Store {
     } catch {
       return refuse("internal");
     }
+  }
+
+  recordCapabilityRefusal(org: OrgId, processId: ProcessId, binding: string, method: string, code: string): void {
+    if (this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) return;
+    transaction(this.#db, () => {
+      this.#appendAudit(org, "capability.call", processId, { binding, method, status: "error", code });
+    });
   }
 
   #recordCall(org: OrgId, process: ProcessId, binding: string, method: string, result: CallResult, callId?: string) {
@@ -437,6 +566,9 @@ export class Store {
     if (!(JSON.parse(grant.methods as string) as string[]).includes(method)) return refuse("method_not_granted");
     const args = parseJsonValue(rawArgs);
     if (!args.ok || !Array.isArray(args.value) || !resourceMethod.args(args.value)) return refuse("invalid_arguments");
+    if (resourceMethod.addsData && this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) {
+      return refuse("disk_full");
+    }
     return {
       implementation: resourceMethod,
       appId: process.app_id as AppId,

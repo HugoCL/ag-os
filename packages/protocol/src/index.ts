@@ -31,6 +31,7 @@ export {
   LOCAL_AUTH_PROOF,
   LOCAL_AUTH_SERVER_NONCE,
   LOCAL_CHALLENGE_PATH,
+  LOCAL_HEALTH_PATH,
   LOCAL_HOST,
   LOCAL_RPC_PATH,
   localOwnerConfig,
@@ -41,13 +42,14 @@ export {
 export type {
   ExitReason,
   GuestCalls,
+  HostLimits,
   ProcessBundle,
   ProcessHandle,
   ProcessLimits,
   ProcessSpec,
   RuntimeDriver,
 } from "./runtime.ts";
-export { DEFAULT_LIMITS, GuestError } from "./runtime.ts";
+export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError } from "./runtime.ts";
 export type {
   App,
   AuditEvent,
@@ -57,6 +59,7 @@ export type {
   Grant,
   ProcessApi,
   ProcessInfo,
+  ProcessRecord,
   Resource,
   Runtime,
   StoreApi,
