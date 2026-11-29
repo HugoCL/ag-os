@@ -6,11 +6,28 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
+import { SqlPool } from "./sqlite.ts";
 import { Store } from "./store.ts";
 
 const create = "CREATE TABLE notes (text TEXT NOT NULL)";
 const insert = "INSERT INTO notes VALUES ('durable')";
 const select = "SELECT text FROM notes";
+
+test("one app cannot prevent another app using an idle SQL worker", { timeout: 10_000 }, async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-sqlite-queue-test-"));
+  const pool = new SqlPool();
+  t.after(async () => {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const alpha = join(dir, "alpha.sqlite");
+  const slow = "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<100000000) SELECT max(n) FROM seq";
+  const flood = Array.from({ length: 66 }, () => pool.run({ path: alpha, mode: "query", args: [slow] }));
+  const capped = await Promise.race(flood);
+  assert.equal(capped.status === "error" && capped.code, "sql_busy");
+  const other = await pool.run({ path: join(dir, "beta.sqlite"), mode: "query", args: ["SELECT 1 AS n"] });
+  assert.deepEqual(other, { status: "done", value: [{ n: 1 }] });
+});
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(homedir(), ".agos-sqlite-test-"));

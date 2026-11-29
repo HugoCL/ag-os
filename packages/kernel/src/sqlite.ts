@@ -6,6 +6,8 @@ export const SQL_WORKERS = 4;
 export const SQL_TIMEOUT = 5_000;
 export const SQL_RESULT_BYTES = 1024 * 1024 - 1024;
 export const SQL_DATABASE_BYTES = 100 * 1024 * 1024;
+const MAX_QUEUED_PER_APP = 16;
+const MAX_QUEUED_TOTAL = SQL_WORKERS * MAX_QUEUED_PER_APP;
 
 export type SqlMode = "query" | "exec";
 export type SqlRequest = { path: string; mode: SqlMode; args: JsonValue[] };
@@ -40,7 +42,12 @@ export class SqlPool {
 
   run(request: SqlRequest): Promise<CallResult> {
     if (this.#closed) return Promise.resolve(sqlError("sql_worker"));
-    if (this.#pending.length >= 64) return Promise.resolve(sqlError("sql_busy"));
+    if (
+      this.#pending.length >= MAX_QUEUED_TOTAL ||
+      this.#pending.filter(({ request: queued }) => queued.path === request.path).length >= MAX_QUEUED_PER_APP
+    ) {
+      return Promise.resolve(sqlError("sql_busy"));
+    }
     return new Promise((finish) => {
       this.#pending.push({ request, finish });
       this.#drain();
