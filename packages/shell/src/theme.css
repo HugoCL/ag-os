@@ -463,6 +463,67 @@ output {
 .settings::backdrop {
   background: rgb(0 0 0 / 0.55);
 }
+.share-actions {
+  display: flex;
+  justify-content: end;
+  margin-bottom: var(--space);
+}
+.share-dialog {
+  width: min(calc(100% - 2rem), 38rem);
+}
+.share-dialog form[method="dialog"],
+.share-form,
+.snapshot-preview,
+.shared-chat-home {
+  margin-top: var(--space);
+}
+.share-form,
+.share-grants,
+.share-grants li {
+  display: grid;
+  gap: 0.5rem;
+}
+.share-form button,
+.share-grants button {
+  justify-self: start;
+}
+.share-form input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  padding: 0.5rem;
+}
+.snapshot-preview {
+  max-height: 18rem;
+  padding: var(--space);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.snapshot-preview h3 {
+  margin-top: 0;
+}
+.share-grants {
+  list-style: none;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.share-grants li + li {
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+.shared-chat {
+  min-height: 100dvh;
+  width: min(100%, 52rem);
+  margin: 0 auto;
+  padding: calc(var(--space) * 2);
+}
+.shared-chat-home {
+  align-self: start;
+}
 .settings h2 {
   margin-block: 0 var(--space);
 }

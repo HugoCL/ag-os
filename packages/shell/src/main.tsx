@@ -4,6 +4,7 @@ import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
+import { ChatShareDialog, SharedChat } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
@@ -554,6 +555,7 @@ function Shell() {
   const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
   const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
   const [railOpen, setRailOpen] = useState(false);
+  const [shareDialog, setShareDialog] = useState<{ chatId?: string }>();
 
   useEffect(() => {
     fetch("/shell/session")
@@ -748,9 +750,19 @@ function Shell() {
                 </ul>
               ) : null}
             </nav>
+            <button type="button" onClick={() => setShareDialog({})}>
+              Accesos compartidos
+            </button>
           </aside>
           <main>
             {logoutError && <p role="alert">No se pudo cerrar la sesión.</p>}
+            {!activeApp && activeChatId && (
+              <div className="share-actions">
+                <button type="button" onClick={() => setShareDialog({ chatId: activeChatId })}>
+                  Compartir
+                </button>
+              </div>
+            )}
             {activeApp === "list" ? (
               apps ? (
                 <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, true) : undefined} />
@@ -777,6 +789,7 @@ function Shell() {
               />
             )}
           </main>
+          {shareDialog && <ChatShareDialog chatId={shareDialog.chatId} onClose={() => setShareDialog(undefined)} />}
         </div>
       ) : (
         <main>
@@ -802,4 +815,15 @@ function Shell() {
 }
 
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<Shell />);
+const sharedId = window.location.pathname.match(/^\/shell\/shared-chats\/([0-9a-f-]{36})$/u)?.[1];
+if (root) {
+  if (sharedId) {
+    restoreTheme(
+      () => localStorage.getItem(themeStorageKey),
+      document.documentElement,
+      presets.map(({ id }) => id),
+      defaultPreset,
+    );
+  }
+  createRoot(root).render(sharedId ? <SharedChat id={sharedId} loginPath={loginPath} /> : <Shell />);
+}

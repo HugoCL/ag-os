@@ -35,6 +35,7 @@ import { transition } from "./actions.ts";
 import { AppAccess } from "./app-access.ts";
 import { AppDrafts, compileChecklist } from "./app-drafts.ts";
 import { Audit } from "./audit.ts";
+import { ChatShares } from "./chat-shares.ts";
 import { ChatStore } from "./chat-store.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
@@ -111,6 +112,7 @@ export class Store {
   #audit: Audit;
   readonly identity: IdentityStore;
   readonly chats: ChatStore;
+  readonly chatShares: ChatShares;
   readonly appAccess: AppAccess;
   readonly appDrafts: AppDrafts;
 
@@ -131,6 +133,7 @@ export class Store {
     this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
     this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
+    this.chatShares = new ChatShares(this.#db, this.chats, this.#audit);
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
     this.appDrafts = new AppDrafts(this.#db, (user, workspaceId, spec, seed) => {
       const { entry, files } = compileChecklist(spec, seed !== undefined);

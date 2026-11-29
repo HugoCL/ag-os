@@ -4,6 +4,7 @@ import type { Identity, OrgId } from "@ag-os/protocol";
 import { API_TOKEN } from "@ag-os/protocol";
 import { EncryptJWT, jwtDecrypt } from "jose";
 import * as oidc from "openid-client";
+import { sharedChatPath } from "./chat-shares.ts";
 import type { IdentityStore } from "./identity-store.ts";
 
 const CALLBACK = "/auth/callback";
@@ -269,10 +270,13 @@ export async function createOidc(
         if (back) return response.writeHead(303, { location: back.href }).end();
       }
       const { attempt, destination } = await startOidc(client, config.redirect, "openid email");
+      const shell = url.pathname === "/auth/shell/login";
+      const next = url.searchParams.get("next");
       const browser = await attempts.seal({
         ...attempt,
         ...(app && binding ? { app, binding } : {}),
-        shell: url.pathname === "/auth/shell/login",
+        shell,
+        ...(shell && next && sharedChatPath.test(next) ? { sharedChat: next } : {}),
       });
       return response
         .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })
@@ -304,7 +308,7 @@ export async function createOidc(
       const role = config.admins.has(email.toLowerCase()) ? "admin" : "member";
       const token = store.signIn(org, claims.iss, claims.sub, email, role, Date.now() + config.sessionTtl * 1000);
       const cookies = [cookie(attemptName, "", 0), cookie(sessionName, token, config.sessionTtl)];
-      const { app, binding, shell } = attempt.payload;
+      const { app, binding, shell, sharedChat } = attempt.payload;
       const user = typeof app === "string" && authenticate({ kind: "session", value: token });
       const back = user && typeof app === "string" && typeof binding === "string" && handoff?.issue(user, app, binding);
       if (back) {
@@ -315,7 +319,10 @@ export async function createOidc(
           })
           .end();
       }
-      if (shell === true) return response.writeHead(303, { location: "/shell", "set-cookie": cookies }).end();
+      if (shell === true) {
+        const location = typeof sharedChat === "string" && sharedChatPath.test(sharedChat) ? sharedChat : "/shell";
+        return response.writeHead(303, { location, "set-cookie": cookies }).end();
+      }
       return response
         .writeHead(200, {
           "content-type": "text/plain; charset=utf-8",
