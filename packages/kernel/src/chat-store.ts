@@ -48,6 +48,7 @@ export const DEFAULT_CHAT_TITLE = "Nuevo chat";
 const DEFAULT_WORKSPACE_NAME = "Personal";
 const MAX_TITLE_LENGTH = 120;
 const AUTO_TITLE_LENGTH = 80;
+const MAX_HISTORY_CHARS = 32_000;
 
 function toSummary(row: Record<string, unknown>): ChatSummary {
   return {
@@ -245,13 +246,20 @@ export class ChatStore {
         .all(user.orgId, chatId);
 
       const history: ModelHistoryMessage[] = [];
-      for (const row of prior) {
-        if (row.state !== "completed") continue;
-        history.push({ role: "user", content: row.userMessage as string });
-        if (typeof row.assistantMessage === "string" && row.assistantMessage.length > 0) {
-          history.push({ role: "assistant", content: row.assistantMessage });
-        }
+      let budget = Math.max(0, MAX_HISTORY_CHARS - prompt.length);
+      for (let i = prior.length - 1; i >= 0; i--) {
+        const row = prior[i];
+        if (!row || row.state !== "completed") continue;
+        const userMessage = row.userMessage as string;
+        const assistantMessage =
+          typeof row.assistantMessage === "string" && row.assistantMessage.length > 0 ? row.assistantMessage : null;
+        const turnChars = userMessage.length + (assistantMessage?.length ?? 0);
+        if (turnChars > budget) break;
+        budget -= turnChars;
+        if (assistantMessage !== null) history.push({ role: "assistant", content: assistantMessage });
+        history.push({ role: "user", content: userMessage });
       }
+      history.reverse();
       history.push({ role: "user", content: prompt });
 
       const sequence = (prior.length > 0 ? Number(prior[prior.length - 1]?.sequence) : 0) + 1;
