@@ -53,7 +53,7 @@ export class Kernel {
 
   async startApp(org: OrgId, appId: unknown): Promise<ProcessInfo> {
     const { process, runtime, bundle, bindings } = this.#store.startProcess(org, appId);
-    const clock = this.#clock ?? Date.now;
+    const clock = this.#clock ?? (() => performance.now());
     const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, clock);
     const lastRefusalAudit = new Map<string, number>();
     const calls: GuestCalls = {
