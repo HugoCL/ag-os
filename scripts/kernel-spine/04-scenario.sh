@@ -39,4 +39,4 @@ fi
 agos app stop "$process" >/dev/null
 echo "\$ agos audit list" >&2
 node packages/cli/src/agos.ts audit list |
-  node -e 'for (const e of JSON.parse(require("fs").readFileSync(0, "utf8"))) console.log(String(e.sequence).padStart(3), e.kind.padEnd(16), e.subjectId, e.detail === null ? "" : JSON.stringify(e.detail))'
+  node -e 'for (const e of JSON.parse(require("fs").readFileSync(0, "utf8"))) console.log(String(e.sequence).padStart(3), e.kind.padEnd(16), e.subjectId, e.detail === undefined ? "" : JSON.stringify(e.detail))'

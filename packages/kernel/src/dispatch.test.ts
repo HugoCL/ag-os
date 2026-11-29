@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { CallResult, OrgId, ProcessId } from "../../protocol/src/index.ts";
+import { sha256 } from "../../protocol/src/index.ts";
 import { KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
 import { Store } from "./store.ts";
 
@@ -165,4 +166,12 @@ test("kv refuses a value over its limit and a new key past its key limit", (t) =
   assert.equal((call("list", []) as { value: string[] }).value.length, KV_MAX_KEYS);
   const otherOrg = store.createOrg() as OrgId;
   assert.deepEqual(pick(store.dispatch(otherOrg, process.id, "NOTES", "get", ["fits"])), error("unknown_process"));
+});
+
+test("an audit event without detail keeps the hash it had before the detail column", (t) => {
+  const { store, org } = fixture(t);
+  const [event] = store.listAudit(org);
+  assert.ok(event && !("detail" in event));
+  const { orgId, sequence, at, kind, subjectId, previousHash } = event;
+  assert.equal(event.hash, sha256(JSON.stringify({ orgId, sequence, at, kind, subjectId, previousHash })));
 });

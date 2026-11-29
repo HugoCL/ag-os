@@ -372,7 +372,12 @@ export class Store {
     const sequence = (last?.sequence ?? 0) + 1;
     const at = new Date().toISOString();
     const previousHash = last?.hash ?? null;
-    const hash = sha256(JSON.stringify({ orgId, sequence, at, kind, subjectId, detail, previousHash }));
+    // An event without detail hashes as it did before the detail column existed.
+    const hashed =
+      detail === null
+        ? { orgId, sequence, at, kind, subjectId, previousHash }
+        : { orgId, sequence, at, kind, subjectId, detail, previousHash };
+    const hash = sha256(JSON.stringify(hashed));
     this.#db
       .prepare(
         `INSERT INTO audit_event (org_id, sequence, at, kind, subject_id, detail, previous_hash, hash)
@@ -388,6 +393,11 @@ export class Store {
         FROM audit_event WHERE org_id = ? ORDER BY sequence`,
       )
       .all(org)
-      .map((row) => ({ ...row, detail: row.detail === null ? null : JSON.parse(row.detail as string) }) as AuditEvent);
+      .map((row) => {
+        const event: Record<string, unknown> = { ...row };
+        if (row.detail === null) delete event.detail;
+        else event.detail = JSON.parse(row.detail as string);
+        return event as AuditEvent;
+      });
   }
 }

@@ -26,7 +26,8 @@ export type AuditEvent = {
   at: string;
   kind: AuditKind;
   subjectId: string;
-  detail: JsonValue | null;
+  /** Absent when the event has none, so the hash is the SHA-256 of the event without `hash`. */
+  detail?: JsonValue;
   previousHash: string | null;
   hash: string;
 };
