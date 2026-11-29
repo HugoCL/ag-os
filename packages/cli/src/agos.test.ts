@@ -1,13 +1,41 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { WebSocketServer } from "ws";
+
+test("refuses a shared state directory, a shared token, and a symlink token", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "owner.token");
+  writeFileSync(tokenFile, "a".repeat(64), { mode: 0o600 });
+  const cli = fileURLToPath(new URL("./agos.ts", import.meta.url));
+  async function refusesPrivateState() {
+    await assert.rejects(
+      promisify(execFile)(process.execPath, [cli, "workspace", "list"], {
+        env: { ...process.env, AGOS_STATE_DIR: dir, AGOS_PORT: "0" },
+        timeout: 5000,
+      }),
+      /deben ser privados y pertenecer al usuario actual/,
+    );
+  }
+
+  chmodSync(dir, 0o750);
+  await refusesPrivateState();
+  chmodSync(dir, 0o700);
+  chmodSync(tokenFile, 0o644);
+  await refusesPrivateState();
+  rmSync(tokenFile);
+  const target = join(dir, "target");
+  writeFileSync(target, "a".repeat(64), { mode: 0o600 });
+  symlinkSync(target, tokenFile);
+  await refusesPrivateState();
+});
 
 test("does not send the token or an RPC request to an unproven server", async (t) => {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import type { Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { get } from "node:http";
 import { join } from "node:path";
@@ -85,6 +86,26 @@ function command([group, action, ...args]: string[]): Invoke {
   throw new Error(usage);
 }
 
+function readOwnerToken(dir: string): string {
+  const unsafeState = "El directorio de estado y el token local deben ser privados y pertenecer al usuario actual.";
+  const uid = process.getuid?.();
+  const isPrivate = (entry: Stats) => entry.uid === uid && (entry.mode & 0o077) === 0;
+  const directory = lstatSync(dir);
+  if (!directory.isDirectory() || !isPrivate(directory)) throw new Error(unsafeState);
+
+  const path = join(dir, OWNER_TOKEN_FILE);
+  const token = lstatSync(path);
+  if (!token.isFile() || !isPrivate(token)) throw new Error(unsafeState);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || !isPrivate(file)) throw new Error(unsafeState);
+    return readFileSync(fd, "utf8").trim();
+  } finally {
+    closeSync(fd);
+  }
+}
+
 async function run(args: string[]) {
   if (args.length === 1 && args[0] === "--help") {
     console.log(usage);
@@ -92,7 +113,7 @@ async function run(args: string[]) {
   }
   const invoke = command(args);
   const { dir, port } = localOwnerConfig();
-  const token = readFileSync(join(dir, OWNER_TOKEN_FILE), "utf8").trim();
+  const token = readOwnerToken(dir);
   if (!LOCAL_AUTH_HEX.test(token)) throw new Error("El token local no es válido.");
   const clientNonce = randomBytes(32).toString("hex");
   const host = `${LOCAL_HOST}:${port}`;
