@@ -120,11 +120,10 @@ export class ChatStore {
   }
 
   listWorkspaces(user: Identity): Workspace[] {
-    const rows = this.#db
+    return this.#db
       .prepare("SELECT id, name FROM workspace WHERE org_id = ? AND owner_id = ? ORDER BY id")
       .all(user.orgId, user.id)
       .map((row) => ({ id: row.id as WorkspaceId, name: row.name as string }));
-    return rows.length > 0 ? rows : [this.#createWorkspace(user, DEFAULT_WORKSPACE_NAME)];
   }
 
   createChat(user: Identity, input: { workspaceId?: string; title?: string } = {}): ChatSummary | undefined {
