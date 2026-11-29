@@ -139,12 +139,21 @@ export class Audit {
       }
       checkpoint = { sequence, hash };
     }
+    return this.#verify(org, checkpoint);
+  }
+
+  #verify(org: OrgId, checkpoint?: AuditCheckpoint, through?: number) {
     const anchor = this.#anchor(org);
     let sequence = (anchor?.sequence ?? 0) + 1;
     let previous = anchor?.hash ?? null;
     let verified = 0;
     let matched = false;
-    const rows = this.#db.prepare(`SELECT ${fields} FROM audit_event WHERE org_id = ? ORDER BY sequence`).iterate(org);
+    const rows =
+      through === undefined
+        ? this.#db.prepare(`SELECT ${fields} FROM audit_event WHERE org_id = ? ORDER BY sequence`).iterate(org)
+        : this.#db
+            .prepare(`SELECT ${fields} FROM audit_event WHERE org_id = ? AND sequence <= ? ORDER BY sequence`)
+            .iterate(org, through);
     for (const row of rows) {
       if (row.sequence !== sequence) throw badEvent(row.sequence as number);
       let hash: string;
@@ -171,13 +180,18 @@ export class Audit {
   }
 
   prune(org: OrgId, cutoff: string, actor?: AuditEvent["actorId"]) {
-    const last = this.#db
-      .prepare(`SELECT sequence, hash FROM audit_event WHERE org_id = ? AND at < ?
-      AND sequence < coalesce((SELECT min(sequence) FROM audit_event WHERE org_id = ? AND at >= ?), 9223372036854775807)
-      ORDER BY sequence DESC LIMIT 1`)
-      .get(org, cutoff, org, cutoff) as AuditCheckpoint | undefined;
+    const firstRetained = this.#db
+      .prepare("SELECT sequence FROM audit_event WHERE org_id = ? AND at >= ? ORDER BY sequence LIMIT 1")
+      .get(org, cutoff);
+    const last = firstRetained
+      ? (this.#db
+          .prepare(
+            "SELECT sequence, hash FROM audit_event WHERE org_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
+          )
+          .get(org, firstRetained.sequence as number) as AuditCheckpoint | undefined)
+      : this.checkpoint(org);
     if (!last) return { removed: 0 };
-    this.verify(org);
+    this.#verify(org, last, last.sequence);
     this.#db
       .prepare(`INSERT INTO audit_anchor (org_id, sequence, hash) VALUES (?, ?, ?)
       ON CONFLICT (org_id) DO UPDATE SET sequence = excluded.sequence, hash = excluded.hash`)

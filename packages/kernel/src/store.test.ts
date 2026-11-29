@@ -80,6 +80,26 @@ test("retention anchors an expired prefix and rolls back if its audit insert fai
   assert.equal(db.prepare("SELECT hash FROM audit_anchor").get()?.hash, anchor);
 });
 
+test("retention checks the expired prefix without verifying the retained tail", (t) => {
+  const { store, org, path } = fixture(t);
+  store.setRetention(org, 30);
+  using db = new DatabaseSync(path);
+  const [first] = store.listAudit(org);
+  assert.ok(first);
+  const { hash: _firstHash, ...firstBody } = first;
+  const at = new Date(Date.now() - 31 * 86_400_000).toISOString();
+  db.prepare("UPDATE audit_event SET at = ? WHERE sequence = 1").run(at);
+  assert.throws(() => store.pruneAudit(org), /no válido: 1/);
+  const anchor = hash(JSON.stringify({ ...firstBody, at }));
+  db.prepare("UPDATE audit_event SET hash = ? WHERE sequence = 1").run(anchor);
+  db.prepare("UPDATE audit_event SET previous_hash = ?, detail = ? WHERE sequence = 2").run(
+    anchor,
+    JSON.stringify({ days: 31 }),
+  );
+  assert.deepEqual(store.pruneAudit(org), { removed: 1 });
+  assert.throws(() => store.verifyAudit(org), /no válido: 2/);
+});
+
 test("disabled grants resume and only successful capability reads leave observations", async (t) => {
   const { store, org } = fixture(t);
   const workspace = store.createWorkspace(org, "Taller");
