@@ -1,7 +1,8 @@
-# Root package only. Without this, pnpm treats spikes/runtime/package.json (its own standalone project)
-# as a changed workspace structure and verifyDepsBeforeRun refuses every script.
+# The root and packages/* only. spikes/runtime is its own standalone project. If it were listed here,
+# pnpm would treat its package.json as a changed workspace structure and verifyDepsBeforeRun would refuse every script.
 packages:
   - "."
+  - "packages/*"
 
 # pnpm 11 defaults this on locally and off when CI is set. Pin it so a CI=1 shell
 # and a normal shell agree on node_modules (otherwise verifyDepsBeforeRun fails).
