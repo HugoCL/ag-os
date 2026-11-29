@@ -12,9 +12,11 @@ import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { modelConfig } from "@ag-os/agent";
-import type { IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
+import { AppDrafts } from "./app-drafts.ts";
+import { ChatStore } from "./chat-store.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
@@ -32,10 +34,29 @@ const driver: RuntimeDriver = {
   runtime: "container",
   async spawn(spec, calls) {
     const { promise, resolve } = Promise.withResolvers<"stopped">();
+    let checklist: Record<string, (...args: JsonValue[]) => Promise<JsonValue>> | undefined;
+    if (spec.bundle.entry === "checklist-app.js") {
+      const bytes = spec.bundle.files.get(spec.bundle.entry);
+      assert.ok(bytes);
+      const { default: App } = await import(`data:text/javascript;base64,${Buffer.from(bytes).toString("base64")}`);
+      const call = async (method: string, args: JsonValue[]) => {
+        const result = await calls.call("ITEMS", method, args);
+        if (result.status !== "done") throw new Error("Unexpected guest refusal");
+        return result.value;
+      };
+      checklist = new App({
+        ITEMS: { get: (...args: JsonValue[]) => call("get", args), put: (...args: JsonValue[]) => call("put", args) },
+      });
+    }
     return {
       exited: promise,
       async invoke(method, args) {
         if (method === "bindings") return spec.bindings.length;
+        if (checklist) {
+          const invoke = checklist[method];
+          assert.ok(invoke);
+          return invoke.apply(checklist, args);
+        }
         const result = await calls.call("NOTES", method, args);
         if (result.status === "error") throw new Error(result.message);
         return result.status === "pending" ? { pending: result.actionId } : result.value;
@@ -73,7 +94,7 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
           AGOS_MODEL_ENDPOINT: modelEndpoint,
           AGOS_MODEL_NAME: "test-model",
           AGOS_MODEL_API_KEY: undefined,
-          AGOS_MODEL_TOOLS: "display-ui",
+          AGOS_MODEL_TOOLS: "display-ui,app-draft",
         }
       : {}),
   };
@@ -345,6 +366,9 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.ok(cookie);
   assert.equal((await (await app.rpc({ cookie })).whoAmI()).email, "member@example.test");
   assert.equal((await app.request("/shell/session", { headers: { cookie } })).status, 204);
+  const workspaces = await app.request("/shell/api/workspaces", { headers: { cookie } });
+  assert.equal(workspaces.status, 200);
+  assert.equal(((await workspaces.json()) as { appDraftEnabled: boolean }).appDraftEnabled, true);
 
   const created = await app.request("/shell/api/chats", {
     method: "POST",
@@ -383,7 +407,11 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.match(events, /"delta":"Hola desde ".*\n[\s\S]*"delta":"el modelo local\."/);
   assert.match(events, /data: \[DONE\]/);
   assert.deepEqual(model.calls[0]?.messages, [
-    { role: "system", content: "Responde en español." },
+    {
+      role: "system",
+      content:
+        "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+    },
     { role: "user", content: "Hola" },
   ]);
   assert.equal(model.calls[0]?.model, "test-model");
@@ -444,6 +472,184 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.match(refused, /"type":"tool-(input|output)-error"/);
   assert.doesNotMatch(refused, /"type":"tool-output-available"/);
   assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
+});
+
+test("a chat brief previews privately, cancels terminally, and confirms one persistent checklist", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const prompt = "Crea una app de lista para la mudanza";
+  const get = (path: string, user = cookie) => app.request(`/shell/api/${path}`, { headers: { cookie: user } });
+  const post = (path: string, body: unknown = {}, user = cookie, origin = app.origin) =>
+    app.request(`/shell/api/${path}`, {
+      method: "POST",
+      headers: { cookie: user, origin, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const { chat } = (await (await post("chats")).json()) as { chat: { id: string } };
+  const chatPath = `chats/${chat.id}`;
+  const draftsOfChat = async () =>
+    (await (await get(chatPath)).json()) as { drafts: { id: string; state: string; spec: unknown }[] };
+  assert.deepEqual((await draftsOfChat()).drafts, []);
+  async function propose(requestId: string) {
+    const stream = await post(`${chatPath}/messages`, { prompt, requestId });
+    assert.match(await stream.text(), /"toolCallId":"call_app","output":\{"draftId":/);
+    const { drafts } = await draftsOfChat();
+    const draft = drafts.find((value) => value.state === "previewed");
+    assert.ok(draft);
+    assert.deepEqual(draft.spec, {
+      version: 1,
+      kind: "checklist",
+      title: "Lista de mudanza",
+      items: ["Reserva el transporte", "Consigue cajas"],
+    });
+    return `drafts/${draft.id}`;
+  }
+
+  const cancelled = await propose("cancel");
+  assert.deepEqual(await (await get("apps")).json(), { apps: [] });
+  {
+    using db = new DatabaseSync(app.db);
+    for (const table of ["bundle", "app", "process"]) {
+      assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count, 0);
+    }
+  }
+  assert.equal((await get(chatPath, foreign)).status, 404);
+  assert.equal((await post(`${cancelled}/cancel`, {}, foreign)).status, 404);
+  assert.equal((await post(`${cancelled}/confirm`, {}, foreign)).status, 404);
+  assert.equal((await post(`${cancelled}/cancel`)).status, 204);
+  assert.equal((await post(`${cancelled}/confirm`)).status, 409);
+
+  const preview = await propose("confirm");
+  assert.equal((await post(`${preview}/confirm`, {}, cookie, "https://other.test")).status, 403);
+  assert.equal((await post(`${preview}/confirm`, { grant: "NOTES" })).status, 400);
+  const decide = () =>
+    post(`${preview}/confirm`).then(async (response) => {
+      assert.equal(response.status, 200);
+      return (await response.json()) as { appId: string };
+    });
+  const [first, second] = await Promise.all([decide(), decide()]);
+  assert.deepEqual(first, second);
+  const { appId } = first;
+  assert.equal((await post(`${preview}/cancel`)).status, 409);
+  assert.deepEqual(await (await get("apps")).json(), { apps: [{ id: appId, name: "Lista de mudanza" }] });
+  assert.deepEqual(await (await get("apps", foreign)).json(), { apps: [] });
+  {
+    using db = new DatabaseSync(app.db);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM app").get()?.count, 1);
+    const files = db
+      .prepare("SELECT path, bytes FROM bundle_file JOIN blob USING (org_id) WHERE blob_hash = hash")
+      .all();
+    assert.equal(files.length, 1);
+    assert.equal(files[0]?.path, "checklist-app.js");
+    const source = Buffer.from(files[0]?.bytes as Uint8Array).toString();
+    assert.ok(!source.includes(prompt) && !source.includes(chat.id));
+    assert.deepEqual(
+      db
+        .prepare("SELECT binding, methods FROM capability_grant")
+        .all()
+        .map((row) => ({ ...row })),
+      [{ binding: "ITEMS", methods: '["get","put"]' }],
+    );
+  }
+  const appPath = `apps/${appId}`;
+  assert.equal((await get(appPath, foreign)).status, 404);
+  assert.equal((await post(`${appPath}/toggle`, { index: 0, done: true }, foreign)).status, 404);
+  assert.equal((await post(`${appPath}/add`, { text: " " })).status, 400);
+  type View = { items: { text: string; done: boolean }[] };
+  const initial = (await (await get(appPath)).json()) as View;
+  assert.deepEqual(
+    initial.items.map(({ done }: { done: boolean }) => done),
+    [false, false],
+  );
+  const toggled = (await (await post(`${appPath}/toggle`, { index: 0, done: true })).json()) as View;
+  assert.equal(toggled.items[0]?.done, true);
+  const added = (await (await post(`${appPath}/add`, { text: " Etiquetas " })).json()) as View;
+  assert.deepEqual(added.items.at(-1), { text: "Etiquetas", done: false });
+  if (!live) {
+    await app.restart();
+    assert.deepEqual(await (await get(appPath)).json(), added);
+    assert.deepEqual(await decide(), first);
+  }
+});
+
+test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const owner = await (await app.rpc({ cookie })).whoAmI();
+  const headers = { cookie, origin: app.origin, "Content-Type": "application/json" };
+  const created = await app.request("/shell/api/chats", { method: "POST", headers, body: "{}" });
+  assert.equal(created.status, 201);
+  const { chat } = (await created.json()) as { chat: { id: string } };
+  const chatPath = `/shell/api/chats/${chat.id}`;
+  const brief = (requestId: string) =>
+    app.request(`${chatPath}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "Crea una app de lista para la mudanza", requestId }),
+    });
+  const detail = async () =>
+    (await (await app.request(chatPath, { headers })).json()) as {
+      chat: { externallySourced: boolean };
+      drafts: { id: string; state: string }[];
+    };
+  assert.match(await (await brief("before-source")).text(), /"toolCallId":"call_app","output":\{"draftId":/);
+  const [preview] = (await detail()).drafts;
+  assert.equal(preview?.state, "previewed");
+  assert.ok(preview);
+  {
+    using db = new DatabaseSync(app.db);
+    const chats = new ChatStore(db, () => assert.fail("The fixture already has a workspace"));
+    const started = chats.beginTurn(owner, chat.id, "source", "Consulta el inventario", ["inventory"]);
+    assert.equal(started.status, "started");
+    assert.ok(
+      chats.recordSource(owner, chat.id, started.turn.id, {
+        sourceId: "inventory",
+        sourceKey: "fixture",
+        label: "Inventario",
+        excerpt: "Inventario privado: 18 cajas",
+      }),
+    );
+    assert.ok(chats.finishTurn(owner.orgId, chat.id, started.turn.id, "completed", "Hay 18 cajas."));
+    const drafts = new AppDrafts(db, () => assert.fail("Provisioning must not run"));
+    assert.equal(
+      drafts.create(owner, chat.id, { version: 1, kind: "checklist", title: "Inventario", items: ["18 cajas"] }),
+      undefined,
+    );
+  }
+  if (!live) await app.restart();
+  const reply = await brief("after-source");
+  assert.equal(reply.status, 200);
+  assert.doesNotMatch(await reply.text(), /"toolCallId":"call_app"/);
+  assert.ok(!model.calls.at(-1)?.tools?.some((tool) => tool.function.name === "proposeApp"));
+  assert.deepEqual(await detail().then(({ chat, drafts }) => ({ sourced: chat.externallySourced, drafts })), {
+    sourced: true,
+    drafts: [preview],
+  });
+  const refused = await app.request(`/shell/api/drafts/${preview.id}/confirm`, { method: "POST", headers, body: "{}" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), {
+    code: "source_restricted",
+    error: "Este chat usó fuentes externas; no se puede crear la app.",
+  });
+  const cancelled = await app.request(`/shell/api/drafts/${preview.id}/cancel`, {
+    method: "POST",
+    headers,
+    body: "{}",
+  });
+  assert.equal(cancelled.status, 204);
+  assert.equal((await detail()).drafts[0]?.state, "cancelled");
+  assert.deepEqual(await (await app.request("/shell/api/apps", { headers })).json(), { apps: [] });
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) AS count FROM bundle").get()?.count, 0);
 });
 
 test("private chat history reconstructs context, deduplicates requests, recovers on restart, and isolates owners and orgs", {
@@ -513,7 +719,11 @@ test("private chat history reconstructs context, deduplicates requests, recovers
   await turn2.text();
   assert.equal(model.calls.length, 2);
   assert.deepEqual(model.calls[1]?.messages, [
-    { role: "system", content: "Responde en español." },
+    {
+      role: "system",
+      content:
+        "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+    },
     { role: "user", content: "Primer mensaje" },
     { role: "assistant", content: "Hola desde el modelo local." },
     { role: "user", content: "Segundo mensaje" },
@@ -659,6 +869,17 @@ test("private chat history reconstructs context, deduplicates requests, recovers
   });
   assert.equal(deleted.status, 204);
   assert.equal((await app.request(`/shell/api/chats/${chat.id}`, { headers: { cookie: ownerCookie } })).status, 404);
+});
+
+test("Shell only exposes draft capability to a signed-in user and defaults it off", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  assert.equal((await app.request("/shell/api/workspaces")).status, 401);
+  const cookie = await app.signIn("member@example.test");
+  const response = await app.request("/shell/api/workspaces", { headers: { cookie } });
+  assert.equal(response.status, 200);
+  assert.equal(((await response.json()) as { appDraftEnabled: boolean }).appDraftEnabled, false);
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {

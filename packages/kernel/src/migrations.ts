@@ -1,5 +1,22 @@
 import type { DatabaseSync } from "node:sqlite";
 
+const sourceMigration = `
+    ALTER TABLE chat ADD COLUMN externally_sourced INTEGER NOT NULL DEFAULT 0 CHECK (externally_sourced IN (0, 1));
+    ALTER TABLE chat_turn ADD COLUMN source_ids TEXT;
+    CREATE TABLE chat_source_result (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      source_key TEXT NOT NULL,
+      label TEXT NOT NULL,
+      excerpt TEXT NOT NULL,
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, turn_id, source_id),
+      FOREIGN KEY (org_id, turn_id) REFERENCES chat_turn(org_id, id) ON DELETE CASCADE
+    ) STRICT;
+  `;
+
 const migrations = [
   `
     CREATE TABLE org (
@@ -301,22 +318,33 @@ const migrations = [
     CREATE UNIQUE INDEX chat_turn_in_flight ON chat_turn (org_id, chat_id) WHERE state = 'streaming';
     CREATE INDEX chat_turn_recovery ON chat_turn (state) WHERE state = 'streaming';
   `,
-  `
-    ALTER TABLE chat ADD COLUMN externally_sourced INTEGER NOT NULL DEFAULT 0 CHECK (externally_sourced IN (0, 1));
-    ALTER TABLE chat_turn ADD COLUMN source_ids TEXT;
-    CREATE TABLE chat_source_result (
+  sourceMigration,
+  (db: DatabaseSync) => {
+    // Main and the App Draft branch both assigned version 10 to different migrations.
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'chat_source_result'").get()) {
+      db.exec(sourceMigration);
+    }
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS app_draft (
       org_id TEXT NOT NULL,
       id TEXT NOT NULL,
-      turn_id TEXT NOT NULL,
-      source_id TEXT NOT NULL,
-      source_key TEXT NOT NULL,
-      label TEXT NOT NULL,
-      excerpt TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      spec TEXT NOT NULL CHECK (json_valid(spec)),
+      state TEXT NOT NULL CHECK (state IN ('previewed', 'cancelled', 'confirmed')),
+      app_id TEXT CHECK ((state = 'confirmed') = (app_id IS NOT NULL)),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
       PRIMARY KEY (org_id, id),
-      UNIQUE (org_id, turn_id, source_id),
-      FOREIGN KEY (org_id, turn_id) REFERENCES chat_turn(org_id, id) ON DELETE CASCADE
+      UNIQUE (org_id, app_id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, owner_id) REFERENCES user(org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
     ) STRICT;
-  `,
+    CREATE INDEX IF NOT EXISTS app_draft_by_chat ON app_draft (org_id, owner_id, chat_id, created_at);
+  `);
+  },
   `
     CREATE TABLE chat_share (
       org_id TEXT NOT NULL,
@@ -354,7 +382,8 @@ export function migrate(db: DatabaseSync): void {
     if (version > migrations.length) throw new Error("La base de datos requiere una versión más reciente del kernel.");
     for (const [index, migration] of migrations.entries()) {
       if (index < version) continue;
-      db.exec(migration);
+      if (typeof migration === "string") db.exec(migration);
+      else migration(db);
       db.exec(`PRAGMA user_version = ${index + 1}`);
     }
   });

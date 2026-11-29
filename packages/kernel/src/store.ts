@@ -33,6 +33,7 @@ import type {
 import { canonicalBundle, DEFAULT_HOST_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { transition } from "./actions.ts";
 import { AppAccess } from "./app-access.ts";
+import { AppDrafts, compileChecklist } from "./app-drafts.ts";
 import { Audit } from "./audit.ts";
 import { ChatShares } from "./chat-shares.ts";
 import { ChatStore } from "./chat-store.ts";
@@ -113,6 +114,7 @@ export class Store {
   readonly chats: ChatStore;
   readonly chatShares: ChatShares;
   readonly appAccess: AppAccess;
+  readonly appDrafts: AppDrafts;
 
   constructor(path: string, options: StoreOptions = {}) {
     this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
@@ -133,6 +135,14 @@ export class Store {
     this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
     this.chatShares = new ChatShares(this.#db, this.chats, this.#audit);
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
+    this.appDrafts = new AppDrafts(this.#db, (user, workspaceId, spec) => {
+      const { entry, files } = compileChecklist(spec);
+      const bundle = this.uploadBundle(user, entry, files, workspaceId);
+      const app = this.createApp(user, spec.title, workspaceId, bundle.id, "container");
+      const resource = this.createResource(user, workspaceId, "kv");
+      this.createGrant(user, app.id, resource.id, "ITEMS", ["get", "put"]);
+      return app.id;
+    });
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);
@@ -244,10 +254,14 @@ export class Store {
       .run(org, workspaceId, bundleId);
   }
 
+  #write<T>(write: () => T): T {
+    return this.#db.isTransaction ? write() : transaction(this.#db, write);
+  }
+
   uploadBundle(scope: Scope, entry: unknown, files: unknown, rawWorkspaceId?: unknown): { id: BundleId } {
     const { org, actor } = scopeOf(scope);
     const bundle = canonicalBundle(entry, files);
-    return transaction(this.#db, () => {
+    return this.#write(() => {
       const workspaceId = rawWorkspaceId === undefined ? undefined : this.#ownedWorkspace(scope, rawWorkspaceId);
       if (this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) {
         throw new StoreInputError("Espacio libre insuficiente en el volumen de datos.");
@@ -303,7 +317,7 @@ export class Store {
     const { org, actor } = scopeOf(scope);
     const name = nameFrom(rawName);
     if (runtime !== "isolate" && runtime !== "container") throw new StoreInputError("Runtime no válido.");
-    return transaction(this.#db, () => {
+    return this.#write(() => {
       const workspaceId = this.#ownedWorkspace(scope, rawWorkspaceId);
       const owned =
         typeof bundleId === "string" &&
@@ -351,7 +365,7 @@ export class Store {
   createResource(scope: Scope, rawWorkspaceId: unknown, type: unknown): Resource {
     const { org, actor } = scopeOf(scope);
     if (typeof type !== "string" || !resourceType(type)) throw new StoreInputError("Tipo de recurso no válido.");
-    return transaction(this.#db, () => {
+    return this.#write(() => {
       const workspaceId = this.#ownedWorkspace(scope, rawWorkspaceId);
       const resource: Resource = { id: randomUUID() as ResourceId, workspaceId, type };
       this.#db
@@ -381,7 +395,7 @@ export class Store {
     ) {
       throw new StoreInputError("Métodos no válidos.");
     }
-    return transaction(this.#db, () => {
+    return this.#write(() => {
       const app =
         typeof appId === "string"
           ? this.#db
