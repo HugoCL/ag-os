@@ -48,6 +48,10 @@ function actionFrom(row: Record<string, unknown>): Action {
   return { ...row, args: JSON.parse(row.args as string) } as Action;
 }
 
+function isUnknownOutcome(code: string, callId?: string): boolean {
+  return callId !== undefined && (code === "sql_timeout" || code === "sql_worker");
+}
+
 /** The refusals that a guest can see. Each one is a code and a short message. */
 const REFUSALS = {
   unknown_process: "Proceso desconocido.",
@@ -658,7 +662,7 @@ export class Store {
     else if (actionId) detail.actionId = actionId;
     if (result.status === "error") {
       detail.code = result.code;
-      if (callId && (result.code === "sql_timeout" || result.code === "sql_worker")) detail.status = "unknown";
+      if (isUnknownOutcome(result.code, callId)) detail.status = "unknown";
     }
     this.#appendAudit(org, "capability.call", process, detail);
     return result;
@@ -730,9 +734,9 @@ export class Store {
         : transaction(this.#db, () => this.#runControl(method, org, resource, action.args));
     action.state = transaction(this.#db, () => {
       this.#recordCall(org, process, binding, action.method, result, callId, action.id);
-      return result.status === "error"
-        ? this.#moveAction(org, action.id, "failed", "kernel", result.code)
-        : this.#moveAction(org, action.id, "applied", "kernel", "done");
+      if (result.status !== "error") return this.#moveAction(org, action.id, "applied", "kernel", "done");
+      const state = isUnknownOutcome(result.code, callId) ? "unknown" : "failed";
+      return this.#moveAction(org, action.id, state, "kernel", result.code);
     });
     return action;
   }

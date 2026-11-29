@@ -82,7 +82,7 @@ The manifest of a bundle is the UTF-8 text of `JSON.stringify({ entry, files })`
 | `proposed` | `approved` or `denied` | A person decides, or the grant is revoked. |
 | `approved` | `applying` or `denied` | The kernel checks the grant again. It commits `applying` before it calls the resource, or `denied` when the check fails. |
 | `applying` | `applied` or `failed` | The resource answered. |
-| `applying` | `unknown` | The kernel started and found the action in `applying`. It does not call the resource. |
+| `applying` | `unknown` | The kernel restarted and found the action in `applying`, or the SQL worker stopped or timed out without reporting whether the effect committed. The kernel does not call the resource again. |
 | `unknown` | `approved` or `denied` | A person retries or drops the action. |
 
 The kernel never applies an action twice on its own. It does not promise exactly once for an effect outside the control database. A person who retries an `unknown` action is told that the first attempt may have taken effect, and the retry is a new decision in the audit log.

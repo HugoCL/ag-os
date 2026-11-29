@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { promisify } from "node:util";
 import { startLocalOwner } from "./server.ts";
+import { SqlPool } from "./sqlite.ts";
 import { Store } from "./store.ts";
 
 const exec = promisify(execFile);
@@ -189,3 +190,25 @@ test("concurrent SQLite approvals start one effect", async (t) => {
   assert.equal((await store.decideAction(org, id, "approve")).state, "applied");
   assert.equal(count(), 1);
 });
+
+for (const code of ["sql_timeout", "sql_worker"]) {
+  test(`SQLite approval can be dropped after ${code} following a commit`, async (t) => {
+    const { path, store, org, id, count } = await fixture(t, "sqlite");
+    t.after(() => store.close());
+    const run = SqlPool.prototype.run;
+    t.mock.method(SqlPool.prototype, "run", async function (this: SqlPool, request: Parameters<typeof run>[0]) {
+      assert.equal((await run.call(this, request)).status, "done");
+      return { status: "error", code, message: code };
+    });
+    assert.equal((await store.decideAction(org, id, "approve")).state, "unknown");
+    assert.equal(count(), 1);
+    using db = new DatabaseSync(path, { readOnly: true });
+    const outcome = db
+      .prepare(`SELECT json_extract(detail, '$.status') AS status FROM audit_event
+        WHERE kind = 'capability.call' AND json_extract(detail, '$.actionId') = ? ORDER BY sequence DESC LIMIT 1`)
+      .get(id);
+    assert.equal(outcome?.status, "unknown");
+    assert.equal((await store.decideAction(org, id, "drop")).state, "denied");
+    assert.equal(count(), 1);
+  });
+}
