@@ -82,7 +82,7 @@ The manifest of a bundle is the UTF-8 text of `JSON.stringify({ entry, files })`
 | `proposed` | `approved` or `denied` | A person decides, or the grant is revoked. |
 | `approved` | `applying` or `denied` | The kernel checks the grant again. It commits `applying` before it calls the resource, or `denied` when the check fails. |
 | `applying` | `applied` or `failed` | The resource answered. |
-| `applying` | `unknown` | The kernel started and found the action in `applying`. It does not call the resource. |
+| `applying` | `unknown` | The kernel restarted and found the action in `applying`, or the SQL worker stopped or timed out without reporting whether the effect committed. The kernel does not call the resource again. |
 | `unknown` | `approved` or `denied` | A person retries or drops the action. |
 
 The kernel never applies an action twice on its own. It does not promise exactly once for an effect outside the control database. A person who retries an `unknown` action is told that the first attempt may have taken effect, and the retry is a new decision in the audit log.
@@ -245,7 +245,7 @@ Sign-in is OpenID Connect with the authorization code flow and PKCE. The issuer,
 
 A web page that a person visits can try to reach the API from the browser of that person. The API therefore accepts a cookie session only from an origin on its allow list, on the WebSocket upgrade and on every route that changes state. The local owner mode for development listens on the loopback address and needs a random token from a file that only the user of the kernel can read.
 
-Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object manages organization policy and roles and exposes org audit, not access to members' workspaces. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md) and [ADR 0012](adr/0012-org-policy-and-audit-retention.md).
+Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object manages organization policy and roles and exposes org audit. An org admin can list and decide actions in members' workspaces; this does not grant access to other workspace operations. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md) and [ADR 0012](adr/0012-org-policy-and-audit-retention.md).
 
 ## Audit and observations
 

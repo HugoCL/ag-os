@@ -4,24 +4,24 @@
 
 **Blocked by:** 07, 08
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
-- [ ] A grant carries its approval setting for writes, `auto` or `manual`. A read is never held.
-- [ ] A write under a `manual` grant stores an action in state `proposed` and returns the pending form of the call result. The resource is not called.
-- [ ] `agos action list`, `agos action approve`, and `agos action deny` work for the owner of the workspace and for an admin. Anyone else is refused.
-- [ ] One reducer owns the states and transitions that `docs/architecture.md` lists. No other code changes the state of an action, and a transition that the reducer does not list is refused.
-- [ ] Approving an action twice, or from two sessions at the same moment, applies it once.
-- [ ] The kernel commits the state `applying` before it calls the resource, and `applied` or `failed` after. The `applying` commit is on disk before the call, as the audit section of `docs/architecture.md` says.
-- [ ] Before an action moves to `applying`, the kernel checks again that the grant is live, that the resource type is enabled, and that the app still exists. It does this at approval, at recovery, and at a retry. A test revokes the grant between approval and the effect, and the action becomes `denied`.
-- [ ] When the kernel starts and finds an action in `applying`, it moves it to `unknown` and does not call the resource. A person can then retry it or drop it. `agos action retry` warns that the first attempt may have taken effect, and the retry writes its own audit event.
-- [ ] Crash tests stop the kernel at three points. After `approved` and before `applying`, the action is applied after the restart. After `applying` and before the effect, the action is `unknown` and the resource did not change. After the effect and before `applied`, the action is `unknown` and the resource changed once.
-- [ ] The tests above run against `kv` and against `sqlite`, because one keeps its data in the control database and the other does not.
-- [ ] A grant has a limit on actions in `proposed`. A write past the limit is refused with an error code.
-- [ ] Revoking the grant denies its pending actions.
-- [ ] Each transition writes an audit event that names the person who decided, or the kernel when the kernel decided.
-- [ ] Unit. The reducer has a test for every allowed and every refused transition, and `pnpm check` is green.
-- [ ] Live. A scenario script makes a pending write, shows that the resource did not change, approves it, and shows the change. Its output is in the pull request.
-- [ ] Perf. The bench shows that a read under a `manual` grant costs the same as under an `auto` grant, inside the run to run range.
+- [x] A grant carries its approval setting for writes, `auto` or `manual`. A read is never held.
+- [x] A write under a `manual` grant stores an action in state `proposed` and returns the pending form of the call result. The resource is not called.
+- [x] `agos action list`, `agos action approve`, and `agos action deny` work for the owner of the workspace and for an admin. Anyone else is refused.
+- [x] One reducer owns the states and transitions that `docs/architecture.md` lists. No other code changes the state of an action, and a transition that the reducer does not list is refused.
+- [x] Approving an action twice, or from two sessions at the same moment, applies it once.
+- [x] The kernel commits the state `applying` before it calls the resource, and `applied` or `failed` after. The `applying` commit is on disk before the call, as the audit section of `docs/architecture.md` says.
+- [x] Before an action moves to `applying`, the kernel checks again that the grant is live, that the resource type is enabled, and that the app still exists. It does this at approval, at recovery, and at a retry. A test revokes the grant between approval and the effect, and the action becomes `denied`.
+- [x] When the kernel starts and finds an action in `applying`, it moves it to `unknown` and does not call the resource. A person can then retry it or drop it. `agos action retry` warns that the first attempt may have taken effect, and the retry writes its own audit event.
+- [x] Crash tests stop the kernel at three points. After `approved` and before `applying`, the action is applied after the restart. After `applying` and before the effect, the action is `unknown` and the resource did not change. After the effect and before `applied`, the action is `unknown` and the resource changed once.
+- [x] The tests above run against `kv` and against `sqlite`, because one keeps its data in the control database and the other does not.
+- [x] A grant has a limit on actions in `proposed`. A write past the limit is refused with an error code.
+- [x] Revoking the grant denies its pending actions.
+- [x] Each transition writes an audit event that names the person who decided, or the kernel when the kernel decided.
+- [x] Unit. The reducer has a test for every allowed and every refused transition, and `pnpm check` is green.
+- [x] Live. A scenario script makes a pending write, shows that the resource did not change, approves it, and shows the change. Its output is in the pull request.
+- [x] Perf. The bench shows that a read under a `manual` grant costs the same as under an `auto` grant, inside the run to run range.
 
 ## Decisions already made
 

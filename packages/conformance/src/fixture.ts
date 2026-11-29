@@ -3,7 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Kernel, type KernelOptions } from "../../kernel/src/kernel.ts";
 import { Store, type StoreOptions } from "../../kernel/src/store.ts";
-import type { BundleFile, JsonValue, OrgId, ProcessId, Runtime, RuntimeDriver } from "../../protocol/src/index.ts";
+import type {
+  Approval,
+  BundleFile,
+  JsonValue,
+  OrgId,
+  ProcessId,
+  Runtime,
+  RuntimeDriver,
+} from "../../protocol/src/index.ts";
 import { hostileApp } from "./hostile.ts";
 
 /** The guest app of the runtime spike, read as it is: the suite runs it with no change to its logic. */
@@ -33,11 +41,16 @@ export function session(
   const workspace = store.createWorkspace(org, "Conformidad");
   const bundle = store.uploadBundle(org, "server.js", spikeApp);
   const hostileBundle = store.uploadBundle(org, "hostile.js", hostileApp);
-  const app = (name: string, methods = ["get", "put"], files?: { entry: string; files: BundleFile[] }) => {
+  const app = (
+    name: string,
+    methods = ["get", "put"],
+    files?: { entry: string; files: BundleFile[] },
+    approval?: Approval,
+  ) => {
     const bundleId = files ? store.uploadBundle(org, files.entry, files.files).id : bundle.id;
     const created = store.createApp(org, name, workspace.id, bundleId, runtime);
     const resource = store.createResource(org, workspace.id, "kv");
-    const grant = store.createGrant(org, created.id, resource.id, "NOTES", methods);
+    const grant = store.createGrant(org, created.id, resource.id, "NOTES", methods, approval);
     return { app: created, grant, resource };
   };
   const hostile = (name: string, methods = ["get", "put"]) => {

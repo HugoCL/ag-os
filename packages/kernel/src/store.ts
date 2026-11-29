@@ -3,8 +3,12 @@ import { statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  Action,
+  ActionId,
+  ActionState,
   App,
   AppId,
+  Approval,
   AuditCheckpoint,
   AuditEvent,
   AuditKind,
@@ -27,6 +31,7 @@ import type {
   WorkspaceId,
 } from "@ag-os/protocol";
 import { canonicalBundle, DEFAULT_HOST_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { transition } from "./actions.ts";
 import { Audit } from "./audit.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
@@ -35,7 +40,17 @@ import { type ResourceMethod, resourceType } from "./resources.ts";
 import { type SqlMode, SqlPool } from "./sqlite.ts";
 
 const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const MAX_PROPOSED = 100;
+const ACTION_FIELDS = "a.id, a.grant_id AS grantId, a.method, a.args, a.state";
 type ReadRefs = Pick<Observation, "processId" | "grantId" | "resourceId">;
+
+function actionFrom(row: Record<string, unknown>): Action {
+  return { ...row, args: JSON.parse(row.args as string) } as Action;
+}
+
+function isUnknownOutcome(code: string, callId?: string): boolean {
+  return callId !== undefined && (code === "sql_timeout" || code === "sql_worker");
+}
 
 /** The refusals that a guest can see. Each one is a code and a short message. */
 const REFUSALS = {
@@ -47,6 +62,7 @@ const REFUSALS = {
   unknown_method: "El tipo de recurso no tiene ese método.",
   method_not_granted: "La grant no permite ese método.",
   invalid_arguments: "Argumentos no válidos.",
+  action_limit: "La grant alcanzó el límite de acciones pendientes.",
   disk_full: "Espacio libre insuficiente en el volumen de datos.",
   internal: "Error interno del kernel.",
 } as const;
@@ -336,9 +352,17 @@ export class Store {
     });
   }
 
-  createGrant(scope: Scope, appId: unknown, resourceId: unknown, binding: unknown, methods: unknown): Grant {
+  createGrant(
+    scope: Scope,
+    appId: unknown,
+    resourceId: unknown,
+    binding: unknown,
+    methods: unknown,
+    approval: unknown = "auto",
+  ): Grant {
     const { org, actor } = scopeOf(scope);
     if (typeof binding !== "string" || !BINDING.test(binding)) throw new StoreInputError("Binding no válido.");
+    if (approval !== "auto" && approval !== "manual") throw new StoreInputError("Aprobación no válida.");
     if (
       !Array.isArray(methods) ||
       methods.length === 0 ||
@@ -384,17 +408,18 @@ export class Store {
         resourceId: resourceId as ResourceId,
         binding,
         methods: [...methods],
+        approval,
       };
       this.#db
         .prepare(
-          "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods) VALUES (?, ?, ?, ?, ?, ?)",
+          "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, approval) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(org, grant.id, grant.appId, grant.resourceId, binding, JSON.stringify(grant.methods));
+        .run(org, grant.id, grant.appId, grant.resourceId, binding, JSON.stringify(grant.methods), approval);
       this.#appendAudit(
         org,
         "grant.create",
         grant.id,
-        { appId: grant.appId, resourceId: grant.resourceId, binding },
+        { appId: grant.appId, resourceId: grant.resourceId, binding, approval },
         actor ?? undefined,
       );
       return grant;
@@ -408,7 +433,8 @@ export class Store {
         typeof grantId === "string"
           ? this.#db
               .prepare(
-                `SELECT g.id, g.app_id AS appId, g.resource_id AS resourceId, g.binding, g.methods FROM capability_grant g
+                `SELECT g.id, g.app_id AS appId, g.resource_id AS resourceId, g.binding, g.methods, g.approval
+                FROM capability_grant g
                 JOIN app a ON a.org_id = g.org_id AND a.id = g.app_id
                 JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
                 WHERE g.org_id = ? AND g.id = ? AND w.owner_id IS ? AND g.revoked_at IS NULL`,
@@ -420,8 +446,109 @@ export class Store {
         .prepare("UPDATE capability_grant SET revoked_at = ? WHERE org_id = ? AND id = ?")
         .run(new Date().toISOString(), org, grantId as string);
       this.#appendAudit(org, "grant.revoke", grantId as string, null, actor ?? undefined);
+      const proposed = this.#db
+        .prepare("SELECT id FROM action WHERE org_id = ? AND grant_id = ? AND state = 'proposed'")
+        .all(org, grantId as string);
+      for (const action of proposed) {
+        this.#moveAction(org, action.id as ActionId, "denied", actor ?? "local-owner", "grant_revoked");
+      }
       return { ...row, methods: JSON.parse(row.methods as string) } as Grant;
     });
+  }
+
+  listActions(scope: Scope, workspaceId?: unknown): Action[] {
+    const { org, actor } = scopeOf(scope);
+    const admin = typeof scope !== "string" && scope.role === "admin";
+    if (workspaceId !== undefined) {
+      if (
+        typeof workspaceId !== "string" ||
+        !this.#db
+          .prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ? AND (? OR owner_id IS ?)")
+          .get(org, workspaceId, Number(admin), actor)
+      ) {
+        throw new StoreInputError("Workspace no disponible.");
+      }
+    }
+    return this.#db
+      .prepare(`SELECT ${ACTION_FIELDS} FROM action a
+        JOIN capability_grant g ON g.org_id = a.org_id AND g.id = a.grant_id
+        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
+        JOIN workspace w ON w.org_id = r.org_id AND w.id = r.workspace_id
+        WHERE a.org_id = ? AND (? OR w.owner_id IS ?) AND (? IS NULL OR w.id = ?)
+        ORDER BY a.rowid`)
+      .all(
+        org,
+        Number(admin),
+        actor,
+        (workspaceId as string | undefined) ?? null,
+        (workspaceId as string | undefined) ?? null,
+      )
+      .map(actionFrom);
+  }
+
+  async decideAction(scope: Scope, id: unknown, decision: unknown): Promise<Action> {
+    if (decision !== "approve" && decision !== "deny" && decision !== "retry" && decision !== "drop") {
+      throw new StoreInputError("Decisión de acción no válida.");
+    }
+    const { org, actor } = scopeOf(scope);
+    const admin = typeof scope !== "string" && scope.role === "admin";
+    const { action, apply } = transaction(this.#db, () => {
+      const row =
+        typeof id === "string" &&
+        this.#db
+          .prepare(`SELECT ${ACTION_FIELDS} FROM action a
+          JOIN capability_grant g ON g.org_id = a.org_id AND g.id = a.grant_id
+          JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
+          JOIN workspace w ON w.org_id = r.org_id AND w.id = r.workspace_id
+          WHERE a.org_id = ? AND a.id = ? AND (? OR w.owner_id IS ?)`)
+          .get(org, id, Number(admin), actor);
+      if (!row) throw new StoreInputError("Acción no disponible.");
+      const action = actionFrom(row);
+      if (decision === "approve" && ["approved", "applying", "applied", "failed"].includes(action.state)) {
+        return { action, apply: false };
+      }
+      const expected = decision === "retry" || decision === "drop" ? "unknown" : "proposed";
+      if (action.state !== expected) throw new StoreInputError("Transición de acción no permitida.");
+      const apply = decision === "approve" || decision === "retry";
+      action.state = this.#moveAction(org, action.id, apply ? "approved" : "denied", actor ?? "local-owner", decision);
+      return { action, apply };
+    });
+    return apply ? this.#applyAction(org, action) : action;
+  }
+
+  async recoverActions(): Promise<void> {
+    const approved = transaction(this.#db, () => {
+      const applying = this.#db.prepare("SELECT org_id, id FROM action WHERE state = 'applying'").all();
+      for (const row of applying) {
+        this.#moveAction(row.org_id as OrgId, row.id as ActionId, "unknown", "kernel", "recovery");
+      }
+      return this.#db.prepare(`SELECT a.org_id, ${ACTION_FIELDS} FROM action a WHERE a.state = 'approved'`).all();
+    });
+    for (const { org_id, ...row } of approved) await this.#applyAction(org_id as OrgId, actionFrom(row));
+  }
+
+  #moveAction(
+    org: OrgId,
+    id: ActionId,
+    to: ActionState,
+    actor: NonNullable<AuditEvent["actorId"]>,
+    reason: string,
+    proposal?: { grantId: GrantId; processId: ProcessId; method: string; args: JsonValue[] },
+  ): ActionState {
+    const row = this.#db.prepare("SELECT state FROM action WHERE org_id = ? AND id = ?").get(org, id);
+    const from = (row?.state as ActionState | undefined) ?? null;
+    const state = transition(from, to);
+    if (proposal && from === null) {
+      this.#db
+        .prepare(
+          "INSERT INTO action (org_id, id, grant_id, process_id, method, args, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(org, id, proposal.grantId, proposal.processId, proposal.method, JSON.stringify(proposal.args), state);
+    } else {
+      this.#db.prepare("UPDATE action SET state = ? WHERE org_id = ? AND id = ?").run(state, org, id);
+    }
+    this.#appendAudit(org, "action.transition", id, { from, to: state, reason }, actor);
+    return state;
   }
 
   /** Records a new process and returns what a driver needs to start it: the code and the binding names. */
@@ -533,7 +660,7 @@ export class Store {
   }
 
   /**
-   * The only path from a guest to a resource. Control-plane effects commit with their audit event;
+   * The only path from a guest to a resource. Automatic control-plane effects commit with their audit event;
    * SQL effects write a start record before running and a result record when they finish.
    */
   async dispatch(
@@ -548,7 +675,23 @@ export class Store {
       if (!("implementation" in call)) {
         return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call));
       }
-      const { implementation, appId, resourceId, grantId, args: parsed } = call;
+      const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
+      if (implementation.write && approval === "manual") {
+        return transaction(this.#db, () => {
+          if (!parseJsonValue([{ args: parsed }]).ok) {
+            return this.#recordCall(org, processId, binding, method, refuse("invalid_arguments"));
+          }
+          const count = this.#db
+            .prepare("SELECT count(*) AS count FROM action WHERE org_id = ? AND grant_id = ? AND state = 'proposed'")
+            .get(org, grantId)?.count;
+          if (Number(count) >= MAX_PROPOSED) {
+            return this.#recordCall(org, processId, binding, method, refuse("action_limit"));
+          }
+          const actionId = randomUUID() as ActionId;
+          this.#moveAction(org, actionId, "proposed", "kernel", "call", { grantId, processId, method, args: parsed });
+          return this.#recordCall(org, processId, binding, method, { status: "pending", actionId });
+        });
+      }
       const refs = { processId, grantId, resourceId };
       if ("sql" in implementation)
         return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed);
@@ -582,12 +725,15 @@ export class Store {
     result: CallResult,
     read?: ReadRefs,
     callId?: string,
+    actionId?: ActionId,
   ) {
     const detail: Record<string, JsonValue> = { binding, method, status: result.status };
     if (callId) detail.callId = callId;
+    if (result.status === "pending") detail.actionId = result.actionId;
+    else if (actionId) detail.actionId = actionId;
     if (result.status === "error") {
       detail.code = result.code;
-      if (callId && (result.code === "sql_timeout" || result.code === "sql_worker")) detail.status = "unknown";
+      if (isUnknownOutcome(result.code, callId)) detail.status = "unknown";
     }
     const sequence = this.#appendAudit(org, "capability.call", process, detail);
     if (read && result.status === "done") {
@@ -601,19 +747,82 @@ export class Store {
   async #dispatchSql(org: OrgId, refs: ReadRefs, binding: string, mode: SqlMode, app: AppId, args: JsonValue[]) {
     const callId = mode === "exec" ? randomUUID() : undefined;
     if (callId) {
-      this.#db.exec("PRAGMA synchronous = FULL");
-      try {
-        transaction(this.#db, () =>
-          this.#appendAudit(org, "capability.effect.start", refs.processId, { binding, method: mode, callId }),
-        );
-      } finally {
-        this.#db.exec("PRAGMA synchronous = NORMAL");
-      }
+      this.#durable(() =>
+        this.#appendAudit(org, "capability.effect.start", refs.processId, { binding, method: mode, callId }),
+      );
     }
-    const result = await this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
+    const result = await this.#runSql(org, app, mode, args);
     return transaction(this.#db, () =>
       this.#recordCall(org, refs.processId, binding, mode, result, mode === "query" ? refs : undefined, callId),
     );
+  }
+
+  #durable<T>(write: () => T): T {
+    this.#db.exec("PRAGMA synchronous = FULL");
+    try {
+      return transaction(this.#db, write);
+    } finally {
+      this.#db.exec("PRAGMA synchronous = NORMAL");
+    }
+  }
+
+  #runSql(org: OrgId, app: AppId, mode: SqlMode, args: JsonValue[]) {
+    return this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
+  }
+
+  async #applyAction(org: OrgId, action: Action): Promise<Action> {
+    const effect = this.#durable(() => {
+      const row = this.#db
+        .prepare(`SELECT g.app_id, g.resource_id, g.binding, g.methods, r.type, a.process_id
+          FROM action a
+          JOIN capability_grant g ON g.org_id = a.org_id AND g.id = a.grant_id AND g.revoked_at IS NULL
+          JOIN app ON app.org_id = g.org_id AND app.id = g.app_id
+          JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
+          WHERE a.org_id = ? AND a.id = ?`)
+        .get(org, action.id);
+      const type = row && resourceType(row.type as string);
+      const method = type && Object.hasOwn(type.methods, action.method) ? type.methods[action.method] : undefined;
+      if (!row || !method?.write || !(JSON.parse(row.methods as string) as string[]).includes(action.method)) {
+        action.state = this.#moveAction(org, action.id, "denied", "kernel", "grant_unavailable");
+        return;
+      }
+      if (!this.#policy.enabled(org, row.type as string)) {
+        action.state = this.#moveAction(org, action.id, "denied", "kernel", "resource_disabled");
+        return;
+      }
+      if (method.addsData && this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) {
+        action.state = this.#moveAction(org, action.id, "denied", "kernel", "disk_full");
+        return;
+      }
+      action.state = this.#moveAction(org, action.id, "applying", "kernel", "start");
+      const process = row.process_id as ProcessId;
+      const binding = row.binding as string;
+      const callId = "sql" in method ? randomUUID() : undefined;
+      if (callId) {
+        this.#appendAudit(org, "capability.effect.start", process, {
+          binding,
+          method: action.method,
+          callId,
+          actionId: action.id,
+        });
+      }
+      return { method, process, binding, callId, app: row.app_id as AppId, resource: row.resource_id as string };
+    });
+    if (!effect) return action;
+    const { method, process, binding, callId, app, resource } = effect;
+    const recordOutcome = (result: CallResult) => {
+      this.#recordCall(org, process, binding, action.method, result, undefined, callId, action.id);
+      if (result.status !== "error") return this.#moveAction(org, action.id, "applied", "kernel", "done");
+      const state = isUnknownOutcome(result.code, callId) ? "unknown" : "failed";
+      return this.#moveAction(org, action.id, state, "kernel", result.code);
+    };
+    if ("sql" in method) {
+      const result = await this.#runSql(org, app, method.sql, action.args);
+      action.state = transaction(this.#db, () => recordOutcome(result));
+    } else {
+      action.state = transaction(this.#db, () => recordOutcome(this.#runControl(method, org, resource, action.args)));
+    }
+    return action;
   }
 
   #resolveCall(
@@ -624,7 +833,14 @@ export class Store {
     rawArgs: unknown,
   ):
     | CallResult
-    | { implementation: ResourceMethod; appId: AppId; resourceId: ResourceId; grantId: GrantId; args: JsonValue[] } {
+    | {
+        implementation: ResourceMethod;
+        appId: AppId;
+        resourceId: ResourceId;
+        grantId: GrantId;
+        approval: Approval;
+        args: JsonValue[];
+      } {
     const process = this.#db
       .prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?")
       .get(org, processId);
@@ -632,7 +848,7 @@ export class Store {
     if (process.state !== "running") return refuse("process_stopped");
     const grant = this.#db
       .prepare(
-        `SELECT g.id AS grant_id, g.methods, r.id AS resource_id, r.type FROM capability_grant g
+        `SELECT g.id AS grant_id, g.approval, g.methods, r.id AS resource_id, r.type FROM capability_grant g
         JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
         WHERE g.org_id = ? AND g.app_id = ? AND g.binding = ? AND g.revoked_at IS NULL`,
       )
@@ -658,6 +874,7 @@ export class Store {
       appId: process.app_id as AppId,
       resourceId: grant.resource_id as ResourceId,
       grantId: grant.grant_id as GrantId,
+      approval: grant.approval as Approval,
       args: args.value,
     };
   }

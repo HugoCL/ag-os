@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExitReason, GuestCalls, ProcessSpec, RuntimeDriver } from "../../protocol/src/index.ts";
 import { GuestError } from "../../protocol/src/index.ts";
-import { Kernel } from "./kernel.ts";
+import { Kernel, type KernelOptions } from "./kernel.ts";
 import { Store } from "./store.ts";
 
 function fakeDriver() {
@@ -32,7 +32,7 @@ function fakeDriver() {
   return { driver, spawned };
 }
 
-function fixture(t: { after(fn: () => void | Promise<void>): void }) {
+function fixture(t: { after(fn: () => void | Promise<void>): void }, options?: KernelOptions) {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, "control.sqlite"));
@@ -40,15 +40,15 @@ function fixture(t: { after(fn: () => void | Promise<void>): void }) {
   const workspace = store.createWorkspace(org, "Taller");
   const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
   const { driver, spawned } = fakeDriver();
-  const kernel = new Kernel(store, { container: () => driver });
+  const kernel = new Kernel(store, { container: () => driver }, options);
   t.after(async () => {
     await kernel.shutdown();
     await store.close();
   });
-  const app = (name: string) => {
+  const app = (name: string, approval: "auto" | "manual" = "auto") => {
     const created = store.createApp(org, name, workspace.id, bundle.id, "container");
     const resource = store.createResource(org, workspace.id, "kv");
-    store.createGrant(org, created.id, resource.id, "NOTES", ["get", "put"]);
+    store.createGrant(org, created.id, resource.id, "NOTES", ["get", "put"], approval);
     return created;
   };
   return { store, org, kernel, spawned, app };
@@ -156,6 +156,18 @@ test("enforces per-process concurrency and rate limits independently across apps
     .filter(Boolean);
   assert.equal(auditedCodes.filter((code) => code === "too_many_concurrent_calls").length, 1);
   assert.equal(auditedCodes.filter((code) => code === "rate_limited").length, 1);
+});
+
+test("a write that becomes pending still consumes a guest call slot", async (t) => {
+  const { store, org, kernel, spawned, app } = fixture(t, { limits: { maxCallsPerSecond: 1 }, clock: () => 0 });
+  await kernel.startApp(org, app("Manual", "manual").id);
+  const guest = spawned[0];
+  assert.ok(guest);
+  assert.equal((await guest.calls.call("NOTES", "put", ["k", 1])).status, "pending");
+  const next = await guest.calls.call("NOTES", "put", ["k", 2]);
+  assert.equal(next.status, "error");
+  assert.equal(next.code, "rate_limited");
+  assert.equal(store.listActions(org).length, 1);
 });
 
 test("reconciles stale running processes on kernel restart so process quotas recover", async (t) => {
