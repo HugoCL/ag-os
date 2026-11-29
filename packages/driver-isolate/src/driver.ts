@@ -505,6 +505,7 @@ class WorkspaceBox {
   #options: { runtime: string; logDir: string; sandbox: boolean; getImage: () => Promise<string> };
   #channel: WorkspaceChannel | undefined;
   #channelLimits: ProcessLimits | undefined;
+  #pendingChannel: WorkspaceChannel | undefined;
   #starting: Promise<WorkspaceChannel> | undefined;
   #processes = new Map<ProcessId, LiveProcessEntry>();
   #closed = false;
@@ -560,13 +561,20 @@ class WorkspaceBox {
     const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
     const stderrLogPath = join(this.#options.logDir, `${this.#workspaceId}.stderr.log`);
     const channel = new WorkspaceChannel(child, name, limits, stderrLogPath);
+    this.#pendingChannel = channel;
     const supervisorToken = randomBytes(32).toString("hex");
     const kernelToken = randomBytes(32).toString("hex");
     try {
       await channel.start(supervisorToken, kernelToken, !this.#options.sandbox);
+      if (this.#closed) {
+        await channel.kill("stopped");
+        throw new GuestError("start_failed", "La app no pudo iniciar.");
+      }
     } catch (error) {
-      await channel.kill("exited");
+      await channel.kill(this.#closed ? "stopped" : "exited");
       throw error;
+    } finally {
+      if (this.#pendingChannel === channel) this.#pendingChannel = undefined;
     }
     this.#channel = channel;
     this.#channelLimits = limits;
@@ -700,6 +708,9 @@ class WorkspaceBox {
   async shutdown(): Promise<void> {
     this.#closed = true;
     for (const entry of [...this.#processes.values()]) entry.terminate("stopped");
+    const pending = this.#pendingChannel;
+    if (pending) await pending.kill("stopped");
+    if (this.#starting) await this.#starting.catch(() => {});
     await this.stopContainer("stopped");
   }
 }
