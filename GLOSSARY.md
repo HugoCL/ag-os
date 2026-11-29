@@ -36,7 +36,7 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
 | App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
 | AppDraft | An owner-scoped draft record in the kernel that holds a validated `AppSpec` and optional source provenance in state `previewed`, `cancelled`, or `confirmed`. Confirming it compiles the spec with a trusted template into a Bundle and creates one App. |
-| UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks produced by `displayUi` and rendered by the trusted `UiSurface` component in chat, draft previews, and running checklist apps. |
+| UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks rendered by the trusted `UiSurface` component. In chat the model produces it through `displayUi`. Draft previews and running checklist apps build it from the `AppSpec` and the checklist state. |
 | Chat snapshot | An immutable read-only copy of eligible chat content. |
 | Share grant | A revocable record giving one named user in the same org read-only access to an immutable Chat snapshot. Unlike a Grant, which gives an App access to a Resource through a binding, a share grant grants no access to a workspace, live chat, Bundle, or process. |
 | App Gateway | The trusted HTTP entry point that checks identity and app access before serving a published App. |

@@ -100,7 +100,7 @@ To configure the Shell build, chat at `/shell`, and approved MCP sources, set th
 | `AGOS_MODEL_ENDPOINT` | Base URL of the approved OpenAI-compatible endpoint. Use HTTPS, or HTTP on loopback for a local model. |
 | `AGOS_MODEL_NAME` | Model name at that endpoint. |
 | `AGOS_MODEL_API_KEY` | Optional API key for the endpoint. |
-| `AGOS_MODEL_TOOLS` | Optional comma-separated tool list accepting `display-ui` for generative UI and `app-draft` for checklist app drafts and source-row drafts. Leave unset for text-only chat, which omits tools from model requests. |
+| `AGOS_MODEL_TOOLS` | Optional comma-separated tool list accepting `display-ui` for generative UI and `app-draft` for checklist app drafts and source-row drafts. Leave unset for text-only chat. A turn with selected MCP sources still sends the model the source-reading tool. |
 | `AGOS_MCP_POLICY_FILE` | Optional path to a JSON array of approved read-only MCP sources. Each entry defines `id`, `label`, an exact HTTPS `endpoint`, a read-only tool `method`, `credentialEnv`, `grants` with `orgId`, `workspaceId`, and `userId`, and an optional `disabled` boolean. The kernel re-reads the file without a restart. |
 | `AGOS_MCP_CREDENTIAL_*` | Environment variable holding the bearer token for an approved MCP source, named by that source's `credentialEnv` field. The variable name must start with `AGOS_MCP_CREDENTIAL_`. |
 | `AGOS_MCP_ALLOW_EXTERNAL_MODEL` | Optional. Set to `1` to allow sending MCP source data or source-backed chat history to a non-loopback `AGOS_MODEL_ENDPOINT`. Without it, MCP sources require a loopback model endpoint. |
