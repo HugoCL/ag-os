@@ -36,8 +36,77 @@ function fixture(t: TestContext, origin: string) {
     assert.equal(typeof redeemed, "object");
     return (redeemed as { value: string }).value;
   };
-  return { file, store, org, routes, session };
+  return { file, store, org, routes, session, owner, app, bundle, place };
 }
+
+test("provider links and policies are scoped to one App, org, and current owner", (t) => {
+  const origin = "https://notes.apps.example";
+  const { store, org, owner, app, file, place, bundle } = fixture(t, origin);
+  const access = store.appAccess;
+  const provider = { id: "alt", key: "approved-client", label: "Alt" };
+  access.configureProviders(org, new Map([[app.id, [provider]]]));
+  const otherOrg = store.createOrg();
+  const otherSession = store.identity.signIn(otherOrg, OLD, "owner", owner.email, "member", Date.now() + 10_000);
+  const other = store.identity.authenticate(otherOrg, OLD, "session", otherSession);
+  assert.ok(other);
+  assert.equal(access.settings(other, app.id), undefined);
+  assert.equal(access.startLink(other, app.id, provider.id, "the-browser"), undefined);
+  const publication = access.route(origin);
+  assert.ok(publication);
+  const start = access.startLink(owner, app.id, provider.id, "the-browser");
+  assert.ok(start);
+  const code = new URL(start).searchParams.get("code");
+  assert.ok(code);
+  const attempt = access.spendLink(publication, code);
+  assert.ok(attempt);
+  const verified = { iss: NEW, sub: "verified" };
+  const proof = access.verifyLink(publication, attempt, verified);
+  assert.ok(proof);
+  assert.equal(access.completeLink(other, app.id, proof, "the-browser"), false);
+  assert.equal(access.completeLink(owner, app.id, proof, "the-browser"), true);
+  assert.equal(access.changePolicy(owner, app.id, provider.id), true);
+  const policy = access.policy(publication);
+  const session = access.signIn(publication, policy, verified, 60_000);
+  assert.equal(typeof session, "object");
+  if (typeof session === "string") return;
+  assert.equal(typeof access.authorize(origin, session.value), "object");
+
+  const created = store.createApp(owner, "Nueva", place.id, bundle.id, "container");
+  const createdOrigin = "https://new.apps.example";
+  access.publish(
+    org,
+    new Map([
+      [origin, app.id],
+      [createdOrigin, created.id],
+    ]),
+  );
+  const createdRoute = access.route(createdOrigin);
+  assert.ok(createdRoute);
+  assert.deepEqual(access.policy(createdRoute), { provider: null, version: 0 });
+
+  const nextSession = store.identity.signIn(
+    org,
+    OLD,
+    "next-owner",
+    "other@example.test",
+    "member",
+    Date.now() + 10_000,
+  );
+  const next = store.identity.authenticate(org, OLD, "session", nextSession);
+  assert.ok(next);
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  db.prepare("UPDATE workspace SET owner_id = ? WHERE org_id = ? AND id = ?").run(next.id, org, place.id);
+  assert.equal(access.authorize(origin, session.value), "not_owner");
+  assert.equal(access.signIn(publication, policy, verified, 60_000), "not_owner");
+  assert.equal(access.changePolicy(owner, app.id, null), false);
+
+  access.configureProviders(org, new Map());
+  assert.equal(access.authorize(origin, session.value), "invalid");
+  assert.equal(access.policy(publication).provider, provider.key, "removing the provider does not restore default");
+  assert.equal(access.changePolicy(next, app.id, null), true);
+  assert.equal(access.policy(publication).provider, null);
+});
 
 test("an App session from a provider the kernel no longer trusts stops opening the App", (t) => {
   const origin = "https://notes.apps.example";

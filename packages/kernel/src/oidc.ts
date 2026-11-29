@@ -7,17 +7,25 @@ import * as oidc from "openid-client";
 import type { IdentityStore } from "./identity-store.ts";
 
 const CALLBACK = "/auth/callback";
-const ATTEMPT_TTL = 600;
+export const ATTEMPT_TTL = 600;
 const ATTEMPT_HEADER = { alg: "dir", enc: "A256GCM", typ: "agos-oidc-attempt+jwt" };
 
 type TokenAuthMethod = "client_secret_basic" | "client_secret_post";
+
+export type OidcClientSettings = {
+  issuer: URL;
+  clientId: string;
+  clientSecret: string;
+  tokenAuthMethod: TokenAuthMethod | undefined;
+  allowLoopbackHttp: boolean;
+};
 
 function tokenAuthMethod(value: string | undefined): TokenAuthMethod | undefined {
   if (value === undefined || value === "client_secret_basic" || value === "client_secret_post") return value;
   throw new Error("AGOS_OIDC_TOKEN_AUTH_METHOD requiere client_secret_basic o client_secret_post.");
 }
 
-function configuredUrl(value: string, allowLoopbackHttp: boolean) {
+export function configuredUrl(value: string, allowLoopbackHttp: boolean) {
   const url = new URL(value);
   if (
     url.username ||
@@ -75,7 +83,7 @@ export function identityConfig(env: NodeJS.ProcessEnv = process.env) {
 type Config = ReturnType<typeof identityConfig>;
 export type Credential = { kind: "session" | "api_token"; value: string };
 
-function readCookie(request: IncomingMessage, name: string) {
+export function readCookie(request: IncomingMessage, name: string) {
   const matches = request.headers.cookie
     ?.split(";")
     .map((pair) => pair.trim())
@@ -90,18 +98,17 @@ export type AppHandoff = {
 };
 const BINDING = /^[0-9a-f]{64}$/;
 
-export async function createOidc(
-  config: Config,
-  store: IdentityStore,
-  org: OrgId,
-  onLogout: (session: string) => void,
-  handoff?: AppHandoff,
-) {
-  const secure = config.redirect.protocol === "https:";
-  const sessionName = secure ? "__Host-agos_session" : "agos_session";
-  const attemptName = secure ? "__Host-agos_oidc" : "agos_oidc";
-  const cookie = (name: string, value: string, ttl: number) =>
-    `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}${secure ? "; Secure" : ""}`;
+export async function oidcClient(config: OidcClientSettings, restrictOrigin = false) {
+  const endpoint = (value: string) => {
+    const url = new URL(value);
+    if (
+      (url.protocol !== "https:" &&
+        !(config.allowLoopbackHttp && url.protocol === "http:" && url.hostname === "127.0.0.1")) ||
+      (restrictOrigin && (url.origin !== config.issuer.origin || url.username || url.password || url.hash))
+    ) {
+      throw new Error("El proveedor OIDC debe usar endpoints HTTPS autorizados.");
+    }
+  };
   const clientAuth = {
     client_secret_basic: oidc.ClientSecretBasic(config.clientSecret),
     client_secret_post: oidc.ClientSecretPost(config.clientSecret),
@@ -117,31 +124,71 @@ export async function createOidc(
   };
   const authenticateClient: oidc.ClientAuth = (metadata, ...args) => clientAuth[method(metadata)](metadata, ...args);
   const client = await oidc.discovery(config.issuer, config.clientId, undefined, authenticateClient, {
+    ...(restrictOrigin
+      ? {
+          [oidc.customFetch]: (input, init) => {
+            endpoint(input);
+            const { body, ...options } = init;
+            return fetch(input, { ...options, body: body ?? null, redirect: "error" });
+          },
+        }
+      : {}),
     execute: config.allowLoopbackHttp
       ? [oidc.allowInsecureRequests, oidc.enableNonRepudiationChecks]
       : [oidc.enableNonRepudiationChecks],
   });
   method(client.serverMetadata());
   // The test switch should not make a non-loopback endpoint eligible for plaintext.
-  for (const endpoint of [
+  for (const value of [
     client.serverMetadata().authorization_endpoint,
     client.serverMetadata().token_endpoint,
     client.serverMetadata().jwks_uri,
   ]) {
-    if (!endpoint) throw new Error("El proveedor OIDC no anuncia los endpoints requeridos.");
-    const url = new URL(endpoint);
-    if (
-      url.protocol !== "https:" &&
-      !(config.allowLoopbackHttp && url.protocol === "http:" && url.hostname === "127.0.0.1")
-    ) {
-      throw new Error("El proveedor OIDC debe usar HTTPS.");
-    }
+    if (!value) throw new Error("El proveedor OIDC no anuncia los endpoints requeridos.");
+    endpoint(value);
   }
+  return client;
+}
 
+export async function startOidc(client: oidc.Configuration, redirect: URL, scope: string) {
+  const attempt = {
+    state: oidc.randomState(),
+    nonce: oidc.randomNonce(),
+    verifier: oidc.randomPKCECodeVerifier(),
+  };
+  const destination = oidc.buildAuthorizationUrl(client, {
+    redirect_uri: redirect.href,
+    scope,
+    response_type: "code",
+    state: attempt.state,
+    nonce: attempt.nonce,
+    code_challenge_method: "S256",
+    code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
+  });
+  return { attempt, destination };
+}
+
+export async function finishOidc(
+  client: oidc.Configuration,
+  redirect: URL,
+  search: string,
+  attempt: Awaited<ReturnType<typeof startOidc>>["attempt"],
+) {
+  const callback = new URL(redirect);
+  callback.search = search;
+  return (
+    await oidc.authorizationCodeGrant(client, callback, {
+      pkceCodeVerifier: attempt.verifier,
+      expectedState: attempt.state,
+      expectedNonce: attempt.nonce,
+    })
+  ).claims();
+}
+
+export function oidcAttempts() {
   const attemptKey = randomBytes(32);
-  async function readAttempt(request: IncomingMessage) {
-    const value = readCookie(request, attemptName);
-    if (!value || value.length > 1024) return;
+  async function read(value: string | undefined) {
+    if (!value || value.length > 2048) return;
     try {
       const { payload } = await jwtDecrypt(value, attemptKey, {
         typ: ATTEMPT_HEADER.typ,
@@ -149,27 +196,45 @@ export async function createOidc(
         contentEncryptionAlgorithms: [ATTEMPT_HEADER.enc],
         requiredClaims: ["exp", "jti"],
       });
-      const { jti, state, nonce, verifier, shell, app, binding } = payload;
+      const { jti, state, nonce, verifier } = payload;
       if (
         typeof jti === "string" &&
         typeof state === "string" &&
         typeof nonce === "string" &&
-        typeof verifier === "string" &&
-        (app === undefined || (typeof app === "string" && typeof binding === "string"))
+        typeof verifier === "string"
       ) {
-        return {
-          id: jti,
-          state,
-          nonce,
-          verifier,
-          shell: shell === true,
-          back: app === undefined ? undefined : { app, binding: binding as string },
-        };
+        return { payload, id: jti, state, nonce, verifier };
       }
     } catch {
       return;
     }
   }
+  return {
+    read,
+    seal(payload: ConstructorParameters<typeof EncryptJWT>[0]) {
+      return new EncryptJWT(payload)
+        .setProtectedHeader(ATTEMPT_HEADER)
+        .setJti(randomUUID())
+        .setExpirationTime(`${ATTEMPT_TTL}s`)
+        .encrypt(attemptKey);
+    },
+  };
+}
+
+export async function createOidc(
+  config: Config,
+  store: IdentityStore,
+  org: OrgId,
+  onLogout: (session: string) => void,
+  handoff?: AppHandoff,
+) {
+  const secure = config.redirect.protocol === "https:";
+  const sessionName = secure ? "__Host-agos_session" : "agos_session";
+  const attemptName = secure ? "__Host-agos_oidc" : "agos_oidc";
+  const cookie = (name: string, value: string, ttl: number) =>
+    `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}${secure ? "; Secure" : ""}`;
+  const client = await oidcClient(config);
+  const attempts = oidcAttempts();
   const originAllowed = (request: IncomingMessage) => config.origins.has(request.headers.origin ?? "");
   const session = (request: IncomingMessage) => {
     const value = readCookie(request, sessionName);
@@ -203,44 +268,23 @@ export async function createOidc(
         const back = user && handoff.issue(user, app, binding);
         if (back) return response.writeHead(303, { location: back.href }).end();
       }
-      const attempt = {
-        state: oidc.randomState(),
-        nonce: oidc.randomNonce(),
-        verifier: oidc.randomPKCECodeVerifier(),
+      const { attempt, destination } = await startOidc(client, config.redirect, "openid email");
+      const browser = await attempts.seal({
+        ...attempt,
         ...(app && binding ? { app, binding } : {}),
-      };
-      const destination = oidc.buildAuthorizationUrl(client, {
-        redirect_uri: config.redirect.href,
-        scope: "openid email",
-        response_type: "code",
-        state: attempt.state,
-        nonce: attempt.nonce,
-        code_challenge_method: "S256",
-        code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
+        shell: url.pathname === "/auth/shell/login",
       });
-      const browser = await new EncryptJWT({ ...attempt, shell: url.pathname === "/auth/shell/login" })
-        .setProtectedHeader(ATTEMPT_HEADER)
-        .setJti(randomUUID())
-        .setExpirationTime(`${ATTEMPT_TTL}s`)
-        .encrypt(attemptKey);
       return response
         .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })
         .end();
     }
 
     if (request.method === "GET" && url.pathname === CALLBACK) {
-      const attempt = await readAttempt(request);
+      const attempt = await attempts.read(readCookie(request, attemptName));
       if (!attempt) return response.writeHead(401).end("No se pudo iniciar sesión.");
       let claims: ReturnType<oidc.TokenEndpointResponseHelpers["claims"]>;
       try {
-        const callback = new URL(config.redirect);
-        callback.search = url.search;
-        const tokens = await oidc.authorizationCodeGrant(client, callback, {
-          pkceCodeVerifier: attempt.verifier,
-          expectedState: attempt.state,
-          expectedNonce: attempt.nonce,
-        });
-        claims = tokens.claims();
+        claims = await finishOidc(client, config.redirect, url.search, attempt);
       } catch {
         store.refuse(org, issuer, undefined, attempt.id);
         return response.writeHead(401).end("No se pudo iniciar sesión.");
@@ -260,8 +304,9 @@ export async function createOidc(
       const role = config.admins.has(email.toLowerCase()) ? "admin" : "member";
       const token = store.signIn(org, claims.iss, claims.sub, email, role, Date.now() + config.sessionTtl * 1000);
       const cookies = [cookie(attemptName, "", 0), cookie(sessionName, token, config.sessionTtl)];
-      const user = attempt.back && authenticate({ kind: "session", value: token });
-      const back = user && attempt.back && handoff?.issue(user, attempt.back.app, attempt.back.binding);
+      const { app, binding, shell } = attempt.payload;
+      const user = typeof app === "string" && authenticate({ kind: "session", value: token });
+      const back = user && typeof app === "string" && typeof binding === "string" && handoff?.issue(user, app, binding);
       if (back) {
         return response
           .writeHead(303, {
@@ -270,7 +315,7 @@ export async function createOidc(
           })
           .end();
       }
-      if (attempt.shell) return response.writeHead(303, { location: "/shell", "set-cookie": cookies }).end();
+      if (shell === true) return response.writeHead(303, { location: "/shell", "set-cookie": cookies }).end();
       return response
         .writeHead(200, {
           "content-type": "text/plain; charset=utf-8",

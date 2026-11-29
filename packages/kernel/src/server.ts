@@ -385,13 +385,15 @@ export async function startOrganization(
       throw new Error("Una app no puede usar el host de control.");
     }
     store.appAccess.publish(org, options.apps?.routes ?? new Map());
+    store.appAccess.configureProviders(org, options.apps?.providers ?? new Map());
     const gateway =
       options.apps &&
       createAppGateway({
         access: store.appAccess,
         config: options.apps,
         controlOrigin,
-        run: ({ identity, publication }, method, args) => run(identity, publication.appId, method, args),
+        run: ({ identity, publication }, method, args, expireWhenIdle) =>
+          run(identity, publication.appId, method, args, expireWhenIdle),
       });
     const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
     store.appAccess.trustIssuer(org, oidc.issuer);
