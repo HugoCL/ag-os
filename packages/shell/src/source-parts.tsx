@@ -1,7 +1,9 @@
 import { useId, useRef, useState } from "react";
+import type { AppDraft } from "./apps";
 
 export type SourceLabel = { id: string; label: string };
 export type SourceParts = { references: SourceLabel[]; failures: string[] };
+type SourceRow = { id: number; text: string };
 
 export function SourcePicker({
   chatId,
@@ -76,16 +78,28 @@ export function SourcePicker({
   );
 }
 
-export function SourceCitations({ references, failures }: SourceParts) {
+export function SourceCitations({
+  references,
+  failures,
+  chatId,
+  onDraft,
+}: SourceParts & { chatId: string | null; onDraft: (draft: AppDraft) => void }) {
   const title = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const [detail, setDetail] = useState({ label: "", text: "" });
+  const [result, setResult] = useState<{ id: string; rows: SourceRow[] }>();
+  const [selected, setSelected] = useState<number[]>([]);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
   const request = useRef<AbortController | undefined>(undefined);
 
   async function open(reference: SourceLabel) {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
+    setResult(undefined);
+    setSelected([]);
+    setError("");
     setDetail({ label: reference.label, text: "Cargando extracto…" });
     dialog.current?.showModal();
     try {
@@ -93,10 +107,39 @@ export function SourceCitations({ references, failures }: SourceParts) {
         signal: controller.signal,
       });
       if (!response.ok) throw new Error();
-      const data = (await response.json()) as { label: string; excerpt: string };
+      const data = (await response.json()) as { label: string; excerpt: string; rows?: SourceRow[] };
+      if (controller.signal.aborted) return;
       setDetail({ label: data.label, text: data.excerpt });
+      if (data.rows?.length) setResult({ id: reference.id, rows: data.rows });
     } catch {
       if (!controller.signal.aborted) setDetail({ label: reference.label, text: "Fuente no disponible." });
+    }
+  }
+
+  async function preview() {
+    if (!chatId || !result || !selected.length) return;
+    setPending(true);
+    setError("");
+    try {
+      const response = await fetch(`/shell/api/chats/${chatId}/source-drafts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resultId: result.id, rowIds: selected }),
+      });
+      if (response.status === 404) {
+        setResult(undefined);
+        setDetail((current) => ({ ...current, text: "" }));
+        setError("La selección de la fuente ya no está disponible.");
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const { draft } = (await response.json()) as { draft: AppDraft };
+      dialog.current?.close();
+      onDraft(draft);
+    } catch {
+      setError("No se pudo abrir la vista previa.");
+    } finally {
+      setPending(false);
     }
   }
 
@@ -106,7 +149,7 @@ export function SourceCitations({ references, failures }: SourceParts) {
         <ul className="source-citations" aria-label="Fuentes citadas">
           {references.map((reference) => (
             <li key={reference.id}>
-              <button type="button" aria-haspopup="dialog" onClick={() => void open(reference)}>
+              <button type="button" aria-haspopup="dialog" disabled={pending} onClick={() => void open(reference)}>
                 {reference.label}
               </button>
             </li>
@@ -118,12 +161,49 @@ export function SourceCitations({ references, failures }: SourceParts) {
           {failure}
         </p>
       ))}
-      <dialog className="source-dialog" ref={dialog} aria-labelledby={title} onClose={() => request.current?.abort()}>
+      <dialog
+        className="source-dialog"
+        ref={dialog}
+        aria-labelledby={title}
+        onClose={() => request.current?.abort()}
+        onCancel={(event) => {
+          if (pending) event.preventDefault();
+        }}
+      >
         <h2 id={title}>{detail.label}</h2>
         <p className="source-excerpt" aria-live="polite">
           {detail.text}
         </p>
-        <button type="button" onClick={() => dialog.current?.close()}>
+        {result && chatId && (
+          <>
+            <fieldset className="source-options">
+              <legend>Elige las filas para tu app privada</legend>
+              {result.rows.map(({ id, text }) => (
+                <label key={id}>
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(id)}
+                    disabled={pending}
+                    onChange={(event) =>
+                      setSelected((ids) => (event.target.checked ? [...ids, id] : ids.filter((value) => value !== id)))
+                    }
+                  />
+                  <span className="source-excerpt">{text}</span>
+                </label>
+              ))}
+            </fieldset>
+            <button
+              className="primary"
+              type="button"
+              disabled={pending || !selected.length}
+              onClick={() => void preview()}
+            >
+              Vista previa ({selected.length})
+            </button>
+          </>
+        )}
+        {error && <p role="alert">{error}</p>}
+        <button type="button" disabled={pending} onClick={() => dialog.current?.close()}>
           Cerrar fuente
         </button>
       </dialog>

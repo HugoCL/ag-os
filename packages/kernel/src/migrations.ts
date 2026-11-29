@@ -345,6 +345,10 @@ const migrations = [
     CREATE INDEX IF NOT EXISTS app_draft_by_chat ON app_draft (org_id, owner_id, chat_id, created_at);
   `);
   },
+  `
+    ALTER TABLE chat_source_result ADD COLUMN rows TEXT CHECK (json_valid(rows));
+    ALTER TABLE app_draft ADD COLUMN source_seed TEXT CHECK (json_valid(source_seed));
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {
