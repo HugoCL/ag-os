@@ -40,6 +40,8 @@ jobs:
         with:
           node-version: 26
       - run: pnpm install --frozen-lockfile
+      # The committed reports are from macOS. A suite that aborts must not upload one of them as its own.
+      - run: rm results/escape-*.json
       - run: node harness/escape.mjs docker
       - run: node harness/escape.mjs workerd
         if: ${{ !cancelled() }}
