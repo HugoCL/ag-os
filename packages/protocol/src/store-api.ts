@@ -1,4 +1,4 @@
-import type { AppId, BundleId, GrantId, OrgId, ProcessId, ResourceId, WorkspaceId } from "./ids.ts";
+import type { AppId, BundleId, GrantId, OrgId, ProcessId, ResourceId, UserId, WorkspaceId } from "./ids.ts";
 import type { JsonValue } from "./json.ts";
 
 export type Runtime = "isolate" | "container";
@@ -11,6 +11,11 @@ export type Grant = { id: GrantId; appId: AppId; resourceId: ResourceId; binding
 export type ProcessInfo = { id: ProcessId; appId: AppId };
 export type AuditKind =
   | "org.create"
+  | "auth.sign_in"
+  | "auth.sign_out"
+  | "auth.refused"
+  | "api_token.create"
+  | "api_token.revoke"
   | "workspace.create"
   | "bundle.upload"
   | "app.create"
@@ -26,6 +31,7 @@ export type AuditEvent = {
   at: string;
   kind: AuditKind;
   subjectId: string;
+  actorId?: UserId | "anonymous";
   /** Absent when the event has none, so the hash is the SHA-256 of the event without `hash`. */
   detail?: JsonValue;
   previousHash: string | null;

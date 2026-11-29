@@ -1,0 +1,215 @@
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { OrgId } from "@ag-os/protocol";
+import { API_TOKEN } from "@ag-os/protocol";
+import * as oidc from "openid-client";
+import type { IdentityStore } from "./identity-store.ts";
+
+const CALLBACK = "/auth/callback";
+const ATTEMPT_TTL = 600;
+const MAX_ATTEMPTS = 256;
+
+function configuredUrl(value: string, allowLoopbackHttp: boolean) {
+  const url = new URL(value);
+  if (
+    url.username ||
+    url.password ||
+    url.hash ||
+    url.search ||
+    (url.protocol !== "https:" && !(allowLoopbackHttp && url.protocol === "http:" && url.hostname === "127.0.0.1"))
+  ) {
+    throw new Error("Se requiere una URL HTTPS sin credenciales, consulta ni fragmento.");
+  }
+  return url;
+}
+
+export function identityConfig(env: NodeJS.ProcessEnv = process.env) {
+  const required = (key: string) => {
+    const value = env[key];
+    if (!value) throw new Error(`Falta ${key}.`);
+    return value;
+  };
+  const allowLoopbackHttp = env.AGOS_DEV_OIDC_HTTP === "1";
+  const issuer = configuredUrl(required("AGOS_OIDC_ISSUER"), allowLoopbackHttp);
+  const redirect = configuredUrl(required("AGOS_OIDC_REDIRECT_URI"), allowLoopbackHttp);
+  if (redirect.pathname !== CALLBACK) throw new Error(`AGOS_OIDC_REDIRECT_URI debe terminar en ${CALLBACK}.`);
+  const origins = new Set(
+    required("AGOS_ALLOWED_ORIGINS")
+      .split(",")
+      .map((value) => {
+        const url = configuredUrl(value.trim(), allowLoopbackHttp);
+        if (url.pathname !== "/") throw new Error("AGOS_ALLOWED_ORIGINS requiere orígenes sin ruta.");
+        return url.origin;
+      }),
+  );
+  const sessionTtl = Number(env.AGOS_SESSION_TTL_SECONDS ?? 43_200);
+  if (!Number.isInteger(sessionTtl) || sessionTtl < 1 || sessionTtl > 86_400) {
+    throw new Error("AGOS_SESSION_TTL_SECONDS debe estar entre un segundo y un día.");
+  }
+  return {
+    issuer,
+    redirect,
+    origins,
+    sessionTtl,
+    allowLoopbackHttp,
+    clientId: required("AGOS_OIDC_CLIENT_ID"),
+    clientSecret: required("AGOS_OIDC_CLIENT_SECRET"),
+    admins: new Set(
+      (env.AGOS_FIRST_ADMINS ?? "")
+        .split(",")
+        .map((email) => email.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  };
+}
+
+type Config = ReturnType<typeof identityConfig>;
+type Attempt = { id: string; state: string; nonce: string; verifier: string; expires: number };
+export type Credential = { kind: "session" | "api_token"; value: string };
+
+function readCookie(request: IncomingMessage, name: string) {
+  const matches = request.headers.cookie
+    ?.split(";")
+    .map((pair) => pair.trim())
+    .filter((pair) => pair.startsWith(`${name}=`));
+  if (matches?.length !== 1) return undefined;
+  const value = matches[0]?.slice(name.length + 1) ?? "";
+  return API_TOKEN.test(value) ? value : undefined;
+}
+
+export async function createOidc(config: Config, store: IdentityStore, org: OrgId) {
+  const secure = config.redirect.protocol === "https:";
+  const sessionName = secure ? "__Host-agos_session" : "agos_session";
+  const attemptName = secure ? "__Host-agos_oidc" : "agos_oidc";
+  const cookie = (name: string, value: string, ttl: number) =>
+    `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}${secure ? "; Secure" : ""}`;
+  const client = await oidc.discovery(config.issuer, config.clientId, config.clientSecret, undefined, {
+    execute: config.allowLoopbackHttp
+      ? [oidc.allowInsecureRequests, oidc.enableNonRepudiationChecks]
+      : [oidc.enableNonRepudiationChecks],
+  });
+  // The test switch should not make a non-loopback endpoint eligible for plaintext.
+  for (const endpoint of [
+    client.serverMetadata().authorization_endpoint,
+    client.serverMetadata().token_endpoint,
+    client.serverMetadata().jwks_uri,
+  ]) {
+    if (!endpoint) throw new Error("El proveedor OIDC no anuncia los endpoints requeridos.");
+    const url = new URL(endpoint);
+    if (
+      url.protocol !== "https:" &&
+      !(config.allowLoopbackHttp && url.protocol === "http:" && url.hostname === "127.0.0.1")
+    ) {
+      throw new Error("El proveedor OIDC debe usar HTTPS.");
+    }
+  }
+
+  const attempts = new Map<string, Attempt>();
+  const originAllowed = (request: IncomingMessage) => config.origins.has(request.headers.origin ?? "");
+  const session = (request: IncomingMessage) => readCookie(request, sessionName);
+  const issuer = client.serverMetadata().issuer;
+  const authenticate = ({ kind, value }: Credential) => store.authenticate(org, issuer, kind, value);
+
+  async function handle(request: IncomingMessage, response: ServerResponse) {
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    if (!request.url?.startsWith("/") || request.url.startsWith("//")) return response.writeHead(404).end();
+    const url = new URL(request.url, config.redirect);
+    if (request.headers.origin !== undefined && !originAllowed(request)) return response.writeHead(403).end();
+
+    if (request.method === "GET" && url.pathname === "/auth/login") {
+      const previous = readCookie(request, attemptName);
+      if (previous) attempts.delete(previous);
+      const browser = oidc.randomState();
+      const attempt: Attempt = {
+        id: randomUUID(),
+        state: oidc.randomState(),
+        nonce: oidc.randomNonce(),
+        verifier: oidc.randomPKCECodeVerifier(),
+        expires: Date.now() + ATTEMPT_TTL * 1000,
+      };
+      const destination = oidc.buildAuthorizationUrl(client, {
+        redirect_uri: config.redirect.href,
+        scope: "openid email",
+        response_type: "code",
+        state: attempt.state,
+        nonce: attempt.nonce,
+        code_challenge_method: "S256",
+        code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
+      });
+      const oldest = attempts.keys().next().value;
+      if (attempts.size >= MAX_ATTEMPTS && oldest !== undefined) attempts.delete(oldest);
+      attempts.set(browser, attempt);
+      return response
+        .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })
+        .end();
+    }
+
+    if (request.method === "GET" && url.pathname === CALLBACK) {
+      const browser = readCookie(request, attemptName);
+      const attempt = browser && attempts.get(browser);
+      if (browser) attempts.delete(browser);
+      if (!attempt) return response.writeHead(401).end("No se pudo iniciar sesión.");
+      response.setHeader("Set-Cookie", cookie(attemptName, "", 0));
+      let claims: ReturnType<oidc.TokenEndpointResponseHelpers["claims"]>;
+      try {
+        if (attempt.expires <= Date.now()) throw new Error();
+        const callback = new URL(config.redirect);
+        callback.search = url.search;
+        const tokens = await oidc.authorizationCodeGrant(client, callback, {
+          pkceCodeVerifier: attempt.verifier,
+          expectedState: attempt.state,
+          expectedNonce: attempt.nonce,
+        });
+        claims = tokens.claims();
+      } catch {
+        store.refuse(org, issuer, undefined, attempt.id);
+        return response.writeHead(401).end("No se pudo iniciar sesión.");
+      }
+      const email = claims?.email;
+      if (
+        claims?.email_verified !== true ||
+        typeof email !== "string" ||
+        !email ||
+        email.length > 254 ||
+        !email.isWellFormed() ||
+        /\s|\p{Cc}/u.test(email)
+      ) {
+        store.refuse(org, issuer, claims?.sub, attempt.id);
+        return response.writeHead(401).end("No se pudo iniciar sesión.");
+      }
+      const role = config.admins.has(email.toLowerCase()) ? "admin" : "member";
+      const token = store.signIn(org, claims.iss, claims.sub, email, role, Date.now() + config.sessionTtl * 1000);
+      return response
+        .writeHead(200, {
+          "content-type": "text/plain; charset=utf-8",
+          "set-cookie": [cookie(attemptName, "", 0), cookie(sessionName, token, config.sessionTtl)],
+        })
+        .end("Sesión iniciada.");
+    }
+
+    if (request.method === "POST" && url.pathname === "/auth/logout") {
+      const origin = request.headers.origin;
+      if (!origin || !originAllowed(request)) return response.writeHead(403).end();
+      response.setHeader("Access-Control-Allow-Origin", origin);
+      response.setHeader("Access-Control-Allow-Credentials", "true");
+      response.setHeader("Vary", "Origin");
+      const value = session(request);
+      const user = value && authenticate({ kind: "session", value });
+      if (!user) return response.writeHead(401).end();
+      store.signOut(user, value);
+      return response.writeHead(204, { "set-cookie": cookie(sessionName, "", 0) }).end();
+    }
+
+    return response.writeHead(404).end();
+  }
+
+  function upgrade(request: IncomingMessage): Credential | 401 | 403 {
+    const value = session(request);
+    if (value) return originAllowed(request) ? { kind: "session", value } : 403;
+    const token = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
+    return token ? { kind: "api_token", value: token } : 401;
+  }
+
+  return { authenticate, handle, upgrade };
+}

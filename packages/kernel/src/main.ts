@@ -1,16 +1,17 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createContainerDriver } from "@ag-os/driver-container";
-import { LOCAL_HOST, LOCAL_RPC_PATH, localOwnerConfig } from "@ag-os/protocol";
-import { startLocalOwner } from "./server.ts";
+import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
+import { identityConfig } from "./oidc.ts";
+import { startLocalOwner, startOrganization } from "./server.ts";
 
 try {
   const args = process.argv.slice(2);
-  if (args.length !== 1 || args[0] !== "--dev-local-owner") throw new Error("Uso: kernel --dev-local-owner");
+  const devLocalOwner = args.length === 1 && args[0] === "--dev-local-owner";
+  if (args.length && !devLocalOwner) throw new Error("Uso: kernel [--dev-local-owner]");
   const config = localOwnerConfig();
-  const kernel = await startLocalOwner({
+  const options = {
     ...config,
-    devLocalOwner: true,
     drivers: {
       container: () => {
         const workDir = join(config.dir, "runtime");
@@ -18,8 +19,11 @@ try {
         return createContainerDriver({ runtime: config.containerRuntime, workDir });
       },
     },
-  });
-  console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${LOCAL_RPC_PATH}`);
+  };
+  const kernel = devLocalOwner
+    ? await startLocalOwner({ ...options, devLocalOwner })
+    : await startOrganization({ ...options, identity: identityConfig() });
+  console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${RPC_PATH}`);
   const stop = () => {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);

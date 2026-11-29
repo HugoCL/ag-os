@@ -20,6 +20,7 @@ import type {
   WorkspaceId,
 } from "@ag-os/protocol";
 import { canonicalBundle, GuestError, parseJsonValue, StoreInputError, sha256 } from "@ag-os/protocol";
+import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { resourceType } from "./resources.ts";
 
@@ -54,9 +55,11 @@ function nameFrom(value: unknown): string {
 
 export class Store {
   #db: DatabaseSync;
+  readonly identity: IdentityStore;
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path);
+    this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);
@@ -89,30 +92,35 @@ export class Store {
     });
   }
 
-  createWorkspace(org: OrgId, rawName: unknown): Workspace {
+  createWorkspace(scope: Scope, rawName: unknown): Workspace {
+    const { org, actor } = scopeOf(scope);
     const workspace = { id: randomUUID() as WorkspaceId, name: nameFrom(rawName) };
     return transaction(this.#db, () => {
       this.#db
-        .prepare("INSERT INTO workspace (org_id, id, name) VALUES (?, ?, ?)")
-        .run(org, workspace.id, workspace.name);
-      this.#appendAudit(org, "workspace.create", workspace.id);
+        .prepare("INSERT INTO workspace (org_id, id, name, owner_id) VALUES (?, ?, ?, ?)")
+        .run(org, workspace.id, workspace.name, actor);
+      this.#appendAudit(org, "workspace.create", workspace.id, null, actor ?? undefined);
       return workspace;
     });
   }
 
-  listWorkspaces(org: OrgId): Workspace[] {
+  listWorkspaces(scope: Scope): Workspace[] {
+    const { org, actor } = scopeOf(scope);
     return this.#db
-      .prepare("SELECT id, name FROM workspace WHERE org_id = ? ORDER BY id")
-      .all(org)
+      .prepare("SELECT id, name FROM workspace WHERE org_id = ? AND owner_id IS ? ORDER BY id")
+      .all(org, actor)
       .map((row) => ({ ...row }) as Workspace);
   }
 
-  uploadBundle(org: OrgId, entry: unknown, files: unknown): { id: BundleId } {
+  uploadBundle(scope: Scope, entry: unknown, files: unknown): { id: BundleId } {
+    const { org, actor } = scopeOf(scope);
     const bundle = canonicalBundle(entry, files);
     return transaction(this.#db, () => {
       const insert = this.#db
-        .prepare("INSERT INTO bundle (org_id, id, manifest) VALUES (?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING")
-        .run(org, bundle.id, bundle.manifest);
+        .prepare(
+          "INSERT INTO bundle (org_id, id, manifest, local_owner) VALUES (?, ?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING",
+        )
+        .run(org, bundle.id, bundle.manifest, actor === null ? 1 : 0);
       if (insert.changes > 0) {
         const insertBlob = this.#db.prepare(
           "INSERT INTO blob (org_id, hash, bytes) VALUES (?, ?, ?) ON CONFLICT (org_id, hash) DO NOTHING",
@@ -125,70 +133,86 @@ export class Store {
           insertFile.run(org, bundle.id, file.path, file.hash);
         }
       }
-      this.#appendAudit(org, "bundle.upload", bundle.id);
+      if (actor !== null) {
+        this.#db
+          .prepare("INSERT INTO bundle_owner (org_id, bundle_id, user_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+          .run(org, bundle.id, actor);
+      } else if (insert.changes === 0) {
+        this.#db.prepare("UPDATE bundle SET local_owner = 1 WHERE org_id = ? AND id = ?").run(org, bundle.id);
+      }
+      this.#appendAudit(org, "bundle.upload", bundle.id, null, actor ?? undefined);
       return { id: bundle.id };
     });
   }
 
-  createApp(org: OrgId, rawName: unknown, workspaceId: unknown, bundleId: unknown, runtime: unknown): App {
+  #ownedWorkspace(scope: Scope, id: unknown): WorkspaceId {
+    const { org, actor } = scopeOf(scope);
+    if (
+      typeof id !== "string" ||
+      !this.#db.prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ? AND owner_id IS ?").get(org, id, actor)
+    ) {
+      throw new StoreInputError("Workspace no disponible.");
+    }
+    return id as WorkspaceId;
+  }
+
+  createApp(scope: Scope, rawName: unknown, rawWorkspaceId: unknown, bundleId: unknown, runtime: unknown): App {
+    const { org, actor } = scopeOf(scope);
     const name = nameFrom(rawName);
     if (runtime !== "isolate" && runtime !== "container") throw new StoreInputError("Runtime no válido.");
     return transaction(this.#db, () => {
-      if (
-        typeof workspaceId !== "string" ||
-        !this.#db.prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ?").get(org, workspaceId)
-      ) {
-        throw new StoreInputError("Workspace no disponible.");
-      }
-      if (
-        typeof bundleId !== "string" ||
-        !this.#db.prepare("SELECT 1 FROM bundle WHERE org_id = ? AND id = ?").get(org, bundleId)
-      ) {
-        throw new StoreInputError("Bundle no disponible.");
-      }
+      const workspaceId = this.#ownedWorkspace(scope, rawWorkspaceId);
+      const owned =
+        typeof bundleId === "string" &&
+        (actor === null
+          ? this.#db.prepare("SELECT 1 FROM bundle WHERE org_id = ? AND id = ? AND local_owner = 1").get(org, bundleId)
+          : this.#db
+              .prepare("SELECT 1 FROM bundle_owner WHERE org_id = ? AND bundle_id = ? AND user_id = ?")
+              .get(org, bundleId, actor));
+      if (!owned) throw new StoreInputError("Bundle no disponible.");
       const app: App = {
         id: randomUUID() as AppId,
         name,
-        workspaceId: workspaceId as WorkspaceId,
+        workspaceId,
         bundleId: bundleId as BundleId,
         runtime,
       };
       this.#db
         .prepare("INSERT INTO app (org_id, id, name, workspace_id, bundle_id, runtime) VALUES (?, ?, ?, ?, ?, ?)")
         .run(org, app.id, name, workspaceId, bundleId, runtime);
-      this.#appendAudit(org, "app.create", app.id);
+      this.#appendAudit(org, "app.create", app.id, null, actor ?? undefined);
       return app;
     });
   }
 
-  listApps(org: OrgId): App[] {
+  listApps(scope: Scope): App[] {
+    const { org, actor } = scopeOf(scope);
     return this.#db
       .prepare(
-        "SELECT id, name, workspace_id AS workspaceId, bundle_id AS bundleId, runtime FROM app WHERE org_id = ? ORDER BY id",
+        `SELECT a.id, a.name, a.workspace_id AS workspaceId, a.bundle_id AS bundleId, a.runtime
+        FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+        WHERE a.org_id = ? AND w.owner_id IS ? ORDER BY a.id`,
       )
-      .all(org)
+      .all(org, actor)
       .map((row) => ({ ...row }) as App);
   }
 
-  createResource(org: OrgId, workspaceId: unknown, type: unknown): Resource {
+  createResource(scope: Scope, rawWorkspaceId: unknown, type: unknown): Resource {
+    const { org, actor } = scopeOf(scope);
     if (typeof type !== "string" || !resourceType(type)) throw new StoreInputError("Tipo de recurso no válido.");
     return transaction(this.#db, () => {
-      if (
-        typeof workspaceId !== "string" ||
-        !this.#db.prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ?").get(org, workspaceId)
-      ) {
-        throw new StoreInputError("Workspace no disponible.");
-      }
-      const resource: Resource = { id: randomUUID() as ResourceId, workspaceId: workspaceId as WorkspaceId, type };
+      const workspaceId = this.#ownedWorkspace(scope, rawWorkspaceId);
+      const resource: Resource = { id: randomUUID() as ResourceId, workspaceId, type };
       this.#db
         .prepare("INSERT INTO resource (org_id, id, workspace_id, type) VALUES (?, ?, ?, ?)")
         .run(org, resource.id, workspaceId, type);
-      this.#appendAudit(org, "resource.create", resource.id, { type });
+      this.#appendAudit(org, "resource.create", resource.id, { type }, actor ?? undefined);
       return resource;
     });
   }
 
-  createGrant(org: OrgId, appId: unknown, resourceId: unknown, binding: unknown, methods: unknown): Grant {
+  createGrant(scope: Scope, appId: unknown, resourceId: unknown, binding: unknown, methods: unknown): Grant {
+    const { org, actor } = scopeOf(scope);
     if (typeof binding !== "string" || !BINDING.test(binding)) throw new StoreInputError("Binding no válido.");
     if (
       !Array.isArray(methods) ||
@@ -201,12 +225,18 @@ export class Store {
     return transaction(this.#db, () => {
       const app =
         typeof appId === "string"
-          ? this.#db.prepare("SELECT workspace_id FROM app WHERE org_id = ? AND id = ?").get(org, appId)
+          ? this.#db
+              .prepare(`SELECT a.workspace_id FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+            WHERE a.org_id = ? AND a.id = ? AND w.owner_id IS ?`)
+              .get(org, appId, actor)
           : undefined;
       if (!app) throw new StoreInputError("App no disponible.");
       const resource =
         typeof resourceId === "string"
-          ? this.#db.prepare("SELECT workspace_id, type FROM resource WHERE org_id = ? AND id = ?").get(org, resourceId)
+          ? this.#db
+              .prepare(`SELECT r.workspace_id, r.type FROM resource r JOIN workspace w ON w.org_id = r.org_id AND w.id = r.workspace_id
+            WHERE r.org_id = ? AND r.id = ? AND w.owner_id IS ?`)
+              .get(org, resourceId, actor)
           : undefined;
       if (!resource) throw new StoreInputError("Recurso no disponible.");
       if (resource.workspace_id !== app.workspace_id) {
@@ -234,40 +264,53 @@ export class Store {
           "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .run(org, grant.id, grant.appId, grant.resourceId, binding, JSON.stringify(grant.methods));
-      this.#appendAudit(org, "grant.create", grant.id, { appId: grant.appId, resourceId: grant.resourceId, binding });
+      this.#appendAudit(
+        org,
+        "grant.create",
+        grant.id,
+        { appId: grant.appId, resourceId: grant.resourceId, binding },
+        actor ?? undefined,
+      );
       return grant;
     });
   }
 
-  revokeGrant(org: OrgId, grantId: unknown): Grant {
+  revokeGrant(scope: Scope, grantId: unknown): Grant {
+    const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
       const row =
         typeof grantId === "string"
           ? this.#db
               .prepare(
-                `SELECT id, app_id AS appId, resource_id AS resourceId, binding, methods FROM capability_grant
-                WHERE org_id = ? AND id = ? AND revoked_at IS NULL`,
+                `SELECT g.id, g.app_id AS appId, g.resource_id AS resourceId, g.binding, g.methods FROM capability_grant g
+                JOIN app a ON a.org_id = g.org_id AND a.id = g.app_id
+                JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+                WHERE g.org_id = ? AND g.id = ? AND w.owner_id IS ? AND g.revoked_at IS NULL`,
               )
-              .get(org, grantId)
+              .get(org, grantId, actor)
           : undefined;
       if (!row) throw new StoreInputError("Grant no disponible.");
       this.#db
         .prepare("UPDATE capability_grant SET revoked_at = ? WHERE org_id = ? AND id = ?")
         .run(new Date().toISOString(), org, grantId as string);
-      this.#appendAudit(org, "grant.revoke", grantId as string);
+      this.#appendAudit(org, "grant.revoke", grantId as string, null, actor ?? undefined);
       return { ...row, methods: JSON.parse(row.methods as string) } as Grant;
     });
   }
 
   /** Records a new process and returns what a driver needs to start it: the code and the binding names. */
   startProcess(
-    org: OrgId,
+    scope: Scope,
     appId: unknown,
   ): { process: ProcessInfo; runtime: App["runtime"]; bundle: ProcessBundle; bindings: string[] } {
+    const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
       const app =
         typeof appId === "string"
-          ? this.#db.prepare("SELECT bundle_id, runtime FROM app WHERE org_id = ? AND id = ?").get(org, appId)
+          ? this.#db
+              .prepare(`SELECT a.bundle_id, a.runtime FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+            WHERE a.org_id = ? AND a.id = ? AND w.owner_id IS ?`)
+              .get(org, appId, actor)
           : undefined;
       if (!app) throw new StoreInputError("App no disponible.");
       const bundleId = app.bundle_id as BundleId;
@@ -291,18 +334,19 @@ export class Store {
       this.#db
         .prepare("INSERT INTO process (org_id, id, app_id, state) VALUES (?, ?, ?, 'running')")
         .run(org, process.id, process.appId);
-      this.#appendAudit(org, "process.start", process.id, { appId: process.appId, bindings });
+      this.#appendAudit(org, "process.start", process.id, { appId: process.appId, bindings }, actor ?? undefined);
       const { entry } = JSON.parse(manifest?.manifest as string) as { entry: string };
       return { process, runtime: app.runtime as App["runtime"], bundle: { id: bundleId, entry, files }, bindings };
     });
   }
 
-  endProcess(org: OrgId, processId: ProcessId, reason: string): void {
+  endProcess(scope: Scope, processId: ProcessId, reason: string): void {
+    const { org, actor } = scopeOf(scope);
     transaction(this.#db, () => {
       const ended = this.#db
         .prepare("UPDATE process SET state = 'stopped' WHERE org_id = ? AND id = ? AND state = 'running'")
         .run(org, processId);
-      if (ended.changes > 0) this.#appendAudit(org, "process.stop", processId, { reason });
+      if (ended.changes > 0) this.#appendAudit(org, "process.stop", processId, { reason }, actor ?? undefined);
     });
   }
 
@@ -365,36 +409,58 @@ export class Store {
     }
   }
 
-  #appendAudit(orgId: OrgId, kind: AuditKind, subjectId: string, detail: JsonValue | null = null): void {
+  #appendAudit(
+    orgId: OrgId,
+    kind: AuditKind,
+    subjectId: string,
+    detail: JsonValue | null = null,
+    actorId: AuditEvent["actorId"] = undefined,
+  ): void {
     const last = this.#db
       .prepare("SELECT sequence, hash FROM audit_event WHERE org_id = ? ORDER BY sequence DESC LIMIT 1")
       .get(orgId) as Pick<AuditEvent, "sequence" | "hash"> | undefined;
     const sequence = (last?.sequence ?? 0) + 1;
     const at = new Date().toISOString();
     const previousHash = last?.hash ?? null;
-    // An event without detail hashes as it did before the detail column existed.
-    const hashed =
-      detail === null
-        ? { orgId, sequence, at, kind, subjectId, previousHash }
-        : { orgId, sequence, at, kind, subjectId, detail, previousHash };
+    const hashed = {
+      orgId,
+      sequence,
+      at,
+      kind,
+      subjectId,
+      ...(actorId && { actorId }),
+      ...(detail !== null && { detail }),
+      previousHash,
+    };
     const hash = sha256(JSON.stringify(hashed));
     this.#db
       .prepare(
-        `INSERT INTO audit_event (org_id, sequence, at, kind, subject_id, detail, previous_hash, hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO audit_event (org_id, sequence, at, kind, subject_id, actor_id, detail, previous_hash, hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(orgId, sequence, at, kind, subjectId, detail === null ? null : JSON.stringify(detail), previousHash, hash);
+      .run(
+        orgId,
+        sequence,
+        at,
+        kind,
+        subjectId,
+        actorId ?? null,
+        detail === null ? null : JSON.stringify(detail),
+        previousHash,
+        hash,
+      );
   }
 
   listAudit(org: OrgId): AuditEvent[] {
     return this.#db
       .prepare(
-        `SELECT org_id AS orgId, sequence, at, kind, subject_id AS subjectId, detail, previous_hash AS previousHash, hash
+        `SELECT org_id AS orgId, sequence, at, kind, subject_id AS subjectId, actor_id AS actorId, detail, previous_hash AS previousHash, hash
         FROM audit_event WHERE org_id = ? ORDER BY sequence`,
       )
       .all(org)
       .map((row) => {
         const event: Record<string, unknown> = { ...row };
+        if (row.actorId === null) delete event.actorId;
         if (row.detail === null) delete event.detail;
         else event.detail = JSON.parse(row.detail as string);
         return event as AuditEvent;

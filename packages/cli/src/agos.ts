@@ -5,8 +5,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, sta
 import type { IncomingMessage } from "node:http";
 import { get } from "node:http";
 import { join } from "node:path";
-import type { BundleFile, JsonValue, ProcessApi, StoreApi } from "@ag-os/protocol";
+import type { BundleFile, IdentityApi, JsonValue, ProcessApi, StoreApi } from "@ag-os/protocol";
 import {
+  API_TOKEN,
   bundlePath,
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
@@ -23,6 +24,7 @@ import {
   matchesLocalOwnerProof,
   OWNER_TOKEN_FILE,
   parseJsonValue,
+  RPC_PATH,
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
@@ -39,6 +41,9 @@ const usage = `Uso:
   agos resource create <workspace-id> kv
   agos grant create <app-id> <resource-id> <binding> <método,método...>
   agos grant revoke <grant-id>
+  agos token list
+  agos token revoke <token-id>
+  agos identity show
   agos audit list`;
 
 function jsonArgs(text: string | undefined): JsonValue[] {
@@ -67,7 +72,7 @@ function bundleFiles(paths: string[]): BundleFile[] {
   });
 }
 
-type Api = StoreApi & ProcessApi;
+type Api = StoreApi & ProcessApi & IdentityApi;
 type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<Api>>) => PromiseLike<unknown>;
 
 function command([group, action, ...args]: string[]): Invoke {
@@ -134,6 +139,15 @@ function command([group, action, ...args]: string[]): Invoke {
     case "audit list":
       if (args.length === 0) return (api) => api.listAudit();
       break;
+    case "token list":
+      if (args.length === 0) return (api) => api.listApiTokens();
+      break;
+    case "token revoke":
+      if (first !== undefined && args.length === 1) return (api) => api.revokeApiToken(first);
+      break;
+    case "identity show":
+      if (args.length === 0) return (api) => api.whoAmI();
+      break;
   }
   throw new Error(usage);
 }
@@ -158,12 +172,7 @@ function readOwnerToken(dir: string): string {
   }
 }
 
-async function run(args: string[]) {
-  if (args.length === 1 && args[0] === "--help") {
-    console.log(usage);
-    return;
-  }
-  const invoke = command(args);
+async function localSocket() {
   const { dir, port } = localOwnerConfig();
   const token = readOwnerToken(dir);
   if (!LOCAL_AUTH_HEX.test(token)) throw new Error("El token local no es válido.");
@@ -203,17 +212,45 @@ async function run(args: string[]) {
     },
     handshakeTimeout: 5000,
   });
+  socket.once("upgrade", (response) => {
+    if (!matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, challenge, "upgrade"))) {
+      socket.terminate();
+    }
+  });
+  return socket;
+}
+
+function organizationSocket(value: string | undefined, token: string | undefined) {
+  if (!value || !token || !API_TOKEN.test(token)) throw new Error("Configura AGOS_URL y un AGOS_API_TOKEN válido.");
+  const base = new URL(value);
+  const testHttp = process.env.AGOS_DEV_OIDC_HTTP === "1" && base.protocol === "http:" && base.hostname === LOCAL_HOST;
+  if (
+    (!testHttp && base.protocol !== "https:") ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash ||
+    base.pathname !== "/"
+  ) {
+    throw new Error("AGOS_URL debe ser un origen HTTPS.");
+  }
+  const url = new URL(RPC_PATH, base);
+  url.protocol = testHttp ? "ws:" : "wss:";
+  return new WebSocket(url, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 5000 });
+}
+
+async function run(args: string[]) {
+  if (args.length === 1 && args[0] === "--help") {
+    console.log(usage);
+    return;
+  }
+  const invoke = command(args);
+  const { AGOS_URL: url, AGOS_API_TOKEN: token } = process.env;
+  const socket = url === undefined && token === undefined ? await localSocket() : organizationSocket(url, token);
   try {
     await new Promise<void>((resolve, reject) => {
-      socket.once("error", reject);
-      socket.once("upgrade", (response) => {
-        if (matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, challenge, "upgrade"))) {
-          resolve();
-        } else {
-          reject(new Error("No se pudo autenticar el kernel."));
-          socket.terminate();
-        }
-      });
+      socket.once("open", resolve);
+      socket.once("error", () => reject(new Error("No se pudo autenticar el kernel.")));
     });
     const api = newWebSocketRpcSession<Api>(socket as unknown as globalThis.WebSocket);
     const payload = await invoke(api);
