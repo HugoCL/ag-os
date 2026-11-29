@@ -56,7 +56,7 @@ export async function runHostileRows(makeDriver: MakeDriver): Promise<Row[]> {
   const probeHealth = async () => {
     const start = performance.now();
     const res = await fetch(healthUrl, { signal: AbortSignal.timeout(2000) });
-    if (res.status !== 200) throw new Error(`health ${res.status}`);
+    if (res.status !== 204) throw new Error(`health ${res.status}`);
     await res.text();
     return performance.now() - start;
   };

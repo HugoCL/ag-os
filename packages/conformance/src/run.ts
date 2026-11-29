@@ -1,5 +1,6 @@
 import { createContainerDriver } from "../../driver-container/src/driver.ts";
 import { localOwnerConfig } from "../../protocol/src/index.ts";
+import { runSqliteSuite } from "./sqlite-suite.ts";
 import { runSuite } from "./suite.ts";
 
 if (process.argv[2] !== "container") {
@@ -7,7 +8,11 @@ if (process.argv[2] !== "container") {
   process.exit(2);
 }
 const runtime = localOwnerConfig().containerRuntime;
-const rows = await runSuite(({ sandbox, workDir }) => createContainerDriver({ runtime, workDir, sandbox }));
+const makeDriver = (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options });
+const rows = [
+  ...(process.argv.includes("--sqlite-only") ? [] : await runSuite(makeDriver)),
+  ...(await runSqliteSuite(makeDriver)),
+];
 const counts = { PASS: 0, FAIL: 0, UNPROVEN: 0 };
 for (const row of rows) {
   counts[row.verdict] += 1;

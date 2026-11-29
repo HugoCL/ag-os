@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -5,10 +6,11 @@ import { performance } from "node:perf_hooks";
 import { createContainerDriver } from "../../driver-container/src/driver.ts";
 import { startLocalOwner } from "../../kernel/src/server.ts";
 import { DEFAULT_LIMITS, LOCAL_HEALTH_PATH, localOwnerConfig } from "../../protocol/src/index.ts";
-import { session } from "./fixture.ts";
+import { session, sqliteSession } from "./fixture.ts";
+import { healthDuringSql } from "./sqlite-health.ts";
 
 // Budgets from .scratch/kernel-spine/spec.md.
-const MEDIAN_BUDGETS = { dispatch: 1, call: 5, coldStart: 1000 };
+const BUDGETS = { dispatch: 1, call: 5, coldStart: 1000, sqlite: 5, health: 50 };
 const HEALTH_P95_BUDGET = 50;
 const runtime = localOwnerConfig().containerRuntime;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -41,7 +43,7 @@ async function probeHealth(url: string, runs: number, intervalMs: number) {
   for (let index = 0; index < runs; index++) {
     const start = performance.now();
     const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
-    if (response.status !== 200) throw new Error(`health ${response.status}`);
+    if (response.status !== 204) throw new Error(`health ${response.status}`);
     await response.text();
     samples.push(performance.now() - start);
     if (intervalMs > 0) await sleep(intervalMs);
@@ -49,10 +51,11 @@ async function probeHealth(url: string, runs: number, intervalMs: number) {
   return summary(samples);
 }
 
-const coreBench = session(({ sandbox, workDir }) => createContainerDriver({ runtime, workDir, sandbox }), true, {
-  kernelOptions: { limits: { maxCallsPerSecond: 100_000 } },
-});
-const bench = session(({ sandbox, workDir }) => createContainerDriver({ runtime, workDir, sandbox }), true);
+const makeDriver = (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options });
+const unthrottled = { kernelOptions: { limits: { maxCallsPerSecond: 100_000 } } };
+const coreBench = session(makeDriver, true, unthrottled);
+const sqlite = sqliteSession(makeDriver, unthrottled);
+const bench = session(makeDriver, true);
 const healthDir = mkdtempSync(join(homedir(), ".agos-bench-health-"));
 const healthServer = await startLocalOwner({ devLocalOwner: true, dir: healthDir, port: 0 });
 const healthUrl = `http://127.0.0.1:${healthServer.address.port}${LOCAL_HEALTH_PATH}`;
@@ -62,8 +65,12 @@ try {
   const hostile = bench.hostile("Hostil");
   const warm = await coreBench.kernel.startApp(coreBench.org, app.id);
   await coreBench.kernel.invoke(coreBench.org, warm.id, "putNote", ["k", "v"]);
+  const database = await sqlite.kernel.startApp(sqlite.org, sqlite.app("Banco SQL").id);
+  const health = await healthDuringSql(makeDriver);
+  assert.deepEqual(health.result, { status: "error", code: "sql_timeout" });
+  assert.ok(health.recovered);
 
-  const core = {
+  const results = {
     dispatch: await time(5000, 500, () => coreBench.store.dispatch(coreBench.org, warm.id, "NOTES", "get", ["k"])),
     call: await time(500, 50, () => coreBench.kernel.invoke(coreBench.org, warm.id, "getNote", ["k"])),
     coldStart: await time(10, 1, async () => {
@@ -71,6 +78,10 @@ try {
       await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
       await coreBench.kernel.stopProcess(coreBench.org, cold.id);
     }),
+    sqlite: await time(500, 50, async () => {
+      assert.deepEqual(await sqlite.call(database.id, "query", "SELECT 1 AS n"), { status: "done", value: [{ n: 1 }] });
+    }),
+    health: summary(health.samples),
   };
 
   // Warm up /health before measuring under hostile workloads.
@@ -105,10 +116,12 @@ try {
   const healthCallFlood = await probeHealth(healthUrl, 40, 15);
   await bench.kernel.stopProcess(bench.org, callProc.id);
 
-  const coreLabels = {
+  const labels = {
     dispatch: "kernel dispatch (kv get, in process)",
     call: "container app invoke with one kv call",
     coldStart: "container cold start to first ping",
+    sqlite: "container app query SELECT 1",
+    health: "HTTP health during slow SQL",
   };
   const healthResults = {
     healthBusyLoop: ["kernel /health during busy loop (p95)", healthBusyLoop],
@@ -121,11 +134,12 @@ try {
   console.log(
     "| metric | median ms | p95 ms | min..max ms | runs | budget ms | verdict |\n|---|---|---|---|---|---|---|",
   );
-  for (const key of Object.keys(core) as (keyof typeof core)[]) {
-    const r = core[key];
-    const verdict = r.median < MEDIAN_BUDGETS[key] ? "within" : "OVER";
+  for (const key of Object.keys(results) as (keyof typeof results)[]) {
+    const r = results[key];
+    const isP95 = key === "health";
+    const verdict = (isP95 ? r.p95 : r.median) < BUDGETS[key] ? "within" : "OVER";
     console.log(
-      `| ${coreLabels[key]} | ${r.median.toFixed(3)} | ${r.p95.toFixed(3)} | ${r.min.toFixed(3)}..${r.max.toFixed(3)} | ${r.runs} | < ${MEDIAN_BUDGETS[key]} (median) | ${verdict} |`,
+      `| ${labels[key]} | ${r.median.toFixed(3)} | ${r.p95.toFixed(3)} | ${r.min.toFixed(3)}..${r.max.toFixed(3)} | ${r.runs} | < ${BUDGETS[key]} (${isP95 ? "p95" : "median"}) | ${verdict} |`,
     );
     if (verdict === "OVER") process.exitCode = 1;
   }
@@ -138,6 +152,7 @@ try {
   }
 } finally {
   await coreBench.close();
+  await sqlite.close();
   await bench.close();
   await healthServer.close();
   rmSync(healthDir, { recursive: true, force: true });

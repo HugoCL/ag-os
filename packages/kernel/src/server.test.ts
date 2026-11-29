@@ -160,7 +160,7 @@ test("requires both the origin and token, and refuses relayed or reused proofs b
   assert.equal(await status({ ...auth, origin }), 401, "a captured client proof cannot be replayed");
 });
 
-test("answers GET /health with 200 ok", async (t) => {
+test("answers GET /health with 204", async (t) => {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const server = await startLocalOwner({ devLocalOwner: true, dir, port: 0 });
@@ -168,6 +168,5 @@ test("answers GET /health with 200 ok", async (t) => {
   const response = await fetch(`http://127.0.0.1:${server.address.port}/health`, {
     signal: AbortSignal.timeout(2000),
   });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true });
+  assert.equal(response.status, 204);
 });

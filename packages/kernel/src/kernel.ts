@@ -70,7 +70,7 @@ export class Kernel {
         }
         try {
           await Promise.resolve();
-          return this.#store.dispatch(org, process.id, binding, method, args);
+          return await this.#store.dispatch(org, process.id, binding, method, args);
         } finally {
           slot.release();
         }

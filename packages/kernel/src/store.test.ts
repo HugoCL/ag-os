@@ -188,7 +188,7 @@ test("enforces workspace bundle byte limit at the exact boundary", (t) => {
   store.uploadBundle(org, "c.js", [{ path: "c.js", bytes: sixty }], ws2.id);
 });
 
-test("refuses new bundles and new app data when free disk space is under the limit", (t) => {
+test("refuses new bundles and new app data when free disk space is under the limit", async (t) => {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let freeFraction = 0.1;
@@ -206,7 +206,7 @@ test("refuses new bundles and new app data when free disk space is under the lim
   const resource = store.createResource(org, ws.id, "kv");
   store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"]);
   const proc = store.startProcess(org, app.id).process;
-  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "put", ["k", "v"]), { status: "done", value: null });
+  assert.deepEqual(await store.dispatch(org, proc.id, "NOTES", "put", ["k", "v"]), { status: "done", value: null });
 
   // Under the limit (0.099), new bundles and kv.put are refused, while kv.get and kv.delete still work.
   freeFraction = 0.099;
@@ -214,11 +214,11 @@ test("refuses new bundles and new app data when free disk space is under the lim
     () => store.uploadBundle(org, "other.js", [{ path: "other.js", bytes: Uint8Array.of(9) }], ws.id),
     /espacio libre/i,
   );
-  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "put", ["k2", "v2"]), {
+  assert.deepEqual(await store.dispatch(org, proc.id, "NOTES", "put", ["k2", "v2"]), {
     status: "error",
     code: "disk_full",
     message: "Espacio libre insuficiente en el volumen de datos.",
   });
-  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "get", ["k"]), { status: "done", value: "v" });
-  assert.deepEqual(store.dispatch(org, proc.id, "NOTES", "delete", ["k"]), { status: "done", value: true });
+  assert.deepEqual(await store.dispatch(org, proc.id, "NOTES", "get", ["k"]), { status: "done", value: "v" });
+  assert.deepEqual(await store.dispatch(org, proc.id, "NOTES", "delete", ["k"]), { status: "done", value: true });
 });
