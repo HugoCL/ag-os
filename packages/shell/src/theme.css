@@ -310,10 +310,15 @@ output {
   .rail {
     position: static;
     height: auto;
-    max-height: 50dvh;
+    max-height: 60dvh;
+    overflow-y: auto;
     display: none;
     border-right: none;
     border-bottom: 1px solid var(--border);
+  }
+  .rail-chats {
+    flex: none;
+    overflow-y: visible;
   }
   .rail.is-open {
     display: flex;
