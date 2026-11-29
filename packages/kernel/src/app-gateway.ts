@@ -189,9 +189,12 @@ export function createAppGateway(options: {
     if (!operation || operation.method !== request.method) return response.writeHead(404).end();
     const args = operation.args(writing ? await readJson(request) : null);
     if (!args) return response.writeHead(400).end();
+    const current = writing ? access.authorize(origin, value) : grant;
+    if (current === "invalid") return response.writeHead(401).end();
+    if (current === "not_owner") return response.writeHead(403).end();
     let result: JsonValue;
     try {
-      result = await run(grant, url.pathname.slice("/.agos/api/".length), args);
+      result = await run(current, url.pathname.slice("/.agos/api/".length), args);
     } catch {
       return response.writeHead(502).end();
     }
