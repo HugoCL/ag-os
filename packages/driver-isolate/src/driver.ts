@@ -491,10 +491,20 @@ type LiveProcessEntry = {
   terminate(reason: ExitReason): void;
 };
 
+function limitsTightened(current: ProcessLimits, requested: ProcessLimits): boolean {
+  return (
+    requested.memoryBytes < current.memoryBytes ||
+    requested.cpus < current.cpus ||
+    requested.frameBytes < current.frameBytes ||
+    requested.stderrBytes < current.stderrBytes
+  );
+}
+
 class WorkspaceBox {
   #workspaceId: WorkspaceId;
   #options: { runtime: string; logDir: string; sandbox: boolean; getImage: () => Promise<string> };
   #channel: WorkspaceChannel | undefined;
+  #channelLimits: ProcessLimits | undefined;
   #starting: Promise<WorkspaceChannel> | undefined;
   #processes = new Map<ProcessId, LiveProcessEntry>();
   #closed = false;
@@ -509,7 +519,24 @@ class WorkspaceBox {
 
   async ensureChannel(limits: ProcessLimits): Promise<WorkspaceChannel> {
     if (this.#closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
-    if (this.#channel?.alive) return this.#channel;
+    if (this.#starting) {
+      await this.#starting.catch(() => {});
+      if (this.#closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
+    }
+    if (this.#channel?.alive) {
+      if (!this.#channelLimits || !limitsTightened(this.#channelLimits, limits)) {
+        return this.#channel;
+      }
+      const tighter: ProcessLimits = {
+        ...limits,
+        memoryBytes: Math.min(this.#channelLimits.memoryBytes, limits.memoryBytes),
+        cpus: Math.min(this.#channelLimits.cpus, limits.cpus),
+        frameBytes: Math.min(this.#channelLimits.frameBytes, limits.frameBytes),
+        stderrBytes: Math.min(this.#channelLimits.stderrBytes, limits.stderrBytes),
+      };
+      await this.restartContainer("stopped");
+      return await this.ensureChannel(tighter);
+    }
     if (!this.#starting) {
       this.#starting = this.#startContainer(limits).finally(() => {
         this.#starting = undefined;
@@ -542,12 +569,16 @@ class WorkspaceBox {
       throw error;
     }
     this.#channel = channel;
+    this.#channelLimits = limits;
     // Register all surviving processes on the fresh channel so capability calls work immediately upon reload.
     for (const [processId, entry] of this.#processes) {
       if (entry.alive) channel.registerProcess(processId, entry.kernel);
     }
     void channel.closed.then((reason) => {
-      if (this.#channel === channel) this.#channel = undefined;
+      if (this.#channel === channel) {
+        this.#channel = undefined;
+        this.#channelLimits = undefined;
+      }
       if (this.#closed || reason === "stopped") return;
       // Terminate processes that were actively running when the container crashed (e.g. OOM or protocol violation).
       // Idle sibling processes remain alive and will transparently reload when the container restarts.
@@ -652,6 +683,7 @@ class WorkspaceBox {
   async stopContainer(reason: ExitReason): Promise<void> {
     const channel = this.#channel;
     this.#channel = undefined;
+    this.#channelLimits = undefined;
     if (channel) {
       await channel.kill(reason);
       await channel.closed;
