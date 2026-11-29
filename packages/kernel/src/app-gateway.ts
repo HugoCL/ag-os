@@ -181,7 +181,7 @@ const page = (title: string, text: string, link = "") =>
   `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${title}</title>` +
   `<link rel="stylesheet" href="/.agos/renderer.css"></head><body><main><h1>${title}</h1><p>${text}</p>${link}</main></body></html>`;
 
-type Run = (grant: AppGrant, method: string, args: JsonValue[]) => Promise<JsonValue>;
+type Run = (grant: AppGrant, method: string, args: JsonValue[], expireWhenIdle: boolean) => Promise<JsonValue>;
 
 /**
  * The App Gateway: the only way a browser reaches a published App. It resolves the exact origin, checks the App session
@@ -358,7 +358,7 @@ export function createAppGateway(options: {
     if (current === "not_owner") return refuse(403, "not_owner");
     let result: JsonValue;
     try {
-      result = await run(current, url.pathname.slice("/.agos/api/".length), args);
+      result = await run(current, url.pathname.slice("/.agos/api/".length), args, checklist);
     } catch {
       return response.writeHead(502).end();
     }

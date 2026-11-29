@@ -392,7 +392,8 @@ export async function startOrganization(
         access: store.appAccess,
         config: options.apps,
         controlOrigin,
-        run: ({ identity, publication }, method, args) => run(identity, publication.appId, method, args),
+        run: ({ identity, publication }, method, args, expireWhenIdle) =>
+          run(identity, publication.appId, method, args, expireWhenIdle),
       });
     const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
     store.appAccess.trustIssuer(org, oidc.issuer);

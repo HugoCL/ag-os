@@ -8,13 +8,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
-import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import { setImmediate } from "node:timers/promises";
+import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { appGatewayConfig } from "./app-gateway.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
+import { Store } from "./store.ts";
 import { clientId, clientSecret, startIssuer } from "./test-issuer.ts";
 
 type Api = StoreApi & ProcessApi & IdentityApi;
@@ -37,6 +39,7 @@ const driver: RuntimeDriver = {
       exited: promise,
       async invoke(method, args) {
         runs.invoked++;
+        if (method === "view") return { title: "Lista", items: [] };
         const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
         if (method === "list") return notes;
         await kv("put", ["notes", [...notes, args[0] as JsonValue]]);
@@ -60,7 +63,10 @@ type Reply = { status: number; headers: IncomingHttpHeaders; body: string };
 const cookieOf = (reply: Reply, name: string) =>
   (reply.headers["set-cookie"] ?? []).find((value) => value.startsWith(`${name}=`))?.split(";")[0] ?? "";
 
-async function setup(t: TestContext, alternate?: string) {
+async function setup(
+  t: TestContext,
+  { alternate, checklist = false }: { alternate?: string; checklist?: boolean } = {},
+) {
   const issuer = await startIssuer();
   const dir = mkdtempSync(join(homedir(), ".agos-gateway-test-"));
   const [port, appPort] = [await freePort(), await freePort()];
@@ -99,7 +105,7 @@ async function setup(t: TestContext, alternate?: string) {
               ])
             : undefined,
       }),
-      storeOptions: { bounds: policyBounds(env), clock: () => now },
+      storeOptions: { bounds: policyBounds(env), clock: () => now, limits: checklist ? { workspaceProcesses: 1 } : {} },
       drivers: { container: () => driver },
     });
   let server = await start();
@@ -200,14 +206,40 @@ async function setup(t: TestContext, alternate?: string) {
   const bundle = await owner.uploadBundle("main.js", [
     { path: "main.js", bytes: readFileSync(new URL("./gateway-app.js", import.meta.url)) },
   ]);
-  const ids = [];
-  for (const name of ["Notas", "Otra"]) {
+  const ids: AppId[] = [];
+  for (const name of checklist ? ["Otra"] : ["Notas", "Otra"]) {
     const created = await owner.createApp(name, place.id, bundle.id, "container");
     const resource = await owner.createResource(place.id, "kv");
     await owner.createGrant(created.id, resource.id, "NOTES", ["get", "put"]);
     ids.push(created.id);
   }
   await server.close();
+  if (checklist) {
+    const store = new Store(join(dir, "control.sqlite"));
+    try {
+      const owner = store.identity.authenticate(
+        store.localOrg(),
+        issuer.issuer,
+        "session",
+        ownerControl.slice("agos_session=".length),
+      );
+      assert.ok(owner);
+      const chat = store.chats.createChat(owner, { workspaceId: place.id });
+      assert.ok(chat);
+      const draft = store.appDrafts.create(owner, chat.id, {
+        version: 1,
+        kind: "checklist",
+        title: "Lista",
+        items: ["Tarea"],
+      });
+      assert.ok(draft);
+      const confirmed = store.appDrafts.confirm(owner, draft.draftId);
+      assert.ok(typeof confirmed === "object");
+      ids.unshift(confirmed.appId);
+    } finally {
+      await store.close();
+    }
+  }
   await assert.rejects(start(`http://127.0.0.1:${appPort + 1}=${ids[0]}`), /host de control/);
   server = await start(`${NOTES}=${ids[0]},${OTHER}=${ids[1]}`, ids[0]);
   assert.ok(server.appAddress);
@@ -227,13 +259,30 @@ async function setup(t: TestContext, alternate?: string) {
   };
 }
 
+test("a published checklist releases its workspace process slot after the last request goes idle", async (t) => {
+  const g = await setup(t, { checklist: true });
+  const checklist = await g.open(NOTES, OWNER);
+  const other = await g.open(OTHER, OWNER);
+  const view = () => g.app(NOTES, "/.agos/api/view", checklist.cookie);
+  const list = () => g.app(OTHER, "/.agos/api/list", other.cookie);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal((await view()).status, 200);
+  t.mock.timers.tick(30_000);
+  assert.equal((await view()).status, 200);
+  t.mock.timers.tick(30_000);
+  assert.equal((await list()).status, 502, "the active checklist still holds the only process slot");
+  t.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.equal((await list()).status, 200, "the other App can run once the checklist goes idle");
+});
+
 test("the alternate provider opens only the linked owner's App without replacing Shell sign-in", async (t) => {
   const issuer = await startIssuer("client_secret_post");
   t.after(async () => {
     if (available) await issuer.close();
   });
   let available = true;
-  const g = await setup(t, issuer.issuer);
+  const g = await setup(t, { alternate: issuer.issuer });
   const path = `/shell/api/apps/${g.appId}/access`;
   const cookie = await g.signIn(OWNER);
   const shell = (action = "", body?: unknown, login = cookie) =>
