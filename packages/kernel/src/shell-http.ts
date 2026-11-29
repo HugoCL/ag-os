@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type createReply, replayReply } from "@ag-os/agent";
+import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import type { ChatStore } from "./chat-store.ts";
 import { normalizeTitle } from "./chat-store.ts";
 import type { createOidc } from "./oidc.ts";
@@ -48,9 +49,8 @@ function authenticate(request: IncomingMessage, oidc: Awaited<ReturnType<typeof 
   return user ? { session, user } : undefined;
 }
 
-function parseMessageBody(input: Record<string, unknown>): { prompt: string; requestId: string } | undefined {
-  const keys = Object.keys(input);
-  if (keys.length !== 2 || !("prompt" in input) || !("requestId" in input)) return undefined;
+function parseMessageBody(input: Record<string, unknown>) {
+  if (Object.keys(input).some((key) => key !== "prompt" && key !== "requestId" && key !== "sourceIds")) return;
   if (typeof input.prompt !== "string" || typeof input.requestId !== "string") return undefined;
   const prompt = input.prompt.trim();
   const requestId = input.requestId.trim();
@@ -58,7 +58,9 @@ function parseMessageBody(input: Record<string, unknown>): { prompt: string; req
   if (!requestId || requestId.length > maxRequestIdLength || !requestId.isWellFormed() || /\p{Cc}/u.test(requestId)) {
     return undefined;
   }
-  return { prompt, requestId };
+  const sourceIds = parseSourceIds(input.sourceIds);
+  if (!sourceIds) return;
+  return { prompt, requestId, sourceIds };
 }
 
 function parseCreateChatBody(input: Record<string, unknown>): { workspaceId?: string; title?: string } | undefined {
@@ -85,7 +87,13 @@ function parseRenameBody(input: Record<string, unknown>): string | undefined {
   return normalizeTitle(input.title);
 }
 
-export function createShell(origin: string, chats: ChatStore, reply: ReturnType<typeof createReply> | undefined) {
+export function createShell(
+  origin: string,
+  chats: ChatStore,
+  reply: ReturnType<typeof createReply> | undefined,
+  sources: ReturnType<typeof createChatSources>,
+  canSendSourceHistory: boolean,
+) {
   const active = new Map<string, { session: string; controller: AbortController }>();
 
   async function serveStatic(response: ServerResponse, fileName: string, contentType: string) {
@@ -139,6 +147,24 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
         return sendJson(response, 200, { workspaces: chats.listWorkspaces(user) });
       }
 
+      if (request.method === "GET" && path === "/shell/api/sources") {
+        const chatId = url.searchParams.get("chatId");
+        const chat = chatId === null ? undefined : chats.getChatSummary(user, chatId);
+        if (chatId !== null && !chat) return response.writeHead(404).end();
+        const workspaceId =
+          chat?.workspaceId ?? url.searchParams.get("workspaceId") ?? chats.listWorkspaces(user)[0]?.id;
+        return sendJson(response, 200, { sources: workspaceId ? sources.list(user, workspaceId) : [] });
+      }
+
+      const sourceMatch = path.match(/^\/shell\/api\/source-results\/([0-9a-f-]{36})$/);
+      if (request.method === "GET" && sourceMatch?.[1]) {
+        const record = chats.sourceExcerpt(user, sourceMatch[1]);
+        if (!record || !sources.authorizeReferences(user, record.workspaceId)(record)) {
+          return sendJson(response, 404, { error: "Fuente no disponible." });
+        }
+        return sendJson(response, 200, { label: record.label, excerpt: record.excerpt });
+      }
+
       if (request.method === "GET" && path === "/shell/api/chats") {
         const workspaceId = url.searchParams.get("workspaceId") ?? undefined;
         const list = chats.listChats(user, workspaceId);
@@ -163,7 +189,19 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
         if (request.method === "GET") {
           const detail = chats.getChat(user, chatId);
           if (!detail) return sendJson(response, 404, { error: "Chat no disponible." });
-          return sendJson(response, 200, detail);
+          if (!detail.chat.externallySourced) return sendJson(response, 200, detail);
+          const authorized = sources.authorizeReferences(user, detail.chat.workspaceId);
+          const references = Map.groupBy(
+            chats.sourceReferences(user, chatId).filter(authorized),
+            (record) => record.turnId,
+          );
+          return sendJson(response, 200, {
+            chat: detail.chat,
+            turns: detail.turns.map((turn) => ({
+              ...turn,
+              references: references.get(turn.id)?.map(({ id, label }) => ({ id, label })) ?? [],
+            })),
+          });
         }
         if (request.method === "PATCH") {
           const body = await readJsonObject(request);
@@ -199,12 +237,31 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
       if (!oidc.sessionActive(session)) return response.writeHead(401).end();
       if (active.size >= maxActive) return response.writeHead(429).end();
 
-      const started = chats.beginTurn(user, chatId, parsed.requestId, parsed.prompt);
+      const started = chats.beginTurn(
+        user,
+        chatId,
+        parsed.requestId,
+        parsed.prompt,
+        parsed.sourceIds,
+        canSendSourceHistory,
+      );
       if (started.status === "not_found") return sendJson(response, 404, { error: "Chat no disponible." });
+      if (started.status === "source_history_denied") {
+        return sendJson(response, 403, { error: "El modelo no está autorizado para usar el historial de fuentes." });
+      }
       if (started.status === "in_flight") return sendJson(response, 409, { error: "Ya hay una respuesta en curso." });
       if (started.status === "duplicate") {
-        if (started.turn.state === "completed" && started.turn.userMessage === parsed.prompt) {
-          const replayed = replayReply(started.turn.assistantMessage ?? "");
+        if (
+          started.turn.state === "completed" &&
+          started.turn.userMessage === parsed.prompt &&
+          JSON.stringify(started.turn.sourceIds) === JSON.stringify(parsed.sourceIds)
+        ) {
+          const records = parsed.sourceIds.length ? chats.sourceReferences(user, chatId) : [];
+          const authorize = records.length ? sources.authorizeReferences(user, started.chat.workspaceId) : () => false;
+          const references = records
+            .filter((record) => record.turnId === started.turn.id && authorize(record))
+            .map(({ id, label }) => ({ id, label }));
+          const replayed = replayReply(started.turn.assistantMessage ?? "", references);
           for (const [name, value] of replayed.headers) {
             if (name.toLowerCase() !== "cache-control") response.setHeader(name, value);
           }
@@ -252,7 +309,17 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
           commit("cancelled", "");
           return response.writeHead(401).end();
         }
-        const stream = reply(started.history, controller.signal, ({ outcome, text }) => commit(outcome, text));
+        const stream = reply(
+          started.history,
+          controller.signal,
+          ({ outcome, text }) => commit(outcome, text),
+          parsed.sourceIds.length
+            ? () =>
+                sources.readTurn(user, started.chat, turnId, parsed.sourceIds, parsed.prompt, controller.signal, () =>
+                  oidc.sessionActive(session),
+                )
+            : undefined,
+        );
         partialText = stream.partialText;
         for (const [name, value] of stream.response.headers) {
           if (name.toLowerCase() !== "cache-control") response.setHeader(name, value);

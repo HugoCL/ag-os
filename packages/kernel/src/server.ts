@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, STATUS_CODES } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, isIPv4 } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createReply, type modelConfig } from "@ag-os/agent";
@@ -35,6 +35,7 @@ import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import type { AppGrant } from "./app-access.ts";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
+import { createChatSources, type sourcePolicy } from "./chat-sources.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -309,10 +310,28 @@ export async function startOrganization(
     identity: ReturnType<typeof identityConfig>;
     apps?: AppGatewayConfig | undefined;
     model?: ReturnType<typeof modelConfig>;
+    sources?: ReturnType<typeof sourcePolicy>;
+    allowExternalSourceModel?: boolean;
   },
 ) {
+  const hostname = options.model ? new URL(options.model.endpoint).hostname : "";
+  const canSendSourceHistory =
+    !options.model ||
+    options.allowExternalSourceModel === true ||
+    hostname === "localhost" ||
+    hostname === "[::1]" ||
+    (isIPv4(hostname) && hostname.startsWith("127."));
+  if (options.sources && !canSendSourceHistory) {
+    throw new Error("Configura AGOS_MCP_ALLOW_EXTERNAL_MODEL=1 para enviar datos de fuentes a un modelo externo.");
+  }
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
-  const shell = createShell(options.identity.redirect.origin, store.chats, options.model && createReply(options.model));
+  const shell = createShell(
+    options.identity.redirect.origin,
+    store.chats,
+    options.model && createReply(options.model),
+    createChatSources(store.chats, options.sources),
+    canSendSourceHistory,
+  );
   const appServer = createServer();
   async function close() {
     if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));

@@ -301,6 +301,22 @@ const migrations = [
     CREATE UNIQUE INDEX chat_turn_in_flight ON chat_turn (org_id, chat_id) WHERE state = 'streaming';
     CREATE INDEX chat_turn_recovery ON chat_turn (state) WHERE state = 'streaming';
   `,
+  `
+    ALTER TABLE chat ADD COLUMN externally_sourced INTEGER NOT NULL DEFAULT 0 CHECK (externally_sourced IN (0, 1));
+    ALTER TABLE chat_turn ADD COLUMN source_ids TEXT;
+    CREATE TABLE chat_source_result (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      source_key TEXT NOT NULL,
+      label TEXT NOT NULL,
+      excerpt TEXT NOT NULL,
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, turn_id, source_id),
+      FOREIGN KEY (org_id, turn_id) REFERENCES chat_turn(org_id, id) ON DELETE CASCADE
+    ) STRICT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

@@ -87,13 +87,14 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  async function startInProcess() {
+  async function startInProcess(endpoint = modelEndpoint, allowExternalSourceModel = false) {
     close = (
       await startOrganization({
         dir,
         port,
         identity: identityConfig(env),
-        model: modelEndpoint ? modelConfig(env) : undefined,
+        model: endpoint ? modelConfig({ ...env, AGOS_MODEL_ENDPOINT: endpoint }) : undefined,
+        allowExternalSourceModel,
         storeOptions: { bounds: policyBounds(env) },
         drivers: { container: () => driver },
       })
@@ -114,9 +115,9 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
   } else {
     await startInProcess();
   }
-  async function restart() {
+  async function restart(endpoint?: string, allowExternalSourceModel?: boolean) {
     await close?.();
-    await startInProcess();
+    await startInProcess(endpoint, allowExternalSourceModel);
   }
   const request = (path: string, init?: RequestInit) => fetch(new URL(path, origin), { ...init, redirect: "manual" });
   async function begin(email: string, path = "/auth/login") {
@@ -154,6 +155,58 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
   }
   return { request, begin, signIn, rpc, restart, origin, db: join(dir, "control.sqlite") };
 }
+
+test("sourced chat history cannot reach an external model without opt-in, even with no source policy", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const headers = { cookie, origin: app.origin, "Content-Type": "application/json" };
+  const create = async () => {
+    const response = await app.request("/shell/api/chats", { method: "POST", headers, body: "{}" });
+    assert.equal(response.status, 201);
+    return ((await response.json()) as { chat: { id: string } }).chat.id;
+  };
+  const send = (chatId: string, requestId: string) =>
+    app.request(`/shell/api/chats/${chatId}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "Hola", requestId }),
+    });
+  const sourced = await create();
+  const unsourced = await create();
+  const initialReply = await send(sourced, "req-1");
+  assert.equal(initialReply.status, 200);
+  await initialReply.text();
+  const db = new DatabaseSync(app.db);
+  db.prepare("UPDATE chat SET externally_sourced = 1 WHERE id = ?").run(sourced);
+  db.prepare("UPDATE chat_turn SET assistant_message = ? WHERE chat_id = ?").run("Private source text", sourced);
+  db.close();
+
+  const originalFetch = globalThis.fetch;
+  const external = "https://external-model.example.test";
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    return url.origin === external
+      ? originalFetch(new URL(url.pathname, model.endpoint), init)
+      : originalFetch(input, init);
+  });
+  await app.restart(`${external}/v1`);
+  assert.equal((await send(sourced, "req-2")).status, 403);
+  assert.equal(model.calls.length, 1);
+  const plainReply = await send(unsourced, "req-1");
+  assert.equal(plainReply.status, 200);
+  await plainReply.text();
+  assert.equal(model.calls.length, 2);
+
+  await app.restart(`${external}/v1`, true);
+  const allowedReply = await send(sourced, "req-2");
+  assert.equal(allowedReply.status, 200);
+  await allowedReply.text();
+  assert.match(JSON.stringify(model.calls[2]), /Private source text/);
+});
 
 test("Shell shares the OIDC session and starts only authorized, bounded and cancellable replies", async (t) => {
   const issuer = await startIssuer();

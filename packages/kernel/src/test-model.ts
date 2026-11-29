@@ -21,7 +21,12 @@ function surfaceFor(prompt: string | undefined) {
 }
 
 export async function startModelFixture({ first = 40, second = 40, delayed = 10_000 } = {}) {
-  const calls: { model: string; messages: { role: string; content: string }[]; stream: boolean }[] = [];
+  const calls: {
+    model: string;
+    messages: { role: string; content: string }[];
+    stream: boolean;
+    tools?: { function: { name: string } }[];
+  }[] = [];
   let disconnected = 0;
   const server = createServer(async (request, response) => {
     if (request.method !== "POST" || request.url !== "/v1/chat/completions") return response.writeHead(404).end();
@@ -32,6 +37,10 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     const prompt = body.messages.at(-1)?.content;
     const slow = prompt === "Respuesta lenta";
     const surface = surfaceFor(prompt);
+    const sourceCall = body.tools?.some(
+      (entry: { function: { name: string } }) => entry.function.name === "readApprovedSources",
+    );
+    const sourceResult = body.messages.at(-1)?.role === "tool" && body.messages.at(-1)?.tool_call_id === "call_sources";
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.flushHeaders();
     function emit(delta: object, finish_reason: "stop" | "tool_calls" | null = null) {
@@ -41,7 +50,25 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     }
     let next: NodeJS.Timeout;
     const firstChunk = setTimeout(() => {
-      if (surface) {
+      if (sourceCall) {
+        emit({
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_sources",
+              type: "function",
+              function: { name: "readApprovedSources", arguments: "{}" },
+            },
+          ],
+        });
+      } else if (sourceResult) {
+        emit({
+          content:
+            prompt.includes("18 cajas") && prompt.includes("25 cajas")
+              ? "Hay 43 cajas en total: 18 en el norte y 25 en el sur."
+              : "No puedo calcular el total porque falta una fuente.",
+        });
+      } else if (surface) {
         emit({ content: "Aquí tienes la propuesta." });
         emit({
           tool_calls: [
@@ -53,7 +80,11 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
       }
       next = setTimeout(
         () => {
-          if (surface) {
+          if (sourceCall) {
+            emit({}, "tool_calls");
+          } else if (sourceResult) {
+            emit({}, "stop");
+          } else if (surface) {
             emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(surface) } }] });
             emit({}, "tool_calls");
           } else {
