@@ -4,6 +4,7 @@ import { createServer, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createReply, type modelConfig } from "@ag-os/agent";
 import type {
   AdminApi,
   Identity,
@@ -37,6 +38,7 @@ import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
+import { createShell } from "./shell-http.ts";
 import { Store, type StoreOptions } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
@@ -302,12 +304,18 @@ export function appRunner(kernel: Kernel) {
 }
 
 export async function startOrganization(
-  options: ServerOptions & { identity: ReturnType<typeof identityConfig>; apps?: AppGatewayConfig | undefined },
+  options: ServerOptions & {
+    identity: ReturnType<typeof identityConfig>;
+    apps?: AppGatewayConfig | undefined;
+    model?: ReturnType<typeof modelConfig>;
+  },
 ) {
+  const shell = createShell(options.identity.redirect.origin, options.model && createReply(options.model));
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
   const appServer = createServer();
   async function close() {
     if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));
+    shell.close();
     await closeControl();
   }
   try {
@@ -319,9 +327,9 @@ export async function startOrganization(
     const gateway =
       options.apps &&
       createAppGateway({ access: store.appAccess, config: options.apps, controlOrigin, run: appRunner(kernel) });
-    const oidc = await createOidc(options.identity, store.identity, org, gateway?.handoff);
+    const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
     server.on("request", (request, response) => {
-      void oidc.handle(request, response).catch(() => {
+      void shell.handle(request, response, oidc).catch(() => {
         if (!response.headersSent) response.writeHead(500);
         response.end();
       });

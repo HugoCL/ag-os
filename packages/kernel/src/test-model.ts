@@ -1,0 +1,86 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+
+function surfaceFor(prompt: string | undefined) {
+  if (prompt === "Organiza una mudanza en una lista de tareas") {
+    return {
+      version: 1,
+      blocks: [
+        { kind: "summary", title: "Plan de mudanza", text: "Empieza por lo que requiere una reserva." },
+        {
+          kind: "checklist",
+          title: "Antes de la mudanza",
+          items: ["Reserva el transporte", "Consigue cajas", "Etiqueta las cajas por habitación"],
+        },
+      ],
+    };
+  }
+  if (prompt === "Muestra una vista no compatible") {
+    return { version: 1, blocks: [{ kind: "iframe", title: "Contenido no admitido" }] };
+  }
+}
+
+export async function startModelFixture({ first = 40, second = 40, delayed = 10_000 } = {}) {
+  const calls: { model: string; messages: { role: string; content: string }[]; stream: boolean }[] = [];
+  let disconnected = 0;
+  const server = createServer(async (request, response) => {
+    if (request.method !== "POST" || request.url !== "/v1/chat/completions") return response.writeHead(404).end();
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    calls.push(body);
+    const prompt = body.messages.at(-1)?.content;
+    const slow = prompt === "Respuesta lenta";
+    const surface = surfaceFor(prompt);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.flushHeaders();
+    function emit(delta: object, finish_reason: "stop" | "tool_calls" | null = null) {
+      response.write(
+        `data: ${JSON.stringify({ id: "fixture", model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`,
+      );
+    }
+    let next: NodeJS.Timeout;
+    const firstChunk = setTimeout(() => {
+      if (surface) {
+        emit({ content: "Aquí tienes la propuesta." });
+        emit({
+          tool_calls: [
+            { index: 0, id: "call_surface", type: "function", function: { name: "displayUi", arguments: "" } },
+          ],
+        });
+      } else {
+        emit({ content: "Hola desde " });
+      }
+      next = setTimeout(
+        () => {
+          if (surface) {
+            emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(surface) } }] });
+            emit({}, "tool_calls");
+          } else {
+            emit({ content: "el modelo local." });
+            emit({}, "stop");
+          }
+          response.end("data: [DONE]\n\n");
+        },
+        slow ? delayed : second,
+      );
+    }, first);
+    response.once("close", () => {
+      clearTimeout(firstChunk);
+      clearTimeout(next);
+      if (!response.writableFinished) disconnected++;
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    calls,
+    get disconnected() {
+      return disconnected;
+    },
+    close() {
+      server.closeAllConnections();
+      return new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    },
+  };
+}

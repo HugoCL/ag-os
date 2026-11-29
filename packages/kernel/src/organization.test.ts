@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
+import { modelConfig } from "@ag-os/agent";
 import type { IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
@@ -18,6 +19,7 @@ import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
+import { startModelFixture } from "./test-model.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
 const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
@@ -44,7 +46,7 @@ const driver: RuntimeDriver = {
   async shutdown() {},
 };
 
-async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?: string) {
+async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?: string, modelEndpoint?: string) {
   const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
   const probe = createServer().listen(0, "127.0.0.1");
   await once(probe, "listening");
@@ -66,6 +68,14 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
     AGOS_MAX_PROCESS_MEMORY_BYTES: "134217728",
     AGOS_MAX_WORKSPACE_PROCESSES: "2",
     AGOS_MIN_AUDIT_RETENTION_DAYS: "10",
+    ...(modelEndpoint
+      ? {
+          AGOS_MODEL_ENDPOINT: modelEndpoint,
+          AGOS_MODEL_NAME: "test-model",
+          AGOS_MODEL_API_KEY: undefined,
+          AGOS_MODEL_TOOLS: "display-ui",
+        }
+      : {}),
   };
   let close: (() => Promise<void>) | undefined;
   const sockets: WebSocket[] = [];
@@ -95,14 +105,15 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
         dir,
         port,
         identity: identityConfig(env),
+        model: modelEndpoint ? modelConfig(env) : undefined,
         storeOptions: { bounds: policyBounds(env) },
         drivers: { container: () => driver },
       })
     ).close;
   }
   const request = (path: string, init?: RequestInit) => fetch(new URL(path, origin), { ...init, redirect: "manual" });
-  async function begin(email: string) {
-    const login = await request("/auth/login");
+  async function begin(email: string, path = "/auth/login") {
+    const login = await request(path);
     assert.equal(login.status, 303);
     const authorization = new URL(login.headers.get("location") ?? "");
     assert.equal(authorization.origin, issuer);
@@ -136,6 +147,107 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
   }
   return { request, begin, signIn, rpc, origin, db: join(dir, "control.sqlite") };
 }
+
+test("Shell shares the OIDC session and starts only authorized, bounded and cancellable replies", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const { callback, attempt } = await app.begin("member@example.test", "/auth/shell/login?next=https://foreign.test");
+  const login = await app.request(callback.href, { headers: { cookie: attempt } });
+  assert.equal(login.status, 303);
+  assert.equal(login.headers.get("location"), "/shell");
+  const cookie = login.headers
+    .getSetCookie()
+    .find((value) => value.startsWith("agos_session="))
+    ?.split(";")[0];
+  assert.ok(cookie);
+  assert.equal((await (await app.rpc({ cookie })).whoAmI()).email, "member@example.test");
+  assert.equal((await app.request("/shell/session", { headers: { cookie } })).status, 204);
+
+  function chat(prompt: unknown, session = cookie ?? "", origin = app.origin, signal?: AbortSignal) {
+    return app.request("/shell/chat", {
+      method: "POST",
+      headers: { cookie: session, origin, "Content-Type": "application/json" },
+      body: JSON.stringify(prompt),
+      signal: signal ?? null,
+    });
+  }
+  assert.equal((await chat({ prompt: "Hola" }, "")).status, 401);
+  assert.equal((await chat({ prompt: "Hola" }, cookie, "https://foreign.test")).status, 403);
+  assert.equal((await chat({ prompt: "Hola" }, cookie, "")).status, 403);
+  assert.equal((await chat({ prompt: "Hola", model: "unauthorized" })).status, 400);
+  assert.equal((await chat({ prompt: "x".repeat(20_000) })).status, 413);
+  assert.equal(model.calls.length, 0);
+
+  const control = await chat({ prompt: "Hola" });
+  assert.equal(control.status, 200);
+  assert.equal(control.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+  const events = await control.text();
+  assert.match(events, /"delta":"Hola desde ".*\n[\s\S]*"delta":"el modelo local\."/);
+  assert.match(events, /data: \[DONE\]/);
+  assert.deepEqual(model.calls[0]?.messages, [
+    { role: "system", content: "Responde en español." },
+    { role: "user", content: "Hola" },
+  ]);
+  assert.equal(model.calls[0]?.model, "test-model");
+  assert.equal(model.calls[0]?.stream, true);
+
+  async function partial(response: Response) {
+    const reader = response.body?.getReader();
+    assert.ok(reader);
+    let output = "";
+    while (!output.includes('"delta":"Hola desde "')) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      output += Buffer.from(chunk.value ?? []).toString();
+    }
+    return reader;
+  }
+  async function waitForDisconnect(count: number) {
+    for (let i = 0; i < 100 && model.disconnected < count; i++) await setTimeout(10);
+    assert.equal(model.disconnected, count);
+  }
+  const abort = new AbortController();
+  await partial(await chat({ prompt: "Respuesta lenta" }, cookie, app.origin, abort.signal));
+  assert.equal((await chat({ prompt: "Hola" })).status, 409);
+  abort.abort();
+  await waitForDisconnect(1);
+
+  const logoutStream = await partial(await chat({ prompt: "Respuesta lenta" }));
+  assert.equal(
+    (await app.request("/auth/logout", { method: "POST", headers: { cookie, origin: app.origin } })).status,
+    204,
+  );
+  await waitForDisconnect(2);
+  await assert.rejects(() => logoutStream.read());
+  assert.equal((await chat({ prompt: "Hola" })).status, 401);
+
+  const expiring = await app.signIn("member@example.test");
+  await partial(await chat({ prompt: "Respuesta lenta" }, expiring));
+  const db = new DatabaseSync(app.db);
+  db.exec("UPDATE session SET expires = 0");
+  db.close();
+  await waitForDisconnect(3);
+  assert.equal((await chat({ prompt: "Hola" }, expiring)).status, 401);
+  assert.equal(model.calls.length, 4);
+
+  const catalogSession = await app.signIn("member@example.test");
+  const generated = await (
+    await chat({ prompt: "Organiza una mudanza en una lista de tareas" }, catalogSession)
+  ).text();
+  assert.match(
+    generated,
+    /"type":"tool-output-available","toolCallId":"call_surface","output":\{"version":1,"blocks":\[/,
+  );
+  assert.match(generated, /"kind":"checklist","title":"Antes de la mudanza"/);
+
+  const refused = await (await chat({ prompt: "Muestra una vista no compatible" }, catalogSession)).text();
+  assert.match(refused, /"type":"tool-(input|output)-error"/);
+  assert.doesNotMatch(refused, /"type":"tool-output-available"/);
+  assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
+});
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {
   const issuer = await startIssuer();

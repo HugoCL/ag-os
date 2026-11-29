@@ -1,0 +1,13 @@
+{
+  "name": "@ag-os/agent",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/reply.ts",
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "3.0.94",
+    "ai": "7.0.183",
+    "zod": "4.1.13"
+  }
+}

@@ -1,0 +1,241 @@
+:root {
+  color-scheme: light dark;
+  --space: 0.75rem;
+  background: var(--background);
+  color: var(--foreground);
+  font: var(--text-base) / 1.55 var(--font-sans);
+}
+:root[data-mode="light"] {
+  color-scheme: light;
+}
+:root[data-mode="dark"] {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+
+button,
+.primary,
+textarea {
+  color: inherit;
+  font: inherit;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  padding: 0.55rem var(--space);
+}
+
+button,
+.primary {
+  cursor: pointer;
+}
+button:hover {
+  background: var(--secondary);
+}
+:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 3px;
+}
+[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.primary {
+  display: inline-block;
+  border-color: transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.primary:hover {
+  background: var(--primary);
+  text-decoration: underline;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space);
+  padding: var(--space) clamp(1rem, 4vw, 3rem);
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+
+.header,
+.header-actions {
+  flex-wrap: wrap;
+}
+.header-actions {
+  display: flex;
+  gap: var(--space);
+}
+h1,
+h2,
+.brand {
+  font-family: var(--font-heading);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+  width: min(100%, 46rem);
+  min-height: calc(100dvh - 4.25rem);
+  margin-inline: auto;
+  padding: clamp(0.75rem, 3vw, 1.5rem);
+}
+
+.conversation {
+  flex: 1;
+}
+.empty {
+  margin-block: clamp(1rem, 11vh, 6rem) 1.5rem;
+}
+.empty h1 {
+  font-size: clamp(1.65rem, 5vw, 2.7rem);
+  line-height: 1.15;
+  margin-block: 0.5rem;
+}
+.muted,
+output {
+  color: var(--muted-foreground);
+}
+.eyebrow {
+  margin: 0;
+  color: var(--primary);
+  font-weight: 650;
+}
+.suggestions,
+.composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space);
+}
+.transcript {
+  display: grid;
+  gap: calc(var(--space) * 2);
+}
+.message {
+  width: fit-content;
+  max-width: min(95%, 68ch);
+  overflow-wrap: anywhere;
+}
+.is-user {
+  margin-inline-start: auto;
+  padding: var(--space);
+  background: var(--secondary);
+  border-radius: var(--radius);
+}
+.message-content {
+  white-space: pre-wrap;
+}
+
+.ui-surface {
+  display: grid;
+  gap: var(--space);
+  margin-block: var(--space);
+}
+.ui-surface section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  padding: var(--space);
+  white-space: pre-wrap;
+}
+.ui-surface h3,
+.ui-surface p,
+.ui-surface ul {
+  margin: 0;
+}
+.ui-surface ul {
+  padding-inline-start: calc(var(--space) * 2);
+}
+.ui-preview {
+  width: min(32rem, calc(100% - var(--space) * 2));
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.ui-preview::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.composer {
+  position: sticky;
+  bottom: var(--space);
+  overflow-anchor: none;
+  display: grid;
+  gap: var(--space);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space);
+}
+
+.composer label {
+  font-weight: 650;
+}
+.composer textarea {
+  width: 100%;
+  resize: vertical;
+}
+.composer output {
+  margin-inline-end: auto;
+}
+
+.settings {
+  width: min(calc(100% - 2rem), 28rem);
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: calc(var(--space) * 1.5);
+}
+.settings::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+.settings h2 {
+  margin-block: 0 var(--space);
+}
+.settings fieldset {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0 0 var(--space);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.settings legend {
+  font-weight: 650;
+}
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding-block: 0.25rem;
+}
+.choice input {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--primary);
+}
