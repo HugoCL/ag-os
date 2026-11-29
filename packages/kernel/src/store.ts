@@ -33,6 +33,7 @@ import type {
 import { canonicalBundle, DEFAULT_HOST_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { transition } from "./actions.ts";
 import { Audit } from "./audit.ts";
+import { ChatStore } from "./chat-store.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
@@ -106,6 +107,7 @@ export class Store {
   #policy: Policy;
   #audit: Audit;
   readonly identity: IdentityStore;
+  readonly chats: ChatStore;
 
   constructor(path: string, options: StoreOptions = {}) {
     this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
@@ -123,6 +125,7 @@ export class Store {
     });
     this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
+    this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);

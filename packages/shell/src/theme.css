@@ -29,7 +29,8 @@ body {
 
 button,
 .primary,
-textarea {
+textarea,
+select {
   color: inherit;
   font: inherit;
   border: 1px solid var(--border);
@@ -60,6 +61,7 @@ button:hover {
   color: var(--primary-foreground);
   font-weight: 650;
   text-decoration: none;
+  text-align: center;
 }
 
 .primary:hover {
@@ -72,9 +74,15 @@ button:hover {
   align-items: center;
   justify-content: space-between;
   gap: var(--space);
-  padding: var(--space) clamp(1rem, 4vw, 3rem);
+  padding: var(--space) clamp(1rem, 4vw, 2rem);
   border-bottom: 1px solid var(--border);
   background: var(--card);
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: var(--space);
 }
 
 .brand {
@@ -83,6 +91,75 @@ button:hover {
 }
 .brand span {
   color: var(--primary);
+}
+
+.rail-toggle {
+  display: none;
+}
+
+.workspace-shell {
+  display: grid;
+  grid-template-columns: 17rem minmax(0, 1fr);
+  min-height: calc(100dvh - 4.25rem);
+}
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+  padding: var(--space);
+  border-right: 1px solid var(--border);
+  background: var(--card);
+}
+
+.rail-section {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.workspace-name {
+  margin: 0;
+  font-weight: 600;
+}
+
+.rail-new {
+  width: 100%;
+}
+
+.rail-chats {
+  display: grid;
+  gap: 0.5rem;
+  overflow-y: auto;
+}
+
+.rail-chats ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.rail-chats a {
+  display: block;
+  padding: 0.45rem 0.65rem;
+  border-radius: calc(var(--radius) * 0.75);
+  color: inherit;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rail-chats a:hover,
+.rail-chats a.is-active {
+  background: var(--secondary);
+  font-weight: 600;
+}
+
+.rail-empty {
+  margin: 0;
+  font-size: 0.9rem;
 }
 
 main {
@@ -131,6 +208,20 @@ output {
   max-width: min(95%, 68ch);
   overflow-wrap: anywhere;
 }
+.message-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.turn-badge {
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted-foreground);
+}
 .is-user {
   margin-inline-start: auto;
   padding: var(--space);
@@ -161,4 +252,21 @@ output {
 }
 .composer output {
   margin-inline-end: auto;
+}
+
+@media (max-width: 720px) {
+  .rail-toggle {
+    display: inline-block;
+  }
+  .workspace-shell {
+    grid-template-columns: 1fr;
+  }
+  .rail {
+    display: none;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .rail.is-open {
+    display: flex;
+  }
 }

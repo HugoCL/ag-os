@@ -1,6 +1,16 @@
 import { isIPv4 } from "node:net";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { streamText } from "ai";
+import { createUIMessageStream, createUIMessageStreamResponse, streamText } from "ai";
+
+export type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type ReplyOutcome = {
+  outcome: "completed" | "cancelled" | "failed";
+  text: string;
+};
 
 export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
   const endpoint = env.AGOS_MODEL_ENDPOINT;
@@ -23,6 +33,20 @@ export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
   return { endpoint: url.href, model, apiKey: env.AGOS_MODEL_API_KEY };
 }
 
+export function replayReply(text: string): Response {
+  const stream = createUIMessageStream({
+    execute({ writer }) {
+      const id = "replay-0";
+      if (text.length > 0) {
+        writer.write({ type: "text-start", id });
+        writer.write({ type: "text-delta", id, delta: text });
+        writer.write({ type: "text-end", id });
+      }
+    },
+  });
+  return createUIMessageStreamResponse({ stream });
+}
+
 export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>) {
   const provider = createOpenAICompatible({
     name: "agos",
@@ -31,18 +55,51 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
     fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
   });
   const model = provider.chatModel(config.model);
-  return (prompt: string, abortSignal: AbortSignal) =>
-    streamText({
+  return (messages: readonly ChatMessage[], abortSignal: AbortSignal, onComplete?: (result: ReplyOutcome) => void) => {
+    let text = "";
+    let failed = false;
+    let settled = false;
+    const settle = (outcome: ReplyOutcome["outcome"], finalText: string) => {
+      if (settled) return;
+      settled = true;
+      onComplete?.({ outcome, text: finalText });
+    };
+    const result = streamText({
       model,
       system: "Responde en español.",
-      prompt,
+      messages: messages.map((message) => ({ role: message.role, content: message.content })),
       abortSignal,
       maxRetries: 0,
       maxOutputTokens: 1024,
-      onError() {},
-    }).toUIMessageStreamResponse({
+      onChunk({ chunk }) {
+        if (chunk.type === "text-delta") text += chunk.text;
+      },
+      onAbort() {
+        settle("cancelled", text);
+      },
+      onError() {
+        failed = true;
+        settle("failed", text);
+      },
+      onFinish({ text: finalText }) {
+        if (failed) return;
+        settle(abortSignal.aborted ? "cancelled" : "completed", finalText || text);
+      },
+    });
+    const response = result.toUIMessageStreamResponse({
       sendReasoning: false,
       sendSources: false,
-      onError: () => "No se pudo generar la respuesta.",
+      onError: () => {
+        failed = true;
+        settle("failed", text);
+        return "No se pudo generar la respuesta.";
+      },
+      onFinish({ isAborted }) {
+        if (isAborted || abortSignal.aborted) settle("cancelled", text);
+        else if (failed) settle("failed", text);
+        else settle("completed", text);
+      },
     });
+    return { response, partialText: () => text };
+  };
 }

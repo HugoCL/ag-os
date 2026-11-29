@@ -234,6 +234,40 @@ const migrations = [
     CREATE INDEX action_by_grant_state ON action (org_id, grant_id, state);
     CREATE INDEX action_recovery ON action (state) WHERE state IN ('approved', 'applying');
   `,
+  `
+    CREATE TABLE chat (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, owner_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE INDEX chat_by_owner_updated ON chat (org_id, owner_id, updated_at DESC, id DESC);
+    CREATE INDEX chat_by_owner_workspace_updated ON chat (org_id, owner_id, workspace_id, updated_at DESC, id DESC);
+    CREATE TABLE chat_turn (
+      org_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('streaming', 'completed', 'cancelled', 'failed', 'interrupted')),
+      user_message TEXT NOT NULL,
+      assistant_message TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, chat_id, sequence),
+      UNIQUE (org_id, id),
+      UNIQUE (org_id, chat_id, request_id),
+      FOREIGN KEY (org_id, chat_id) REFERENCES chat(org_id, id)
+    ) STRICT;
+    CREATE UNIQUE INDEX chat_turn_in_flight ON chat_turn (org_id, chat_id) WHERE state = 'streaming';
+    CREATE INDEX chat_turn_recovery ON chat_turn (state) WHERE state = 'streaming';
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { modelConfig } from "./reply.ts";
+import { modelConfig, replayReply } from "./reply.ts";
 
 function configure(endpoint: string) {
   return modelConfig({ AGOS_MODEL_ENDPOINT: endpoint, AGOS_MODEL_NAME: "test-model" });
@@ -31,4 +31,13 @@ test("rejects model endpoint queries and fragments even when empty", () => {
   for (const delimiter of ["?", "#", "?key=value", "#section"]) {
     assert.throws(() => configure(`https://models.example.test/v1${delimiter}`), /consulta ni fragmento/);
   }
+});
+
+test("replayReply emits a UI message stream with the saved text without calling a model", async () => {
+  const response = replayReply("Respuesta guardada.");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+  const body = await response.text();
+  assert.match(body, /"delta":"Respuesta guardada\."/);
+  assert.match(body, /data: \[DONE\]/);
 });

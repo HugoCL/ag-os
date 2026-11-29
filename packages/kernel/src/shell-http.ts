@@ -2,17 +2,21 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { createReply } from "@ag-os/agent";
+import { type createReply, replayReply } from "@ag-os/agent";
+import type { ChatStore } from "./chat-store.ts";
+import { normalizeTitle } from "./chat-store.ts";
 import type { createOidc } from "./oidc.ts";
 
 const assets = new URL("../../shell/dist/", import.meta.url);
 const media = { js: "text/javascript", css: "text/css", svg: "image/svg+xml" };
 const maxBytes = 16_384;
 const maxPromptLength = 2_000;
+const maxRequestIdLength = 128;
 const maxActive = 16;
 const maxDuration = 60_000;
+const csp = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'";
 
-async function readPrompt(request: IncomingMessage) {
+async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown> | 400 | 413 | 415> {
   if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") return 415;
   const chunks: Buffer[] = [];
   let bytes = 0;
@@ -26,79 +30,245 @@ async function readPrompt(request: IncomingMessage) {
   }
   try {
     const input: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes)));
-    if (typeof input === "object" && input && Object.keys(input).length === 1 && "prompt" in input) {
-      const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-      if (prompt && prompt.length <= maxPromptLength && prompt.isWellFormed()) return prompt;
+    if (typeof input === "object" && input !== null && !Array.isArray(input)) {
+      return input as Record<string, unknown>;
     }
   } catch {}
   return 400;
 }
 
-export function createShell(origin: string, reply: ReturnType<typeof createReply> | undefined) {
-  const active = new Map<string, AbortController>();
+function sendJson(response: ServerResponse, status: number, payload: unknown) {
+  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(payload));
+}
+
+function authenticate(request: IncomingMessage, oidc: Awaited<ReturnType<typeof createOidc>>) {
+  const session = oidc.browserSession(request);
+  if (!session) return undefined;
+  const user = oidc.authenticate({ kind: "session", value: session });
+  return user ? { session, user } : undefined;
+}
+
+function parseMessageBody(input: Record<string, unknown>): { prompt: string; requestId: string } | undefined {
+  const keys = Object.keys(input);
+  if (keys.length !== 2 || !("prompt" in input) || !("requestId" in input)) return undefined;
+  if (typeof input.prompt !== "string" || typeof input.requestId !== "string") return undefined;
+  const prompt = input.prompt.trim();
+  const requestId = input.requestId.trim();
+  if (!prompt || prompt.length > maxPromptLength || !prompt.isWellFormed()) return undefined;
+  if (!requestId || requestId.length > maxRequestIdLength || !requestId.isWellFormed() || /\p{Cc}/u.test(requestId)) {
+    return undefined;
+  }
+  return { prompt, requestId };
+}
+
+function parseCreateChatBody(input: Record<string, unknown>): { workspaceId?: string; title?: string } | undefined {
+  for (const key of Object.keys(input)) {
+    if (key !== "workspaceId" && key !== "title") return undefined;
+  }
+  const result: { workspaceId?: string; title?: string } = {};
+  if ("workspaceId" in input && input.workspaceId !== undefined) {
+    if (typeof input.workspaceId !== "string" || !input.workspaceId.trim()) return undefined;
+    result.workspaceId = input.workspaceId.trim();
+  }
+  if ("title" in input && input.title !== undefined) {
+    if (typeof input.title !== "string") return undefined;
+    const normalized = normalizeTitle(input.title);
+    if (!normalized) return undefined;
+    result.title = normalized;
+  }
+  return result;
+}
+
+function parseRenameBody(input: Record<string, unknown>): string | undefined {
+  const keys = Object.keys(input);
+  if (keys.length !== 1 || typeof input.title !== "string") return undefined;
+  return normalizeTitle(input.title);
+}
+
+export function createShell(origin: string, chats: ChatStore, reply: ReturnType<typeof createReply> | undefined) {
+  const active = new Map<string, { session: string; controller: AbortController }>();
+
+  async function serveStatic(response: ServerResponse, fileName: string, contentType: string) {
+    const file = await readFile(new URL(fileName, assets)).catch(() => undefined);
+    if (!file) return response.writeHead(503).end("La interfaz no está disponible.");
+    response.setHeader("Content-Security-Policy", csp);
+    response.writeHead(200, { "Content-Type": `${contentType}; charset=utf-8` }).end(file);
+  }
+
   return {
     signOut(session: string) {
-      active.get(session)?.abort();
+      for (const entry of active.values()) {
+        if (entry.session === session) entry.controller.abort("cancelled");
+      }
     },
     close() {
-      for (const turn of active.values()) turn.abort();
+      for (const entry of active.values()) entry.controller.abort("interrupted");
     },
     async handle(request: IncomingMessage, response: ServerResponse, oidc: Awaited<ReturnType<typeof createOidc>>) {
-      const path = request.url;
-      if (path !== "/shell" && !path?.startsWith("/shell/")) return oidc.handle(request, response);
-      response.setHeader("Cache-Control", "no-store");
+      const rawUrl = request.url;
+      if (rawUrl !== "/shell" && !rawUrl?.startsWith("/shell/")) return oidc.handle(request, response);
+      const url = new URL(rawUrl, origin);
+      const path = url.pathname;
+
+      response.setHeader("Cache-Control", "private, no-store");
+      response.setHeader("Vary", "Cookie");
       response.setHeader("Referrer-Policy", "no-referrer");
       response.setHeader("X-Content-Type-Options", "nosniff");
+
       if (request.method === "GET") {
-        if (path === "/shell/session") return response.writeHead(oidc.browserSession(request) ? 204 : 401).end();
+        if (path === "/shell/session") return response.writeHead(authenticate(request, oidc) ? 204 : 401).end();
+        if (path === "/shell" || /^\/shell\/chats\/[A-Za-z0-9-]+$/.test(path)) {
+          return serveStatic(response, "index.html", "text/html");
+        }
         const asset = path.match(/^\/shell\/(assets\/[\w-]+\.(js|css|svg))$/);
-        if (path !== "/shell" && !asset?.[1]) return response.writeHead(404).end();
-        const file = await readFile(new URL(asset?.[1] ?? "index.html", assets)).catch(() => undefined);
-        if (!file) return response.writeHead(503).end("La interfaz no está disponible.");
-        const contentType = asset ? media[asset[2] as keyof typeof media] : "text/html";
-        response.setHeader(
-          "Content-Security-Policy",
-          "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
-        );
-        return response.writeHead(200, { "Content-Type": `${contentType}; charset=utf-8` }).end(file);
+        if (asset?.[1]) return serveStatic(response, asset[1], media[asset[2] as keyof typeof media]);
       }
-      if (request.method !== "POST" || path !== "/shell/chat") return response.writeHead(404).end();
-      if (request.headers.origin !== origin || !oidc.originAllowed(request)) return response.writeHead(403).end();
-      const session = oidc.browserSession(request);
-      if (!session) return response.writeHead(401).end();
+
+      if (!path.startsWith("/shell/api/")) return response.writeHead(404).end();
+
+      const isWrite = request.method === "POST" || request.method === "PATCH" || request.method === "DELETE";
+      if (isWrite && (request.headers.origin !== origin || !oidc.originAllowed(request))) {
+        return response.writeHead(403).end();
+      }
+
+      const auth = authenticate(request, oidc);
+      if (!auth) return response.writeHead(401).end();
+      const { session, user } = auth;
+
+      if (request.method === "GET" && path === "/shell/api/workspaces") {
+        return sendJson(response, 200, { workspaces: chats.listWorkspaces(user) });
+      }
+
+      if (request.method === "GET" && path === "/shell/api/chats") {
+        const workspaceId = url.searchParams.get("workspaceId") ?? undefined;
+        const list = chats.listChats(user, workspaceId);
+        if (!list) return sendJson(response, 404, { error: "Workspace no disponible." });
+        return sendJson(response, 200, { chats: list });
+      }
+
+      if (request.method === "POST" && path === "/shell/api/chats") {
+        const body = await readJsonObject(request);
+        if (typeof body === "number") return response.writeHead(body).end();
+        const parsed = parseCreateChatBody(body);
+        if (!parsed) return response.writeHead(400).end();
+        const chat = chats.createChat(user, parsed);
+        if (!chat) return sendJson(response, 404, { error: "Workspace no disponible." });
+        return sendJson(response, 201, { chat });
+      }
+
+      const chatMatch = path.match(/^\/shell\/api\/chats\/([A-Za-z0-9-]+)$/);
+      if (chatMatch?.[1]) {
+        const chatId = chatMatch[1];
+        if (request.method === "GET") {
+          const detail = chats.getChat(user, chatId);
+          if (!detail) return sendJson(response, 404, { error: "Chat no disponible." });
+          return sendJson(response, 200, detail);
+        }
+        if (request.method === "PATCH") {
+          const body = await readJsonObject(request);
+          if (typeof body === "number") return response.writeHead(body).end();
+          const title = parseRenameBody(body);
+          if (!title) return response.writeHead(400).end();
+          const chat = chats.renameChat(user, chatId, title);
+          if (!chat) return sendJson(response, 404, { error: "Chat no disponible." });
+          return sendJson(response, 200, { chat });
+        }
+        if (request.method === "DELETE") {
+          const result = chats.deleteChat(user, chatId);
+          if (result === "not_found") return sendJson(response, 404, { error: "Chat no disponible." });
+          if (result === "in_flight") return sendJson(response, 409, { error: "Hay una respuesta en curso." });
+          return response.writeHead(204).end();
+        }
+        return response.writeHead(405).end();
+      }
+
+      const messageMatch = path.match(/^\/shell\/api\/chats\/([A-Za-z0-9-]+)\/messages$/);
+      if (request.method !== "POST" || !messageMatch?.[1]) return response.writeHead(404).end();
+      const chatId = messageMatch[1];
+
       if (!reply) return response.writeHead(503).end();
-      if (active.has(session)) return response.writeHead(409).end();
       if (active.size >= maxActive) return response.writeHead(429).end();
 
-      const turn = new AbortController();
-      const abort = () => turn.abort();
+      const body = await readJsonObject(request);
+      if (typeof body === "number") return response.writeHead(body).end();
+      const parsed = parseMessageBody(body);
+      if (!parsed) return response.writeHead(400).end();
+
+      if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+
+      const started = chats.beginTurn(user, chatId, parsed.requestId, parsed.prompt);
+      if (started.status === "not_found") return sendJson(response, 404, { error: "Chat no disponible." });
+      if (started.status === "in_flight") return sendJson(response, 409, { error: "Ya hay una respuesta en curso." });
+      if (started.status === "duplicate") {
+        if (started.turn.state === "completed" && started.turn.userMessage === parsed.prompt) {
+          const replayed = replayReply(started.turn.assistantMessage ?? "");
+          for (const [name, value] of replayed.headers) {
+            if (name.toLowerCase() !== "cache-control") response.setHeader(name, value);
+          }
+          if (!replayed.body) return response.writeHead(502).end();
+          response.flushHeaders();
+          await pipeline(Readable.fromWeb(replayed.body), response);
+          return;
+        }
+        return sendJson(response, 409, { error: "La solicitud ya fue procesada.", turn: started.turn });
+      }
+
+      const turnId = started.turn.id;
+      const controller = new AbortController();
+      const abort = (reason = "cancelled") => controller.abort(reason);
       const disconnect = () => {
-        if (!response.writableFinished) abort();
+        if (!response.writableFinished) abort("cancelled");
       };
       const destroy = () => response.destroy();
       const expiry = setInterval(() => {
-        if (!oidc.sessionActive(session)) abort();
+        if (!oidc.sessionActive(session)) abort("cancelled");
       }, 250).unref();
-      const timeout = setTimeout(abort, maxDuration).unref();
-      active.set(session, turn);
+      const timeout = setTimeout(() => abort("cancelled"), maxDuration).unref();
+
+      let committed = false;
+      const commit = (outcome: "completed" | "cancelled" | "failed" | "interrupted", text: string) => {
+        if (committed) return;
+        committed = true;
+        const state =
+          controller.signal.reason === "interrupted"
+            ? "interrupted"
+            : outcome === "completed" && !oidc.sessionActive(session)
+              ? "cancelled"
+              : outcome;
+        chats.finishTurn(user.orgId, chatId, turnId, state, text.length > 0 ? text : null);
+      };
+
+      active.set(turnId, { session, controller });
       response.once("close", disconnect);
-      turn.signal.addEventListener("abort", destroy, { once: true });
+      controller.signal.addEventListener("abort", destroy, { once: true });
+
+      let partialText = () => "";
       try {
-        const prompt = await readPrompt(request);
-        if (typeof prompt === "number") return response.writeHead(prompt).end();
-        turn.signal.throwIfAborted();
-        if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-        const stream = reply(prompt, turn.signal);
-        for (const [name, value] of stream.headers) response.setHeader(name, value);
-        if (!stream.body) return response.writeHead(502).end();
+        controller.signal.throwIfAborted();
+        if (!oidc.sessionActive(session)) {
+          commit("cancelled", "");
+          return response.writeHead(401).end();
+        }
+        const stream = reply(started.history, controller.signal, ({ outcome, text }) => commit(outcome, text));
+        partialText = stream.partialText;
+        for (const [name, value] of stream.response.headers) {
+          if (name.toLowerCase() !== "cache-control") response.setHeader(name, value);
+        }
+        if (!stream.response.body) {
+          commit("failed", "");
+          return response.writeHead(502).end();
+        }
         response.flushHeaders();
-        await pipeline(Readable.fromWeb(stream.body), response, { signal: turn.signal });
+        await pipeline(Readable.fromWeb(stream.response.body), response, { signal: controller.signal });
       } finally {
         clearInterval(expiry);
         clearTimeout(timeout);
-        active.delete(session);
+        active.delete(turnId);
         response.off("close", disconnect);
-        turn.signal.removeEventListener("abort", destroy);
+        controller.signal.removeEventListener("abort", destroy);
+        if (!committed) {
+          commit(controller.signal.reason === "interrupted" ? "interrupted" : "cancelled", partialText());
+        }
       }
     },
   };
