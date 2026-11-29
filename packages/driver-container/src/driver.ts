@@ -1,6 +1,16 @@
 import { type ChildProcessByStdio, execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
@@ -11,6 +21,7 @@ import type {
   GuestCalls,
   JsonValue,
   ProcessHandle,
+  ProcessLimits,
   ProcessSpec,
   RuntimeDriver,
 } from "@ag-os/protocol";
@@ -34,6 +45,8 @@ export type ContainerDriverOptions = {
   runtime: string;
   /** Private directory for bundle copies and the image build context. */
   workDir: string;
+  /** Private directory for per-process stderr logs (defaults to `<workDir>/logs`). */
+  logDir?: string;
   baseImage?: string;
   /** False only for conformance controls: the same container with every restriction off. */
   sandbox?: boolean;
@@ -49,6 +62,8 @@ export function containerArgs(
     "run",
     "-i",
     "--rm",
+    "--log-driver",
+    "none",
     "--name",
     options.name,
     "--label",
@@ -139,8 +154,9 @@ export class ContainerProcess implements ProcessHandle {
   #child: ChildProcessByStdio<Writable, Readable, Readable>;
   #name: string;
   #kernel: GuestCalls;
+  #frameBytes: number;
   #invokeMs: number;
-  #reader = new FrameReader();
+  #reader: FrameReader;
   #invokes = new Map<number, { resolve(value: JsonValue): void; reject(error: Error): void }>();
   #nextInvoke = 0;
   #reason: ExitReason | undefined;
@@ -151,17 +167,47 @@ export class ContainerProcess implements ProcessHandle {
     child: ChildProcessByStdio<Writable, Readable, Readable>,
     name: string,
     kernel: GuestCalls,
-    invokeMs: number,
-    stderrBytes: number,
+    limits: Pick<ProcessLimits, "frameBytes" | "invokeMs" | "stderrBytes">,
+    stderrLogPath?: string,
   ) {
     this.#child = child;
     this.#name = name;
     this.#kernel = kernel;
-    this.#invokeMs = invokeMs;
-    let stderr = 0;
+    this.#frameBytes = limits.frameBytes;
+    this.#invokeMs = limits.invokeMs;
+    this.#reader = new FrameReader(limits.frameBytes);
+    let stderrWritten = 0;
+    let stderrFd: number | undefined;
+    let sawHeapOom = false;
+    const closeStderr = () => {
+      if (stderrFd !== undefined) {
+        try {
+          closeSync(stderrFd);
+        } catch {}
+        stderrFd = undefined;
+      }
+    };
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.byteLength;
-      if (stderr > stderrBytes) child.stderr.destroy();
+      if (!sawHeapOom && chunk.byteLength < 65_536) {
+        const text = chunk.toString("utf8");
+        if (text.includes("JavaScript heap out of memory") || text.includes("Reached heap limit")) sawHeapOom = true;
+      }
+      const remaining = limits.stderrBytes - stderrWritten;
+      if (remaining <= 0) {
+        closeStderr();
+        return;
+      }
+      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrWritten += slice.byteLength;
+      if (stderrLogPath !== undefined && slice.byteLength > 0) {
+        try {
+          stderrFd ??= openSync(stderrLogPath, "w", 0o600);
+          writeSync(stderrFd, slice);
+        } catch {
+          closeStderr();
+        }
+      }
+      if (stderrWritten >= limits.stderrBytes) closeStderr();
     });
     child.stdin.on("error", () => {});
     child.stdout.on("data", (chunk: Buffer) => {
@@ -176,10 +222,12 @@ export class ContainerProcess implements ProcessHandle {
       }
     });
     this.exited = new Promise((resolve) => {
-      child.once("close", () => {
+      child.once("close", (code, signal) => {
+        closeStderr();
         this.#alive = false;
-        const reason = this.#reason ?? "exited";
-        this.#ready?.reject(new GuestError("start_failed", "La app no pudo iniciar."));
+        const reason =
+          this.#reason ?? (code === 137 || signal === "SIGKILL" || (code === 134 && sawHeapOom) ? "oom" : "exited");
+        this.#ready?.reject(new GuestError(reason === "exited" ? "start_failed" : reason, "La app no pudo iniciar."));
         for (const invoke of this.#invokes.values())
           invoke.reject(new GuestError("process_exited", "El proceso terminó."));
         this.#invokes.clear();
@@ -208,7 +256,7 @@ export class ContainerProcess implements ProcessHandle {
   }
 
   #send(frame: Frame) {
-    this.#child.stdin.write(encodeFrame(frame));
+    this.#child.stdin.write(encodeFrame(frame, this.#frameBytes));
     if (this.#child.stdin.writableLength > MAX_UNREAD_BYTES) this.#violate();
   }
 
@@ -254,8 +302,9 @@ export class ContainerProcess implements ProcessHandle {
     return new Promise((resolve, reject) => {
       const id = this.#nextInvoke++;
       const timer = setTimeout(() => {
+        this.#invokes.delete(id);
         reject(new GuestError("timeout", "La app no respondió a tiempo."));
-        void this.#kill("exited");
+        void this.#kill("timeout");
       }, this.#invokeMs);
       this.#invokes.set(id, {
         resolve: (value) => {
@@ -293,6 +342,7 @@ export class ContainerProcess implements ProcessHandle {
 
 export function createContainerDriver(options: ContainerDriverOptions): RuntimeDriver {
   const sandbox = options.sandbox ?? true;
+  const logDir = options.logDir ?? join(options.workDir, "logs");
   let image: Promise<string> | undefined;
   const live = new Set<ContainerProcess>();
   let closed = false;
@@ -304,6 +354,7 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
         image = undefined;
       });
       if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
+      mkdirSync(logDir, { recursive: true, mode: 0o700 });
       const name = `agos-${randomUUID()}`;
       const codeDir = mkdtempSync(join(options.workDir, "code-"));
       try {
@@ -311,7 +362,8 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
         const args = containerArgs(spec, { runtime: options.runtime, image: await image, codeDir, name, sandbox });
         if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
         const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
-        const handle = new ContainerProcess(child, name, kernel, spec.limits.invokeMs, spec.limits.stderrBytes);
+        const stderrLogPath = join(logDir, `${spec.processId}.stderr.log`);
+        const handle = new ContainerProcess(child, name, kernel, spec.limits, stderrLogPath);
         live.add(handle);
         void handle.exited.finally(() => {
           live.delete(handle);

@@ -47,7 +47,7 @@ async function fixture(t: TestContext, type: "kv" | "sqlite") {
   const grant = store.createGrant(org, app.id, resource.id, "WRITE", [write], "manual");
   const pending = await store.dispatch(org, guest.id, "WRITE", write, type === "kv" ? ["key", 1] : [increment]);
   assert.equal(pending.status, "pending");
-  return { dir, path, store, org, id: pending.actionId, count, grant };
+  return { dir, path, store, org, id: pending.actionId, count, grant, guest };
 }
 
 type CrashPoint = "approved" | "applying" | "effect";
@@ -111,7 +111,7 @@ async function restart(t: TestContext, dir: string) {
 for (const type of ["kv", "sqlite"] as const) {
   for (const point of ["approved", "applying", "effect"] as const) {
     test(`${type}: recovery after killing the kernel at ${point}`, { timeout: 20_000 }, async (t) => {
-      const { dir, path, store, org, id, count } = await fixture(t, type);
+      const { dir, path, store, org, id, count, guest } = await fixture(t, type);
       assert.equal(count(), 0);
       await store.close();
       crashDuringApproval(path, org, id, type, point);
@@ -123,6 +123,17 @@ for (const type of ["kv", "sqlite"] as const) {
       assert.equal(action.id, id);
       assert.equal(action.state, point === "approved" ? "applied" : "unknown");
       assert.equal(count(), point === "applying" ? 0 : 1);
+      using db = new DatabaseSync(path, { readOnly: true });
+      const restarted = db
+        .prepare(`SELECT sequence FROM audit_event
+        WHERE org_id = ? AND subject_id = ? AND kind = 'process.stop'
+        AND json_extract(detail, '$.reason') = 'kernel_restarted'`)
+        .get(org, guest.id);
+      const recovered = db
+        .prepare(`SELECT MAX(sequence) AS sequence FROM audit_event
+        WHERE org_id = ? AND subject_id = ? AND kind = 'action.transition'`)
+        .get(org, id);
+      assert.ok(restarted && recovered && Number(restarted.sequence) < Number(recovered.sequence));
       if (point === "applying") {
         const { value } = await cli("drop", id);
         assert.equal(value.state, "denied");
@@ -134,7 +145,6 @@ for (const type of ["kv", "sqlite"] as const) {
         assert.equal(value.state, "applied");
         assert.match(stderr, /La primera ejecución puede haber surtido efecto/);
         assert.equal(count(), 2);
-        using db = new DatabaseSync(path, { readOnly: true });
         const transition = db
           .prepare(`SELECT actor_id, detail FROM audit_event
           WHERE org_id = ? AND subject_id = ? AND kind = 'action.transition'

@@ -8,6 +8,7 @@ import { RPC_PATH } from "./identity-api.ts";
 export const LOCAL_HOST = "127.0.0.1";
 export const LOCAL_RPC_PATH = RPC_PATH;
 export const LOCAL_CHALLENGE_PATH = "/rpc/challenge";
+export const LOCAL_HEALTH_PATH = "/health";
 export const OWNER_TOKEN_FILE = "owner.token";
 export const LOCAL_AUTH_NONCE = "agos-nonce";
 export const LOCAL_AUTH_SERVER_NONCE = "agos-server-nonce";

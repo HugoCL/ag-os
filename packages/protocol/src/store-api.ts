@@ -20,6 +20,7 @@ export type ActionState = "proposed" | "approved" | "denied" | "applying" | "app
 export type ActionDecision = "approve" | "deny" | "retry" | "drop";
 export type Action = { id: ActionId; grantId: GrantId; method: string; args: JsonValue[]; state: ActionState };
 export type ProcessInfo = { id: ProcessId; appId: AppId };
+export type ProcessRecord = { id: ProcessId; appId: AppId; state: "running" | "stopped"; exitReason: string | null };
 export type AuditKind =
   | "org.create"
   | "auth.sign_in"
@@ -54,7 +55,7 @@ export type AuditEvent = {
 export interface StoreApi {
   createWorkspace(name: string): Workspace;
   listWorkspaces(): Workspace[];
-  uploadBundle(entry: string, files: BundleFile[]): Bundle;
+  uploadBundle(entry: string, files: BundleFile[], workspaceId?: string): Bundle;
   createApp(name: string, workspaceId: string, bundleId: string, runtime: string): App;
   listApps(): App[];
   createResource(workspaceId: string, type: string): Resource;

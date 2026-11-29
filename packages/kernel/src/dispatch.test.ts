@@ -7,13 +7,13 @@ import { test } from "node:test";
 import type { CallResult, JsonValue, OrgId, ProcessId } from "../../protocol/src/index.ts";
 import { sha256 } from "../../protocol/src/index.ts";
 import { KV_LIST_PAGE_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
-import { Store } from "./store.ts";
+import { Store, type StoreOptions } from "./store.ts";
 
-function fixture(t: { after(fn: () => void): void }) {
+function fixture(t: { after(fn: () => void): void }, options?: StoreOptions) {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "control.sqlite");
-  const store = new Store(path);
+  const store = new Store(path, options);
   t.after(() => store.close());
   const org = store.createOrg();
   const workspace = store.createWorkspace(org, "Taller");
@@ -121,6 +121,21 @@ test("a manual grant holds valid writes but not reads", async (t) => {
   assert.deepEqual(store.listActions(org), [
     { id: pending.actionId, grantId: grant.id, method: "put", args: ["a", 1], state: "proposed" },
   ]);
+});
+
+test("manual writes cannot bypass the disk reserve at proposal or approval", async (t) => {
+  let freeDiskFraction = 1;
+  const { store, org, workspace, app } = fixture(t, { freeDiskFraction: () => freeDiskFraction });
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "NOTES", ["get", "put"], "manual");
+  const { process } = store.startProcess(org, notes.id);
+  const pending = await store.dispatch(org, process.id, "NOTES", "put", ["k", 1]);
+  assert.equal(pending.status, "pending");
+  freeDiskFraction = 0;
+  assert.deepEqual(pick(await store.dispatch(org, process.id, "NOTES", "put", ["k", 2])), error("disk_full"));
+  assert.equal((await store.decideAction(org, pending.actionId, "approve")).state, "denied");
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["k"]), { status: "done", value: null });
 });
 
 test("the proposed limit frees slots after a decision, and revocation denies pending actions", async (t) => {

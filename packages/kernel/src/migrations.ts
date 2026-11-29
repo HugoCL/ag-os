@@ -181,6 +181,17 @@ const migrations = [
     CREATE UNIQUE INDEX audit_refused_attempt ON audit_event (org_id, subject_id, actor_id) WHERE kind = 'auth.refused';
   `,
   `
+    ALTER TABLE process ADD COLUMN exit_reason TEXT;
+    CREATE TABLE workspace_bundle (
+      org_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      bundle_id TEXT NOT NULL,
+      PRIMARY KEY (org_id, workspace_id, bundle_id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, bundle_id) REFERENCES bundle(org_id, id)
+    ) STRICT;
+  `,
+  `
     ALTER TABLE capability_grant ADD COLUMN approval TEXT NOT NULL DEFAULT 'auto' CHECK (approval IN ('auto', 'manual'));
     CREATE TABLE action (
       org_id TEXT NOT NULL,

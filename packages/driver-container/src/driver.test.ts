@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import type { BundleId, CallResult, ProcessSpec } from "../../protocol/src/index.ts";
+import type { BundleId, CallResult, ProcessLimits, ProcessSpec } from "../../protocol/src/index.ts";
 import { DEFAULT_LIMITS } from "../../protocol/src/index.ts";
 import { ContainerProcess, containerArgs } from "./driver.ts";
 
@@ -47,16 +50,31 @@ test("the control turns every restriction off and keeps the limits", () => {
 const call = (id: number) => JSON.stringify({ type: "call", id, binding: "NOTES", method: "get", args: ["k"] });
 
 /** A ContainerProcess over a node child that plays the guest with `script`, with a kernel that counts calls. */
-function guest(script: string, value: CallResult = { status: "done", value: null }) {
+function guest(
+  script: string,
+  options: {
+    value?: CallResult;
+    limits?: Partial<Pick<ProcessLimits, "frameBytes" | "invokeMs" | "stderrBytes">>;
+    stderrLogPath?: string;
+  } = {},
+) {
   const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
   const calls: string[] = [];
   const kernel = {
     call: async (binding: string, method: string) => {
       calls.push(`${binding}.${method}`);
-      return value;
+      return options.value ?? { status: "done", value: null };
     },
   };
-  return { handle: new ContainerProcess(child, `agos-test-${process.pid}`, kernel, 5000, 1024), calls };
+  const limits = {
+    frameBytes: options.limits?.frameBytes ?? DEFAULT_LIMITS.frameBytes,
+    invokeMs: options.limits?.invokeMs ?? 5000,
+    stderrBytes: options.limits?.stderrBytes ?? 1024,
+  };
+  return {
+    handle: new ContainerProcess(child, `agos-test-${process.pid}`, kernel, limits, options.stderrLogPath),
+    calls,
+  };
 }
 
 test("a guest may use its bindings while it starts, before ready", async () => {
@@ -91,8 +109,79 @@ test("a guest that sends calls and never reads the answers is stopped", async ()
       for (let id = 0; id < 40; id++) process.stdout.write(${JSON.stringify(call(0))}.replace('"id":0', '"id":' + id) + "\\n");
     });
     setInterval(() => {}, 1000);`,
-    { status: "done", value: "x".repeat(900_000) },
+    { value: { status: "done", value: "x".repeat(900_000) } },
   );
   await handle.start("main.js", ["NOTES"]);
   assert.equal(await handle.exited, "protocol_violation");
+});
+
+test("stops with protocol_violation on oversized frame, invalid JSON, unknown shape, and endless stdout", async () => {
+  const cases = [
+    {
+      name: "oversized frame",
+      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write(JSON.stringify({type:"call",id:0,binding:"NOTES",method:"get",args:["x".repeat(600)]}) + "\\n"); }); setInterval(() => {}, 1000);`,
+    },
+    {
+      name: "non-JSON frame",
+      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write('not-json\\n'); }); setInterval(() => {}, 1000);`,
+    },
+    {
+      name: "unknown shape",
+      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write('{"type":"unknown"}\\n'); }); setInterval(() => {}, 1000);`,
+    },
+    {
+      name: "endless stdout without newline",
+      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); for (let i = 0; i < 20; i++) process.stdout.write("a".repeat(64)); }); setInterval(() => {}, 1000);`,
+    },
+  ];
+  for (const item of cases) {
+    const { handle } = guest(item.script, { limits: { frameBytes: 512 } });
+    await handle.start("main.js", ["NOTES"]).catch(() => {});
+    assert.equal(await handle.exited, "protocol_violation", item.name);
+  }
+});
+
+test("caps stderr host log file at stderrBytes during a flood and keeps small logs intact", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agos-stderr-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const smallLog = join(dir, "small.stderr.log");
+  const small = guest(
+    `process.stdin.once("data", () => { process.stderr.write("hola stderr\\n"); process.stdout.write('{"type":"ready"}\\n'); }); setInterval(() => {}, 1000);`,
+    { limits: { stderrBytes: 256 }, stderrLogPath: smallLog },
+  );
+  await small.handle.start("main.js", []);
+  await small.handle.stop();
+  assert.equal(readFileSync(smallLog, "utf8"), "hola stderr\n");
+
+  const floodLog = join(dir, "flood.stderr.log");
+  const flood = guest(
+    `process.stdin.once("data", () => {
+      process.stdout.write('{"type":"ready"}\\n');
+      for (let i = 0; i < 64; i++) process.stderr.write("e".repeat(128));
+      setTimeout(() => process.exit(0), 50);
+    });`,
+    { limits: { stderrBytes: 256 }, stderrLogPath: floodLog },
+  );
+  await flood.handle.start("main.js", []);
+  await flood.handle.exited;
+  assert.equal(statSync(floodLog).size, 256);
+});
+
+test("rejects invoke with timeout and exits with timeout when guest never answers", async () => {
+  const { handle } = guest(
+    `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); }); setInterval(() => {}, 1000);`,
+    { limits: { invokeMs: 120 } },
+  );
+  await handle.start("main.js", []);
+  await assert.rejects(handle.invoke("hang", []), { code: "timeout" });
+  assert.equal(await handle.exited, "timeout");
+});
+
+test("records oom exit reason when child exits with code 137", async () => {
+  const { handle } = guest(
+    `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); setTimeout(() => process.exit(137), 20); });`,
+  );
+  await handle.start("main.js", []);
+  assert.equal(await handle.exited, "oom");
 });

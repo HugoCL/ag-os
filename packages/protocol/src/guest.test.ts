@@ -79,3 +79,33 @@ test("hello takes any entry path that a bundle accepts", () => {
   });
   assert.throws(() => encodeFrame({ type: "hello", entry: "x".repeat(1025), bindings: [] }), ProtocolViolation);
 });
+
+test("enforces exact frame size boundaries on encode, decode, and FrameReader", () => {
+  const limit = 256;
+  const overhead = Buffer.byteLength(JSON.stringify({ type: "invoke", id: 0, method: "m", args: [""] }));
+  const exactPayload = "a".repeat(limit - overhead);
+  const exactFrame: Frame = { type: "invoke", id: 0, method: "m", args: [exactPayload] };
+  const exactLine = JSON.stringify(exactFrame);
+  assert.equal(Buffer.byteLength(exactLine), limit);
+
+  // decodeFrame accepts exact limit and rejects limit + 1
+  assert.deepEqual(decodeFrame(exactLine, limit), exactFrame);
+  const overFrame: Frame = { type: "invoke", id: 0, method: "m", args: [`${exactPayload}b`] };
+  assert.throws(() => decodeFrame(JSON.stringify(overFrame), limit), { message: "Trama demasiado grande." });
+
+  // encodeFrame includes trailing newline in its byte limit
+  const exactEncodeFrame: Frame = { type: "invoke", id: 0, method: "m", args: ["a".repeat(limit - overhead - 1)] };
+  assert.equal(Buffer.byteLength(encodeFrame(exactEncodeFrame, limit)), limit);
+  assert.throws(() => encodeFrame(exactFrame, limit), { message: "Trama demasiado grande." });
+
+  // FrameReader accepts exact limit and rejects limit + 1 without buffering past limit
+  const reader = new FrameReader(limit);
+  assert.deepEqual(reader.push(Buffer.from(`${exactLine}\n`)), [exactFrame]);
+  assert.equal(reader.pendingBytes, 0);
+
+  const partial = new FrameReader(limit);
+  partial.push(Buffer.alloc(limit, 0x61));
+  assert.equal(partial.pendingBytes, limit);
+  assert.throws(() => partial.push(Buffer.alloc(1, 0x61)), { message: "Trama demasiado grande." });
+  assert.equal(partial.pendingBytes, 0);
+});
