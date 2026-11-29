@@ -65,6 +65,15 @@ Visit `/auth/login` on the public kernel origin to sign in. Open `/rpc` over Web
 
 Rate-limit `/auth/login`, `/auth/shell/login`, and `/auth/callback` at the reverse proxy by client IP. The two login routes start the same OIDC flow; Shell sign-in returns to `/shell`. Unfinished sign-ins use a short-lived encrypted cookie, not a shared server-side pool.
 
+To enable chat at `/shell`, set these model variables on the kernel:
+
+| Variable | Value |
+|---|---|
+| `AGOS_MODEL_ENDPOINT` | Base URL of the approved OpenAI-compatible endpoint. Use HTTPS, or HTTP on loopback for a local model. |
+| `AGOS_MODEL_NAME` | Model name at that endpoint. |
+| `AGOS_MODEL_API_KEY` | Optional API key for the endpoint. |
+| `AGOS_MODEL_TOOLS` | Optional. Set to `display-ui` to enable generative UI with a model that supports tool calling. Leave unset for text-only chat; requests omit tools. |
+
 From a signed-in browser RPC client, call `createApiToken("terminal", 3600)` to get a token valid for one hour. Copy the `token` field when it is returned; `listApiTokens()` shows metadata only. Set `AGOS_URL` to the kernel's public HTTPS origin and provide the token in `AGOS_API_TOKEN` through your shell or secret manager. Verify with `pnpm agos identity show`. Use `pnpm agos token list` and `pnpm agos token revoke <token-id>` to manage your tokens.
 
 Run `scripts/kernel-spine/08-scenario.sh` to try the flow with a local test issuer and Docker. The scenario uses `AGOS_DEV_OIDC_HTTP=1` to permit HTTP on `127.0.0.1` only; do not set it for a deployment.

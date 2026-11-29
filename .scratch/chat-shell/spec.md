@@ -7,17 +7,18 @@ Sign in, ask a question, and watch the answer arrive. Bring in approved MCP sour
 | PR | Delivers | Waits for | Main files |
 |---|---|---|---|
 | [01](issues/01-stream-the-first-chat-reply.md) | Sign in and stream a reply | Kernel spine | `packages/shell`, `packages/agent`, kernel HTTP and OIDC |
+| [01a](issues/01a-render-generative-ui.md) | See a generated summary and checklist in chat and in a read-only app preview | 01 | Agent catalog tool and Shell renderer |
 | [02](issues/02-keep-private-chat-history.md) | Reopen a private chat | 01 | Shell chat routes, kernel chat store |
 | [03](issues/03-brand-the-shell-with-a-theme.md) | Switch the default brand and personal theme | 01 | Shell theme, settings, static assets |
 | [04](issues/04-answer-from-approved-mcp-sources.md) | Cite two approved MCP sources in one chat | 02 | Agent tools, connector client, kernel connector policy and provenance, Shell sources |
-| [05](issues/05-create-an-app-from-a-brief.md) | Confirm and run a mini app from a blank brief | 02 | Agent app drafts, kernel bundles and processes, Shell app panel |
+| [05](issues/05-create-an-app-from-a-brief.md) | Confirm and run a mini app from a blank brief | 02, 01a | Agent app drafts, kernel bundles and processes, Shell app panel |
 | [06](issues/06-build-a-mini-app-from-sources.md) | Turn selected source rows into a private app | 04, 05 | Draft inputs, kernel provenance, Shell data preview |
 | [07](issues/07-share-a-private-chat-snapshot.md) | Share and revoke a chat snapshot | 04 | Kernel share records, Shell chat share and recipient view |
 | [08](issues/08-share-an-app-as-a-blueprint.md) | Share an app the recipient can install | 06, 07 | Kernel Blueprint export and import, Shell app share |
 | [09](issues/09-open-an-app-behind-the-access-gateway.md) | Open a deployed app only after its owner signs in | Kernel spine and this plan update | App Gateway HTTP entry point, kernel authorization, deployment config |
 | [10](issues/10-choose-an-oidc-provider-for-an-app.md) | Use your own approved OIDC provider for an app | 05, 09 | App Gateway OIDC config and identity links, Shell app settings |
 
-Start 01 from `main` after the original plan lands. After 01, branch 02 and 03 independently. After 02, branch 04 and 05 independently. After 04, start 07 without waiting for 05 or 06. Start 06 only after 04 and 05 land. Start 08 only after 06 and 07 land. Start 09 after the App Gateway plan update lands, without waiting for the Shell. Start 10 after 05 and 09 land. Branch from updated `main` at each step. Tickets in the same wave own separate route or component files. Shared migration registration and route indexes may need a clean rebase.
+Start 01 from `main` after the original plan lands. After 01, branch 01a, 02, and 03 independently. After 02, start 04. Start 05 after both 02 and 01a land. After 04, start 07 without waiting for 05 or 06. Start 06 only after 04 and 05 land. Start 08 only after 06 and 07 land. Start 09 after the App Gateway plan update lands, without waiting for the Shell. Start 10 after 05 and 09 land. Branch from updated `main` at each step. Tickets in the same wave own separate route or component files. Shared migration registration and route indexes may need a clean rebase.
 
 Every PR changes a user flow. The operator reviews the screenshot or recording before it merges. Put unit results, the live proof, and the performance comparison in the PR. Check the dependency boxes against merged work, not open PRs.
 
@@ -53,6 +54,8 @@ Configure one allowed server-side model and one operator-approved endpoint, incl
 **Alternative:** a standalone SSR application and separate agent API could scale independently, but would add an identity handoff and another deployment before a single chat works. Keep module boundaries in one Node process in this milestone. Deploy no SaaS by default. Move inference out of process if measured kernel health calls for it.
 
 ### MCP and apps
+
+Use a versioned, bounded UI catalog for read-only summaries and checklists. The Agent returns validated catalog data as an AI SDK tool result. Chat and app previews use the same trusted renderer. A catalog payload is not an `AppSpec` and cannot create an App or change its state. See [ADR 0015](../../docs/adr/0015-generative-ui-catalog.md).
 
 Use an [MCP client](https://ai-sdk.dev/docs/ai-sdk-core/mcp-tools) in trusted server code. An operator configures the exact HTTPS endpoints, credential references, read methods, and workspace scope. The browser supplies source IDs only. Retain the kernel's deny-by-default policy. No redirects, arbitrary URLs, tool writes, token passthrough, remote tool registration, or inherited guest access. Restrict egress to approved origins and bound steps, arguments, results, and time. MCP text is untrusted input. Authorize each call using the intersection of user, workspace, selected source, and server allowlist. MVP server credentials are only for datasets approved for all entitled users, not a substitute for user-delegated ACLs.
 
