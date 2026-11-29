@@ -73,3 +73,28 @@ test("does not send the token or an RPC request to an unproven server", async (t
   assert.equal(receivedRpc, false);
   assert.equal(receivedUpgrade, false);
 });
+
+test("tells an invalid AGOS_URL apart from a local file error, and never prints a host path", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL("./agos.ts", import.meta.url));
+  const stderrOf = async (env: Record<string, string>) => {
+    const failure = await promisify(execFile)(process.execPath, [cli, "identity", "show"], {
+      env: { ...process.env, ...env },
+      timeout: 5000,
+    }).then(
+      () => assert.fail("expected the CLI to fail"),
+      (error: { stderr: string }) => error,
+    );
+    return failure.stderr;
+  };
+
+  const missing = join(dir, "missing");
+  const fileError = await stderrOf({ AGOS_STATE_DIR: missing });
+  assert.match(fileError, /No se pudo leer un archivo local\./, "control: a real file error keeps the file message");
+  assert.doesNotMatch(fileError, new RegExp(dir));
+
+  const badUrl = await stderrOf({ AGOS_URL: "not-a-url", AGOS_API_TOKEN: "a".repeat(43) });
+  assert.match(badUrl, /AGOS_URL/);
+  assert.doesNotMatch(badUrl, /archivo local/);
+});
