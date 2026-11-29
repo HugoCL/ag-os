@@ -260,11 +260,11 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
     );
     check("hostile-output other-app-unaffected", (await invoke(b.id, "ping")) === "pong");
 
-    const before = store.dispatch(org, a.id, "NOTES", "get", ["k"]);
+    const before = await store.dispatch(org, a.id, "NOTES", "get", ["k"]);
     await kernel.stopProcess(org, a.id);
     const stopped = await settle(invoke(a.id, "ping"));
     guarded("stop invoke-rejects", stopped.rejected, !pinged.rejected, stopped.rejected ? stopped.message : "returned");
-    const dispatched = store.dispatch(org, a.id, "NOTES", "get", ["k"]);
+    const dispatched = await store.dispatch(org, a.id, "NOTES", "get", ["k"]);
     guarded(
       "stop dispatch-rejects",
       dispatched.status === "error",

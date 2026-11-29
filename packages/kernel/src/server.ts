@@ -136,7 +136,7 @@ export async function startLocalOwner(options: {
         removeToken();
       } finally {
         try {
-          store?.close();
+          await store?.close();
         } finally {
           lock.close();
         }
@@ -159,6 +159,7 @@ export async function startLocalOwner(options: {
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
     const challenges = new Map<string, { serverNonce: string; expires: number }>();
     server.on("request", (request, response) => {
+      if (request.method === "GET" && request.url === "/health") return response.writeHead(204).end();
       if (request.method !== "GET" || request.url !== LOCAL_CHALLENGE_PATH) return response.writeHead(404).end();
       if (request.headers.origin !== allowedOrigin) return response.writeHead(403).end();
       const clientNonce = request.headers[LOCAL_AUTH_NONCE];

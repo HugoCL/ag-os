@@ -46,7 +46,9 @@ test("grants link an app and a resource of the same workspace, with one live bin
   assert.throws(() => store.createGrant(org, otherOrgApp.id, resource.id, "NOTES", ["get"]), {
     message: "App no disponible.",
   });
-  assert.throws(() => store.createResource(org, workspace.id, "sqlite"), { message: "Tipo de recurso no válido." });
+  assert.throws(() => store.createResource(org, workspace.id, "inexistente"), {
+    message: "Tipo de recurso no válido.",
+  });
   assert.throws(() => store.createGrant(org, notes.id, resource.id, "no válido", ["get"]), {
     message: "Binding no válido.",
   });
@@ -73,38 +75,38 @@ test("grants link an app and a resource of the same workspace, with one live bin
   );
 });
 
-test("dispatch refuses every call it cannot trace to a live grant on a running process", (t) => {
+test("dispatch refuses every call it cannot trace to a live grant on a running process", async (t) => {
   const { store, org, workspace, app } = fixture(t);
   const notes = app();
   const resource = store.createResource(org, workspace.id, "kv");
   const grant = store.createGrant(org, notes.id, resource.id, "NOTES", ["get", "put"]);
   const { process } = store.startProcess(org, notes.id);
-  const call = (method: string, args: unknown, binding = "NOTES", id = process.id) =>
-    pick(store.dispatch(org, id, binding, method, args));
-  assert.deepEqual(call("put", ["a", { n: 1 }]), { status: "done", value: null });
-  assert.deepEqual(call("get", ["a"]), { status: "done", value: { n: 1 } });
-  assert.deepEqual(call("get", ["a"], "NOTES", "desconocido" as ProcessId), error("unknown_process"));
-  assert.deepEqual(call("get", ["a"], "DB"), error("no_grant"));
-  assert.deepEqual(call("exec", ["a"]), error("unknown_method"));
-  assert.deepEqual(call("toString", []), error("unknown_method"));
-  assert.deepEqual(call("delete", ["a"]), error("method_not_granted"));
-  assert.deepEqual(call("get", []), error("invalid_arguments"));
-  assert.deepEqual(call("get", [""]), error("invalid_arguments"));
-  assert.deepEqual(call("get", "a"), error("invalid_arguments"));
-  assert.deepEqual(call("put", ["a", undefined]), error("invalid_arguments"));
-  assert.deepEqual(call("put", ["a", () => 1]), error("invalid_arguments"));
+  const call = async (method: string, args: unknown, binding = "NOTES", id = process.id) =>
+    pick(await store.dispatch(org, id, binding, method, args));
+  assert.deepEqual(await call("put", ["a", { n: 1 }]), { status: "done", value: null });
+  assert.deepEqual(await call("get", ["a"]), { status: "done", value: { n: 1 } });
+  assert.deepEqual(await call("get", ["a"], "NOTES", "desconocido" as ProcessId), error("unknown_process"));
+  assert.deepEqual(await call("get", ["a"], "DB"), error("no_grant"));
+  assert.deepEqual(await call("exec", ["a"]), error("unknown_method"));
+  assert.deepEqual(await call("toString", []), error("unknown_method"));
+  assert.deepEqual(await call("delete", ["a"]), error("method_not_granted"));
+  assert.deepEqual(await call("get", []), error("invalid_arguments"));
+  assert.deepEqual(await call("get", [""]), error("invalid_arguments"));
+  assert.deepEqual(await call("get", "a"), error("invalid_arguments"));
+  assert.deepEqual(await call("put", ["a", undefined]), error("invalid_arguments"));
+  assert.deepEqual(await call("put", ["a", () => 1]), error("invalid_arguments"));
   store.revokeGrant(org, grant.id);
-  assert.deepEqual(call("get", ["a"]), error("grant_revoked"));
+  assert.deepEqual(await call("get", ["a"]), error("grant_revoked"));
   const other = store.startProcess(org, app("Otra").id).process;
   store.endProcess(org, other.id, "stopped");
-  assert.deepEqual(call("get", ["a"], "NOTES", other.id), error("process_stopped"));
+  assert.deepEqual(await call("get", ["a"], "NOTES", other.id), error("process_stopped"));
   const calls = store.listAudit(org).filter((event) => event.kind === "capability.call");
   assert.equal(calls.length, 14);
   assert.deepEqual(calls[0]?.detail, { binding: "NOTES", method: "put", status: "done" });
   assert.deepEqual(calls.at(-1)?.detail, { binding: "NOTES", method: "get", status: "error", code: "process_stopped" });
 });
 
-test("guest-visible errors are a code and a short message, never a host path or a stack", (t) => {
+test("guest-visible errors are a code and a short message, never a host path or a stack", async (t) => {
   const { store, org, workspace, app, path } = fixture(t);
   const notes = app();
   const resource = store.createResource(org, workspace.id, "kv");
@@ -114,8 +116,8 @@ test("guest-visible errors are a code and a short message, never a host path or 
   t.after(() => db.close());
   db.exec("DROP TABLE kv_entry");
   for (const result of [
-    store.dispatch(org, process.id, "NOTES", "get", ["a"]),
-    store.dispatch(org, process.id, "DB", "get", ["a"]),
+    await store.dispatch(org, process.id, "NOTES", "get", ["a"]),
+    await store.dispatch(org, process.id, "DB", "get", ["a"]),
   ]) {
     assert.equal(result.status, "error");
     assert.deepEqual(Object.keys(result), ["status", "code", "message"]);
@@ -123,10 +125,10 @@ test("guest-visible errors are a code and a short message, never a host path or 
     assert.ok(result.message.length < 80);
     assert.doesNotMatch(result.message, /\/|\\|at |sqlite|kv_entry/i);
   }
-  assert.deepEqual(pick(store.dispatch(org, process.id, "NOTES", "get", ["a"])), error("internal"));
+  assert.deepEqual(pick(await store.dispatch(org, process.id, "NOTES", "get", ["a"])), error("internal"));
 });
 
-test("a capability call commits its effect and its audit event together", (t) => {
+test("a capability call commits its effect and its audit event together", async (t) => {
   const { store, org, workspace, app, path } = fixture(t);
   const notes = app();
   const resource = store.createResource(org, workspace.id, "kv");
@@ -136,37 +138,38 @@ test("a capability call commits its effect and its audit event together", (t) =>
   const db = new DatabaseSync(path);
   t.after(() => db.close());
   db.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_event BEGIN SELECT RAISE(ABORT, 'audit failed'); END");
-  assert.deepEqual(pick(store.dispatch(org, process.id, "NOTES", "put", ["a", 1])), error("internal"));
+  assert.deepEqual(pick(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1])), error("internal"));
   db.exec("DROP TRIGGER fail_audit");
   assert.equal(store.listAudit(org).length, before);
-  assert.deepEqual(store.dispatch(org, process.id, "NOTES", "get", ["a"]), { status: "done", value: null });
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"]), { status: "done", value: null });
   assert.equal(store.listAudit(org).length, before + 1);
 });
 
-test("kv refuses a value over its limit and a new key past its key limit", (t) => {
+test("kv refuses a value over its limit and a new key past its key limit", async (t) => {
   const { store, org, workspace, app, path } = fixture(t);
   const notes = app();
   const resource = store.createResource(org, workspace.id, "kv");
   store.createGrant(org, notes.id, resource.id, "NOTES", ["get", "put", "delete", "list"]);
   const { process } = store.startProcess(org, notes.id);
-  const call = (method: string, args: unknown[]) => pick(store.dispatch(org, process.id, "NOTES", method, args));
-  assert.deepEqual(call("put", ["big", "x".repeat(KV_MAX_VALUE_BYTES)]), error("limit_exceeded"));
-  assert.deepEqual(call("put", ["fits", "x".repeat(KV_MAX_VALUE_BYTES - 2)]), { status: "done", value: null });
+  const call = async (method: string, args: unknown[]) =>
+    pick(await store.dispatch(org, process.id, "NOTES", method, args));
+  assert.deepEqual(await call("put", ["big", "x".repeat(KV_MAX_VALUE_BYTES)]), error("limit_exceeded"));
+  assert.deepEqual(await call("put", ["fits", "x".repeat(KV_MAX_VALUE_BYTES - 2)]), { status: "done", value: null });
   const db = new DatabaseSync(path);
   t.after(() => db.close());
   const insert = db.prepare("INSERT INTO kv_entry (org_id, resource_id, key, value) VALUES (?, ?, ?, '1')");
   db.exec("BEGIN");
   for (let key = 1; key < KV_MAX_KEYS; key++) insert.run(org, resource.id, `k${key}${"\u0001".repeat(80)}`);
   db.exec("COMMIT");
-  assert.deepEqual(call("put", ["one-too-many", 1]), error("limit_exceeded"));
-  assert.deepEqual(call("put", [`k1${"\u0001".repeat(80)}`, 2]), { status: "done", value: null });
-  assert.deepEqual(call("delete", [`k1${"\u0001".repeat(80)}`]), { status: "done", value: true });
-  assert.deepEqual(call("put", ["one-too-many", 1]), { status: "done", value: null });
-  assert.deepEqual(call("get", ["big"]), { status: "done", value: null });
+  assert.deepEqual(await call("put", ["one-too-many", 1]), error("limit_exceeded"));
+  assert.deepEqual(await call("put", [`k1${"\u0001".repeat(80)}`, 2]), { status: "done", value: null });
+  assert.deepEqual(await call("delete", [`k1${"\u0001".repeat(80)}`]), { status: "done", value: true });
+  assert.deepEqual(await call("put", ["one-too-many", 1]), { status: "done", value: null });
+  assert.deepEqual(await call("get", ["big"]), { status: "done", value: null });
   const listed: string[] = [];
   let page: JsonValue[] = [];
   for (;;) {
-    const result = call("list", page);
+    const result = await call("list", page);
     assert.equal(result.status, "done");
     const { keys, next } = (result as unknown as { value: { keys: string[]; next: string | null } }).value;
     assert.ok(Buffer.byteLength(JSON.stringify(keys)) < KV_LIST_PAGE_BYTES + 2);
@@ -176,7 +179,10 @@ test("kv refuses a value over its limit and a new key past its key limit", (t) =
   }
   assert.equal(new Set(listed).size, KV_MAX_KEYS);
   const otherOrg = store.createOrg() as OrgId;
-  assert.deepEqual(pick(store.dispatch(otherOrg, process.id, "NOTES", "get", ["fits"])), error("unknown_process"));
+  assert.deepEqual(
+    pick(await store.dispatch(otherOrg, process.id, "NOTES", "get", ["fits"])),
+    error("unknown_process"),
+  );
 });
 
 test("an audit event without detail keeps the hash it had before the detail column", (t) => {

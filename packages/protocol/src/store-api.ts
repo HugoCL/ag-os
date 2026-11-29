@@ -19,6 +19,7 @@ export type AuditKind =
   | "grant.revoke"
   | "process.start"
   | "process.stop"
+  | "capability.effect.start"
   | "capability.call";
 export type AuditEvent = {
   orgId: OrgId;
