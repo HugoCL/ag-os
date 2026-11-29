@@ -36,3 +36,4 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
 | App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
 | Chat snapshot | An immutable read-only copy of eligible chat content. |
+| App Gateway | The trusted HTTP entry point that checks identity and app access before serving a published App. |
