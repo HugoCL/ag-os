@@ -50,11 +50,14 @@ export type {
 export { DEFAULT_LIMITS, GuestError } from "./runtime.ts";
 export type {
   App,
+  AuditCheckpoint,
   AuditEvent,
+  AuditFilter,
   AuditKind,
   Bundle,
   BundleFile,
   Grant,
+  Observation,
   ProcessApi,
   ProcessInfo,
   Resource,

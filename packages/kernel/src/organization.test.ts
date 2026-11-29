@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
@@ -15,10 +15,12 @@ import type { IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/pr
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { identityConfig } from "./oidc.ts";
+import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
+const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
 const exec = promisify(execFile);
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 type OrganizationApi = StoreApi & ProcessApi & IdentityApi;
@@ -52,6 +54,9 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
     AGOS_FIRST_ADMINS: adminEmail.toUpperCase(),
     AGOS_ALLOWED_ORIGINS: publicOrigin ?? origin,
     AGOS_SESSION_TTL_SECONDS: String(ttl),
+    AGOS_MAX_PROCESS_MEMORY_BYTES: "134217728",
+    AGOS_MAX_WORKSPACE_PROCESSES: "2",
+    AGOS_MIN_AUDIT_RETENTION_DAYS: "10",
   };
   let close: (() => Promise<void>) | undefined;
   const sockets: WebSocket[] = [];
@@ -77,7 +82,13 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
     assert.match(String(first[0]), /Kernel en ws:/);
   } else {
     close = (
-      await startOrganization({ dir, port, identity: identityConfig(env), drivers: { container: () => driver } })
+      await startOrganization({
+        dir,
+        port,
+        identity: identityConfig(env),
+        bounds: policyBounds(env),
+        drivers: { container: () => driver },
+      })
     ).close;
   }
   const request = (path: string, init?: RequestInit) => fetch(new URL(path, origin), { ...init, redirect: "manual" });
@@ -116,6 +127,159 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
   }
   return { request, begin, signIn, rpc, origin, db: join(dir, "control.sqlite") };
 }
+
+test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {
+  const issuer = await startIssuer();
+  t.after(() => issuer.close());
+  const app = await kernel(t, issuer.issuer);
+  const adminApi = await app.rpc({ cookie: await app.signIn(adminEmail) });
+  const memberApi = await app.rpc({ cookie: await app.signIn("member@example.test") });
+  const admin = await adminApi.admin();
+  assert.ok(admin);
+  const [owner, member] = await Promise.all([adminApi.whoAmI(), memberApi.whoAmI()]);
+  assert.equal((await admin.listUsers()).length, 2);
+  await assert.rejects(async () => admin.setRole(owner.id, "member"), /último administrador/);
+  for (const name of ["AGOS_OIDC_ISSUER", "AGOS_MAX_WORKSPACE_PROCESSES", "AGOS_MIN_AUDIT_RETENTION_DAYS"]) {
+    await assert.rejects(async () => admin.setLimit(name, 1), /Límite no válido/);
+  }
+  await assert.rejects(async () => admin.setLimit("memoryBytes", 134_217_729), /fuera de los límites/);
+  await assert.rejects(async () => admin.setLimit("workspaceProcesses", 3), /fuera de los límites/);
+  await assert.rejects(async () => admin.setRetention(9), /fuera de los límites/);
+  assert.deepEqual(await admin.setLimit("memoryBytes", 100_000_000), { name: "memoryBytes", value: 100_000_000 });
+  await admin.setLimit("workspaceProcesses", 1);
+  await admin.setRetention(10);
+  const workspace = await memberApi.createWorkspace("Taller");
+  const bundle = await memberApi.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const appInfo = await memberApi.createApp("Notas", workspace.id, bundle.id, "container");
+  if (!live) {
+    const process = await memberApi.startApp(appInfo.id);
+    await assert.rejects(async () => memberApi.startApp(appInfo.id), /Límite de procesos del workspace/);
+    await memberApi.stopProcess(process.id);
+  }
+  await admin.setLimit("workspaceBundleBytes", 1);
+  const bigger = await memberApi.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1, 2) }]);
+  await assert.rejects(
+    async () => memberApi.createApp("Grande", workspace.id, bigger.id, "container"),
+    /Límite de bytes/,
+  );
+  await admin.setRole(member.id, "admin");
+  const newAdmin = await memberApi.admin();
+  assert.ok(newAdmin);
+  const roles = await newAdmin.listAudit({ actor: owner.id, kind: "admin.role", since: "2000-01-01T00:00:00Z" });
+  assert.equal(roles.length, 1);
+  assert.deepEqual(roles[0]?.detail, { role: "admin" });
+  assert.deepEqual(await newAdmin.listAudit({ kind: "admin.role", until: "2000-01-01T00:00:00Z" }), []);
+  await newAdmin.setRole(owner.id, "member");
+  await assert.rejects(async () => admin.setRetention(11), /no está disponible/);
+  await assert.rejects(async () => adminApi.verifyAudit(), /no está disponible/);
+  const signedInAgain = await app.rpc({ cookie: await app.signIn(adminEmail) });
+  assert.equal((await signedInAgain.whoAmI()).role, "member");
+  assert.equal((await memberApi.whoAmI()).role, "admin");
+});
+
+test("admin CLI scenario: policy, observations, retention, checkpoint and tamper detection", {
+  skip: !adminLive,
+  timeout: 90_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  using db = new DatabaseSync(app.db);
+  const seed = db.prepare("SELECT org_id, subject_id FROM audit_event WHERE sequence = 1").get();
+  assert.ok(seed);
+  const at = "2000-01-01T00:00:00.000Z";
+  const head = hash(
+    JSON.stringify({
+      orgId: seed.org_id,
+      sequence: 1,
+      at,
+      kind: "org.create",
+      subjectId: seed.subject_id,
+      previousHash: null,
+    }),
+  );
+  db.prepare("UPDATE audit_event SET at = ?, hash = ? WHERE sequence = 1").run(at, head);
+  console.log("Preparación: primer evento válido fechado en 2000.");
+
+  const browser = await app.rpc({ cookie: await app.signIn(adminEmail) });
+  const operator = await browser.whoAmI();
+  const member = await (await app.rpc({ cookie: await app.signIn("member@example.test") })).whoAmI();
+  const { token } = await browser.createApiToken("escenario", 120);
+  async function agos(args: string[], error?: RegExp) {
+    console.log(`$ agos ${args.join(" ")}`);
+    const run = exec(process.execPath, [new URL("../../cli/src/agos.ts", import.meta.url).pathname, ...args], {
+      cwd: new URL("../../conformance/", import.meta.url),
+      env: { ...process.env, AGOS_URL: app.origin, AGOS_API_TOKEN: token, AGOS_DEV_OIDC_HTTP: "1" },
+    });
+    if (error) {
+      await assert.rejects(run, (failure: { code: number; stderr: string }) => {
+        console.log(`salida ${failure.code}: ${failure.stderr.trim()}`);
+        return failure.code === 1 && error.test(failure.stderr);
+      });
+      return undefined;
+    }
+    const { stdout } = await run;
+    console.log(stdout.trim());
+    return JSON.parse(stdout);
+  }
+  const users = await agos(["admin", "users"]);
+  assert.equal(users.length, 2);
+  await agos(["admin", "role", operator.id, "member"], /último administrador/);
+  assert.equal((await agos(["admin", "role", member.id, "admin"])).role, "admin");
+  assert.equal((await agos(["admin", "role", member.id, "member"])).role, "member");
+  await agos(["admin", "limit", "memoryBytes", "268435456"], /límites del entorno/);
+  await agos(["admin", "limit", "memoryBytes", "100000000"]);
+  await agos(["admin", "limit", "workspaceProcesses", "1"]);
+  await agos(["admin", "limit", "workspaceBundleBytes", "1024"]);
+  await agos(["admin", "retention", "9"], /límites del entorno/);
+  await agos(["admin", "retention", "10"]);
+
+  const workspace = await agos(["workspace", "create", "Auditoría"]);
+  const bundle = await agos(["bundle", "upload", "sqlite-app.js"]);
+  const guest = await agos(["app", "create", "Lectura", workspace.id, bundle.id, "container"]);
+  const resource = await agos(["resource", "create", workspace.id, "sqlite"]);
+  const grant = await agos(["grant", "create", guest.id, resource.id, "DB", "query"]);
+  const running = await agos(["app", "start", guest.id]);
+  await agos(["app", "start", guest.id], /Límite de procesos/);
+  await agos(["admin", "resource-type", "sqlite", "off"]);
+  await agos(["grant", "create", guest.id, resource.id, "NEW", "query"], /desactivado/);
+  const read = ["app", "invoke", running.id, "sql", '["query","SELECT 1 AS n"]'];
+  assert.deepEqual(await agos(read), { status: "error", code: "resource_disabled" });
+  await agos(["admin", "resource-type", "sqlite", "on"]);
+  assert.deepEqual(await agos(read), { status: "done", value: [{ n: 1 }] });
+  const [observation] = await agos(["observations", "list"]);
+  assert.deepEqual(
+    [observation.processId, observation.grantId, observation.resourceId],
+    [running.id, grant.id, resource.id],
+  );
+  await agos(["app", "stop", running.id]);
+
+  assert.deepEqual(await agos(["audit", "prune"]), { removed: 1 });
+  const events = await agos([
+    "audit",
+    "list",
+    "--actor",
+    operator.id,
+    "--kind",
+    "admin.audit_prune",
+    "--since",
+    "2000-01-01T00:00:00Z",
+  ]);
+  assert.equal(events.length, 1);
+  const checkpoint = await agos(["audit", "checkpoint"]);
+  const outside = mkdtempSync(join(homedir(), ".agos-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const file = join(outside, "checkpoint.json");
+  writeFileSync(file, JSON.stringify(checkpoint), { mode: 0o600 });
+  assert.deepEqual(await agos(["audit", "verify"]), { verified: checkpoint.sequence - 1 });
+  assert.deepEqual(await agos(["audit", "verify", "--checkpoint", file]), { verified: checkpoint.sequence - 1 });
+
+  const changed = checkpoint.sequence - 1;
+  assert.equal(db.prepare("UPDATE audit_event SET subject_id = 'alterado' WHERE sequence = ?").run(changed).changes, 1);
+  console.log(`Preparación: se cambió el evento almacenado ${changed} sin recalcular el hash.`);
+  await agos(["audit", "verify"], new RegExp(`no válido: ${changed}`));
+  await agos(["audit", "verify", "--checkpoint", file], new RegExp(`no válido: ${changed}`));
+});
 
 test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket and logout", {
   timeout: 25_000,

@@ -55,10 +55,12 @@ function fixture(t: { after(fn: () => void | Promise<void>): void }) {
 
 test("hands each driver process a GuestCalls bound to that process", async (t) => {
   const { store, org, kernel, spawned, app } = fixture(t);
+  store.setLimit(org, "memoryBytes", 128 * 1024 * 1024);
   const first = await kernel.startApp(org, app("Una").id);
   const second = await kernel.startApp(org, app("Otra").id);
   assert.deepEqual(spawned[0]?.spec.bindings, ["NOTES"]);
   assert.equal(spawned[0]?.spec.bundle.entry, "main.js");
+  assert.equal(spawned[0]?.spec.limits.memoryBytes, 128 * 1024 * 1024);
   assert.equal(spawned[0]?.calls.call.length, 3);
   await spawned[0]?.calls.call("NOTES", "put", ["k", "de la primera"]);
   assert.deepEqual(await spawned[1]?.calls.call("NOTES", "get", ["k"]), { status: "done", value: null });

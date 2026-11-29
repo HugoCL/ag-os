@@ -14,7 +14,7 @@ import type {
   ProcessSpec,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { bundlePath, encodeFrame, FrameReader, GuestError } from "@ag-os/protocol";
+import { bundlePath, encodeFrame, FrameReader, GuestError, MAX_FRAME_BYTES } from "@ag-os/protocol";
 
 const run = promisify(execFile);
 const ROOT = new URL("../../../", import.meta.url);
@@ -140,7 +140,8 @@ export class ContainerProcess implements ProcessHandle {
   #name: string;
   #kernel: GuestCalls;
   #invokeMs: number;
-  #reader = new FrameReader();
+  #reader: FrameReader;
+  #frameBytes: number;
   #invokes = new Map<number, { resolve(value: JsonValue): void; reject(error: Error): void }>();
   #nextInvoke = 0;
   #reason: ExitReason | undefined;
@@ -153,11 +154,14 @@ export class ContainerProcess implements ProcessHandle {
     kernel: GuestCalls,
     invokeMs: number,
     stderrBytes: number,
+    frameBytes = MAX_FRAME_BYTES,
   ) {
     this.#child = child;
     this.#name = name;
     this.#kernel = kernel;
     this.#invokeMs = invokeMs;
+    this.#frameBytes = frameBytes;
+    this.#reader = new FrameReader(frameBytes);
     let stderr = 0;
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.byteLength;
@@ -208,7 +212,7 @@ export class ContainerProcess implements ProcessHandle {
   }
 
   #send(frame: Frame) {
-    this.#child.stdin.write(encodeFrame(frame));
+    this.#child.stdin.write(encodeFrame(frame, this.#frameBytes));
     if (this.#child.stdin.writableLength > MAX_UNREAD_BYTES) this.#violate();
   }
 
@@ -311,7 +315,14 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
         const args = containerArgs(spec, { runtime: options.runtime, image: await image, codeDir, name, sandbox });
         if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
         const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
-        const handle = new ContainerProcess(child, name, kernel, spec.limits.invokeMs, spec.limits.stderrBytes);
+        const handle = new ContainerProcess(
+          child,
+          name,
+          kernel,
+          spec.limits.invokeMs,
+          spec.limits.stderrBytes,
+          spec.limits.frameBytes,
+        );
         live.add(handle);
         void handle.exited.finally(() => {
           live.delete(handle);

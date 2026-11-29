@@ -7,7 +7,7 @@ import type {
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { DEFAULT_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import type { Store } from "./store.ts";
 
@@ -41,14 +41,14 @@ export class Kernel {
 
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
-    const { process, runtime, bundle, bindings } = this.#store.startProcess(scope, appId);
+    const { process, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
     const calls: GuestCalls = {
       call: async (binding, method, args) => this.#store.dispatch(org, process.id, binding, method, args),
     };
     let handle: ProcessHandle;
     try {
       handle = await this.#driver(runtime).spawn(
-        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: DEFAULT_LIMITS },
+        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits },
         calls,
       );
     } catch {

@@ -22,8 +22,9 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Binding | The name under which an app sees a granted resource, as in `env.NOTES`. |
 | `dispatch` | The one function that every capability call passes through. |
 | Action | A write that waits for a person or was decided by one. |
-| Observation | The record that a process read a resource. |
+| Observation | A record of a successful capability read that names its process, grant, and resource. |
 | Audit event | One entry of the append-only log. It stores the hash of the entry before it. |
+| Audit checkpoint | The sequence and hash of an audit event, stored separately by an operator to detect a cut or rewritten log. |
 | Connector | Trusted code that talks to an external system and holds its credentials. Cloudflare OS calls it a gatekeeper. Not built yet. |
 | Conformance suite | The escape and capability tests that every runtime driver must pass. |
 | Control | A run of the same probe with the sandbox off. It shows that the probe works, so that a blocked probe means something. |

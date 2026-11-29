@@ -38,7 +38,7 @@ Run `pnpm --filter @ag-os/kernel start` behind a TLS reverse proxy that forwards
 | `AGOS_OIDC_TOKEN_AUTH_METHOD` | Optional token endpoint method, `client_secret_basic` or `client_secret_post`. The kernel prefers Basic when the provider supports both. Set this if the client's registration requires Post. |
 | `AGOS_OIDC_REDIRECT_URI` | Register the HTTPS URL ending in `/auth/callback` with the provider. |
 | `AGOS_ALLOWED_ORIGINS` | Comma-separated exact HTTPS origins for the browser client, such as `https://agos.example.com`. |
-| `AGOS_FIRST_ADMINS` | Comma-separated verified emails to grant admin access at sign-in. Other accounts are members. |
+| `AGOS_FIRST_ADMINS` | Comma-separated verified emails that receive admin access at sign-in unless an administrator has explicitly set their role with `agos admin role`. |
 | `AGOS_SESSION_TTL_SECONDS` | Optional session lifetime, from 1 to 86,400 seconds. Default: 43,200. |
 | `AGOS_STATE_DIR`, `AGOS_PORT` | Private state directory and loopback port. Use a different directory for local owner development. |
 
@@ -49,6 +49,27 @@ Rate-limit `/auth/login` and `/auth/callback` at the reverse proxy by client IP.
 From a signed-in browser RPC client, call `createApiToken("terminal", 3600)` to get a token valid for one hour. Copy the `token` field when it is returned; `listApiTokens()` shows metadata only. Set `AGOS_URL` to the kernel's public HTTPS origin and provide the token in `AGOS_API_TOKEN` through your shell or secret manager. Verify with `pnpm agos identity show`. Use `pnpm agos token list` and `pnpm agos token revoke <token-id>` to manage your tokens.
 
 Run `scripts/kernel-spine/08-scenario.sh` to try the flow with a local test issuer and Docker. The scenario uses `AGOS_DEV_OIDC_HTTP=1` to permit HTTP on `127.0.0.1` only; do not set it for a deployment.
+
+## Admin policy and audit
+
+Use `pnpm agos --help` for the admin, observations, and audit commands. Limits apply across the organization; anything already running keeps its start-time process limits. These environment variables can lower the built-in upper bounds:
+
+| Limit name | Environment variable | Built-in upper bound |
+|---|---|---:|
+| `memoryBytes` | `AGOS_MAX_PROCESS_MEMORY_BYTES` | 256 MiB |
+| `cpus` | `AGOS_MAX_PROCESS_CPUS` | 1 |
+| `pids` | `AGOS_MAX_PROCESS_PIDS` | 64 |
+| `frameBytes` | `AGOS_MAX_PROCESS_FRAME_BYTES` | 1 MiB |
+| `invokeMs` | `AGOS_MAX_PROCESS_INVOKE_MS` | 30,000 ms |
+| `stderrBytes` | `AGOS_MAX_PROCESS_STDERR_BYTES` | 1 MiB |
+| `workspaceProcesses` | `AGOS_MAX_WORKSPACE_PROCESSES` | 20 |
+| `workspaceBundleBytes` | `AGOS_MAX_WORKSPACE_BUNDLE_BYTES` | 200 MiB |
+
+The audit log keeps 90 days by default. `AGOS_MIN_AUDIT_RETENTION_DAYS` sets the shortest allowed retention (30 days by default). The kernel prunes at startup and once a day; `pnpm agos audit prune` applies the current policy now.
+
+Run `pnpm agos audit checkpoint > checkpoint.json` and copy the file to a separate trusted machine. Run `pnpm agos audit verify --checkpoint checkpoint.json` against that saved copy. Verification fails if the checkpoint event was changed, cut, or removed by retention. Keep a checkpoint whose event is still within retention.
+
+Run `bash scripts/kernel-spine/10-scenario.sh` to test the admin workflow and detect a stored edit with a disposable kernel and a test issuer. The scenario requires Docker.
 
 ## License
 

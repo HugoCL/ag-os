@@ -16,6 +16,11 @@ export type AuditKind =
   | "auth.refused"
   | "api_token.create"
   | "api_token.revoke"
+  | "admin.resource_type"
+  | "admin.limit"
+  | "admin.retention"
+  | "admin.role"
+  | "admin.audit_prune"
   | "workspace.create"
   | "bundle.upload"
   | "app.create"
@@ -39,6 +44,10 @@ export type AuditEvent = {
   hash: string;
 };
 
+export type AuditFilter = { actor?: string; kind?: string; since?: string; until?: string };
+export type AuditCheckpoint = Pick<AuditEvent, "sequence" | "hash">;
+export type Observation = { sequence: number; processId: ProcessId; grantId: GrantId; resourceId: ResourceId };
+
 export interface StoreApi {
   createWorkspace(name: string): Workspace;
   listWorkspaces(): Workspace[];
@@ -48,7 +57,10 @@ export interface StoreApi {
   createResource(workspaceId: string, type: string): Resource;
   createGrant(appId: string, resourceId: string, binding: string, methods: string[]): Grant;
   revokeGrant(grantId: string): Grant;
-  listAudit(): AuditEvent[];
+  listAudit(filter?: AuditFilter): AuditEvent[];
+  auditCheckpoint(): AuditCheckpoint | null;
+  verifyAudit(checkpoint?: AuditCheckpoint): { verified: number };
+  listObservations(): Observation[];
 }
 
 /** What a person does with apps that run. These calls wait on a runtime driver. */

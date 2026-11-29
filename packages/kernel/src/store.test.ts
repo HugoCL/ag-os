@@ -21,6 +21,101 @@ const bytes = Uint8Array.of(0, 255);
 const file = { path: "main.js", bytes };
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
+test("verifies intact and rehashed chains, but rejects a cut or replaced checkpoint", (t) => {
+  const { store, org, path } = fixture(t);
+  store.createWorkspace(org, "Taller");
+  const checkpoint = store.auditCheckpoint(org);
+  assert.ok(checkpoint);
+  assert.deepEqual(store.verifyAudit(org, checkpoint), { verified: 2 });
+  using db = new DatabaseSync(path);
+  const [first, tail] = store.listAudit(org);
+  assert.ok(first && tail);
+  const { hash: _hash, ...body } = tail;
+  const { hash: _headHash, ...head } = first;
+  db.prepare("UPDATE audit_event SET subject_id = ? WHERE sequence = 1").run("replacement");
+  assert.throws(() => store.verifyAudit(org), /no válido: 1/);
+  const rehashed = hash(JSON.stringify({ ...head, subjectId: "replacement" }));
+  db.prepare("UPDATE audit_event SET hash = ? WHERE sequence = 1").run(rehashed);
+  db.prepare("UPDATE audit_event SET previous_hash = ?, hash = ? WHERE sequence = 2").run(
+    rehashed,
+    hash(JSON.stringify({ ...body, previousHash: rehashed })),
+  );
+  assert.deepEqual(store.verifyAudit(org), { verified: 2 });
+  assert.throws(() => store.verifyAudit(org, checkpoint), /no válido: 2/);
+  db.exec("DELETE FROM audit_event WHERE sequence = 2");
+  assert.deepEqual(store.verifyAudit(org), { verified: 1 });
+  assert.throws(() => store.verifyAudit(org, checkpoint), /evento de auditoría 2/);
+});
+
+test("retention anchors an expired prefix and rolls back if its audit insert fails", (t) => {
+  const { store, org, path } = fixture(t);
+  store.setRetention(org, 30);
+  using db = new DatabaseSync(path);
+  const [first, second] = store.listAudit(org);
+  assert.ok(first && second);
+  const { hash: _firstHash, ...firstBody } = first;
+  const { hash: _secondHash, ...secondBody } = second;
+  const at = new Date(Date.now() - 31 * 86_400_000).toISOString();
+  const anchor = hash(JSON.stringify({ ...firstBody, at }));
+  const secondHash = hash(JSON.stringify({ ...secondBody, previousHash: anchor }));
+  db.prepare("UPDATE audit_event SET at = ?, hash = ? WHERE sequence = 1").run(at, anchor);
+  db.prepare("UPDATE audit_event SET previous_hash = ?, hash = ? WHERE sequence = 2").run(anchor, secondHash);
+  db.exec(`CREATE TRIGGER fail_prune BEFORE INSERT ON audit_event
+    WHEN NEW.kind = 'admin.audit_prune' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  assert.throws(() => store.pruneAudit(org), /audit unavailable/);
+  assert.equal(db.prepare("SELECT count(*) AS total FROM audit_anchor").get()?.total, 0);
+  assert.deepEqual(store.verifyAudit(org), { verified: 2 });
+  db.exec("DROP TRIGGER fail_prune");
+  assert.deepEqual(store.pruneAudit(org), { removed: 1 });
+  assert.deepEqual(store.verifyAudit(org, { sequence: 2, hash: secondHash }), { verified: 2 });
+  assert.throws(() => store.verifyAudit(org, { sequence: 1, hash: anchor }), /evento de auditoría 1/);
+  assert.deepEqual(
+    store.listAudit(org).map((event) => [event.sequence, event.kind]),
+    [
+      [2, "admin.retention"],
+      [3, "admin.audit_prune"],
+    ],
+  );
+  assert.equal(store.listAudit(org)[0]?.previousHash, anchor);
+  assert.equal(db.prepare("SELECT hash FROM audit_anchor").get()?.hash, anchor);
+});
+
+test("disabled grants resume and only successful capability reads leave observations", async (t) => {
+  const { store, org } = fixture(t);
+  const workspace = store.createWorkspace(org, "Taller");
+  const app = store.createApp(org, "Notas", workspace.id, store.uploadBundle(org, file.path, [file]).id, "container");
+  const resource = store.createResource(org, workspace.id, "kv");
+  const grant = store.createGrant(org, app.id, resource.id, "KV", ["get", "put"]);
+  const { process } = store.startProcess(org, app.id);
+  store.setResourceType(org, "kv", false);
+  assert.throws(() => store.createGrant(org, app.id, resource.id, "NEW", ["get"]), /desactivado/);
+  const refused = await store.dispatch(org, process.id, "KV", "get", ["key"]);
+  assert.equal(refused.status === "error" && refused.code, "resource_disabled");
+  store.setResourceType(org, "kv", true);
+  assert.deepEqual(await store.dispatch(org, process.id, "KV", "put", ["key", 7]), { status: "done", value: null });
+  assert.deepEqual(await store.dispatch(org, process.id, "KV", "get", ["key"]), { status: "done", value: 7 });
+  assert.deepEqual(store.listObservations(org), [
+    {
+      sequence: store.auditCheckpoint(org)?.sequence,
+      processId: process.id,
+      grantId: grant.id,
+      resourceId: resource.id,
+    },
+  ]);
+});
+
+test("a failed audit insert rolls back the resource policy change", (t) => {
+  const { store, org, path } = fixture(t);
+  const workspace = store.createWorkspace(org, "Taller");
+  const app = store.createApp(org, "Notas", workspace.id, store.uploadBundle(org, file.path, [file]).id, "container");
+  const resource = store.createResource(org, workspace.id, "kv");
+  using db = new DatabaseSync(path);
+  db.exec(`CREATE TRIGGER fail_admin_audit BEFORE INSERT ON audit_event
+    WHEN NEW.kind = 'admin.resource_type' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  assert.throws(() => store.setResourceType(org, "kv", false), /audit unavailable/);
+  assert.ok(store.createGrant(org, app.id, resource.id, "KV", ["get"]));
+});
+
 test("sessions and API tokens are valid only for their org and configured issuer", (t) => {
   const { store, org } = fixture(t);
   const otherOrg = store.createOrg();

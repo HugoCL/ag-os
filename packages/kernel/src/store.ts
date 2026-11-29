@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import type {
   App,
   AppId,
+  AuditCheckpoint,
   AuditEvent,
   AuditKind,
   BundleId,
@@ -11,22 +12,27 @@ import type {
   Grant,
   GrantId,
   JsonValue,
+  Observation,
   OrgId,
   ProcessBundle,
   ProcessId,
   ProcessInfo,
+  ProcessLimits,
   Resource,
   ResourceId,
   Workspace,
   WorkspaceId,
 } from "@ag-os/protocol";
-import { canonicalBundle, GuestError, parseJsonValue, StoreInputError, sha256 } from "@ag-os/protocol";
+import { canonicalBundle, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { Audit } from "./audit.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
+import { Policy, policyBounds } from "./policy.ts";
 import { type ResourceMethod, resourceType } from "./resources.ts";
 import { type SqlMode, SqlPool } from "./sqlite.ts";
 
 const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+type ReadRefs = Pick<Observation, "processId" | "grantId" | "resourceId">;
 
 /** The refusals that a guest can see. Each one is a code and a short message. */
 const REFUSALS = {
@@ -34,6 +40,7 @@ const REFUSALS = {
   process_stopped: "El proceso está detenido.",
   no_grant: "No hay una grant para ese binding.",
   grant_revoked: "La grant fue revocada.",
+  resource_disabled: "El tipo de recurso está desactivado.",
   unknown_method: "El tipo de recurso no tiene ese método.",
   method_not_granted: "La grant no permite ese método.",
   invalid_arguments: "Argumentos no válidos.",
@@ -59,11 +66,15 @@ export class Store {
   #db: DatabaseSync;
   #sql = new SqlPool();
   #appState: string;
+  #policy: Policy;
+  #audit: Audit;
   readonly identity: IdentityStore;
 
-  constructor(path: string) {
+  constructor(path: string, bounds = policyBounds({})) {
     this.#appState = join(dirname(path), "app-state");
     this.#db = new DatabaseSync(path);
+    this.#policy = new Policy(this.#db, bounds);
+    this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
@@ -95,6 +106,46 @@ export class Store {
       const rows = this.#db.prepare("SELECT org_id FROM org LIMIT 2").all();
       if (rows.length > 1) throw new Error("El modo local requiere una sola organización.");
       return (rows[0]?.org_id as OrgId | undefined) ?? this.#insertOrg();
+    });
+  }
+
+  recoverProcesses(org: OrgId) {
+    transaction(this.#db, () => {
+      const stopped = this.#db
+        .prepare("UPDATE process SET state = 'stopped' WHERE org_id = ? AND state = 'running' RETURNING id")
+        .all(org);
+      for (const row of stopped) this.#appendAudit(org, "process.stop", row.id as string, { reason: "kernel_restart" });
+    });
+  }
+
+  setResourceType(scope: Scope, type: unknown, enabled: unknown) {
+    const { org, actor } = scopeOf(scope);
+    if (typeof type !== "string" || !resourceType(type) || typeof enabled !== "boolean") {
+      throw new StoreInputError("Tipo de recurso o estado no válido.");
+    }
+    return transaction(this.#db, () => {
+      const detail = { type, enabled };
+      this.#policy.setResource(org, type, enabled);
+      this.#appendAudit(org, "admin.resource_type", org, detail, actor ?? undefined);
+      return detail;
+    });
+  }
+
+  setLimit(scope: Scope, name: unknown, value: unknown) {
+    const { org, actor } = scopeOf(scope);
+    return transaction(this.#db, () => {
+      const detail = this.#policy.setLimit(org, name, value);
+      this.#appendAudit(org, "admin.limit", org, detail, actor ?? undefined);
+      return detail;
+    });
+  }
+
+  setRetention(scope: Scope, days: unknown) {
+    const { org, actor } = scopeOf(scope);
+    return transaction(this.#db, () => {
+      const detail = this.#policy.setRetention(org, days);
+      this.#appendAudit(org, "admin.retention", org, detail, actor ?? undefined);
+      return detail;
     });
   }
 
@@ -176,6 +227,18 @@ export class Store {
               .prepare("SELECT 1 FROM bundle_owner WHERE org_id = ? AND bundle_id = ? AND user_id = ?")
               .get(org, bundleId, actor));
       if (!owned) throw new StoreInputError("Bundle no disponible.");
+      const size = this.#db
+        .prepare(`
+        SELECT coalesce(sum(length(b.bytes)), 0) AS bytes
+        FROM bundle_file f JOIN blob b ON b.org_id = f.org_id AND b.hash = f.blob_hash
+        WHERE f.org_id = ? AND f.bundle_id IN (
+          SELECT bundle_id FROM app WHERE org_id = ? AND workspace_id = ?
+          UNION SELECT ?
+        )`)
+        .get(org, org, workspaceId, bundleId as string)?.bytes as number;
+      if (size > this.#policy.limit(org, "workspaceBundleBytes")) {
+        throw new StoreInputError("Límite de bytes de bundles del workspace alcanzado.");
+      }
       const app: App = {
         id: randomUUID() as AppId,
         name,
@@ -248,6 +311,7 @@ export class Store {
       if (resource.workspace_id !== app.workspace_id) {
         throw new StoreInputError("El recurso pertenece a otro workspace.");
       }
+      if (!this.#policy.enabled(org, resource.type as string)) throw new StoreInputError(REFUSALS.resource_disabled);
       const type = resourceType(resource.type as string);
       if (!type || !methods.every((method) => Object.hasOwn(type.methods, method))) {
         throw new StoreInputError("Métodos no válidos.");
@@ -308,17 +372,31 @@ export class Store {
   startProcess(
     scope: Scope,
     appId: unknown,
-  ): { process: ProcessInfo; runtime: App["runtime"]; bundle: ProcessBundle; bindings: string[] } {
+  ): {
+    process: ProcessInfo;
+    runtime: App["runtime"];
+    bundle: ProcessBundle;
+    bindings: string[];
+    limits: ProcessLimits;
+  } {
     const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
       const app =
         typeof appId === "string"
           ? this.#db
-              .prepare(`SELECT a.bundle_id, a.runtime FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+              .prepare(`SELECT a.bundle_id, a.runtime, a.workspace_id FROM app a JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
             WHERE a.org_id = ? AND a.id = ? AND w.owner_id IS ?`)
               .get(org, appId, actor)
           : undefined;
       if (!app) throw new StoreInputError("App no disponible.");
+      const running = this.#db
+        .prepare(`
+        SELECT count(*) AS count FROM app a JOIN process p ON p.org_id = a.org_id AND p.app_id = a.id
+        WHERE a.org_id = ? AND a.workspace_id = ? AND p.state = 'running'`)
+        .get(org, app.workspace_id as string)?.count as number;
+      if (running >= this.#policy.limit(org, "workspaceProcesses")) {
+        throw new StoreInputError("Límite de procesos del workspace alcanzado.");
+      }
       const bundleId = app.bundle_id as BundleId;
       const manifest = this.#db.prepare("SELECT manifest FROM bundle WHERE org_id = ? AND id = ?").get(org, bundleId);
       const files = new Map(
@@ -342,7 +420,13 @@ export class Store {
         .run(org, process.id, process.appId);
       this.#appendAudit(org, "process.start", process.id, { appId: process.appId, bindings }, actor ?? undefined);
       const { entry } = JSON.parse(manifest?.manifest as string) as { entry: string };
-      return { process, runtime: app.runtime as App["runtime"], bundle: { id: bundleId, entry, files }, bindings };
+      return {
+        process,
+        runtime: app.runtime as App["runtime"],
+        bundle: { id: bundleId, entry, files },
+        bindings,
+        limits: this.#policy.processLimits(org),
+      };
     });
   }
 
@@ -368,42 +452,65 @@ export class Store {
       if (!("implementation" in call)) {
         return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call));
       }
-      const { implementation, appId, resourceId, args: parsed } = call;
+      const { implementation, appId, resourceId, grantId, args: parsed } = call;
+      const refs = { processId, grantId, resourceId };
       if ("sql" in implementation)
-        return await this.#dispatchSql(org, processId, binding, implementation.sql, appId, parsed);
+        return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed);
       return transaction(this.#db, () =>
-        this.#recordCall(org, processId, binding, method, this.#runControl(implementation, org, resourceId, parsed)),
+        this.#recordCall(
+          org,
+          processId,
+          binding,
+          method,
+          this.#runControl(implementation, org, resourceId, parsed),
+          implementation.read ? refs : undefined,
+        ),
       );
     } catch {
       return refuse("internal");
     }
   }
 
-  #recordCall(org: OrgId, process: ProcessId, binding: string, method: string, result: CallResult, callId?: string) {
+  #recordCall(
+    org: OrgId,
+    process: ProcessId,
+    binding: string,
+    method: string,
+    result: CallResult,
+    read?: ReadRefs,
+    callId?: string,
+  ) {
     const detail: Record<string, JsonValue> = { binding, method, status: result.status };
     if (callId) detail.callId = callId;
     if (result.status === "error") {
       detail.code = result.code;
       if (callId && (result.code === "sql_timeout" || result.code === "sql_worker")) detail.status = "unknown";
     }
-    this.#appendAudit(org, "capability.call", process, detail);
+    const sequence = this.#appendAudit(org, "capability.call", process, detail);
+    if (read && result.status === "done") {
+      this.#db
+        .prepare("INSERT INTO observation (org_id, sequence, process_id, grant_id, resource_id) VALUES (?, ?, ?, ?, ?)")
+        .run(org, sequence, read.processId, read.grantId, read.resourceId);
+    }
     return result;
   }
 
-  async #dispatchSql(org: OrgId, process: ProcessId, binding: string, mode: SqlMode, app: AppId, args: JsonValue[]) {
+  async #dispatchSql(org: OrgId, refs: ReadRefs, binding: string, mode: SqlMode, app: AppId, args: JsonValue[]) {
     const callId = mode === "exec" ? randomUUID() : undefined;
     if (callId) {
       this.#db.exec("PRAGMA synchronous = FULL");
       try {
         transaction(this.#db, () =>
-          this.#appendAudit(org, "capability.effect.start", process, { binding, method: mode, callId }),
+          this.#appendAudit(org, "capability.effect.start", refs.processId, { binding, method: mode, callId }),
         );
       } finally {
         this.#db.exec("PRAGMA synchronous = NORMAL");
       }
     }
     const result = await this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
-    return transaction(this.#db, () => this.#recordCall(org, process, binding, mode, result, callId));
+    return transaction(this.#db, () =>
+      this.#recordCall(org, refs.processId, binding, mode, result, mode === "query" ? refs : undefined, callId),
+    );
   }
 
   #resolveCall(
@@ -412,7 +519,9 @@ export class Store {
     binding: string,
     method: string,
     rawArgs: unknown,
-  ): CallResult | { implementation: ResourceMethod; appId: AppId; resourceId: string; args: JsonValue[] } {
+  ):
+    | CallResult
+    | { implementation: ResourceMethod; appId: AppId; resourceId: ResourceId; grantId: GrantId; args: JsonValue[] } {
     const process = this.#db
       .prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?")
       .get(org, processId);
@@ -420,7 +529,7 @@ export class Store {
     if (process.state !== "running") return refuse("process_stopped");
     const grant = this.#db
       .prepare(
-        `SELECT g.methods, r.id AS resource_id, r.type FROM capability_grant g
+        `SELECT g.id AS grant_id, g.methods, r.id AS resource_id, r.type FROM capability_grant g
         JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
         WHERE g.org_id = ? AND g.app_id = ? AND g.binding = ? AND g.revoked_at IS NULL`,
       )
@@ -431,6 +540,7 @@ export class Store {
         .get(org, process.app_id as string, binding);
       return refuse(revoked ? "grant_revoked" : "no_grant");
     }
+    if (!this.#policy.enabled(org, grant.type as string)) return refuse("resource_disabled");
     const type = resourceType(grant.type as string);
     const resourceMethod = type && Object.hasOwn(type.methods, method) ? type.methods[method] : undefined;
     if (!resourceMethod) return refuse("unknown_method");
@@ -440,7 +550,8 @@ export class Store {
     return {
       implementation: resourceMethod,
       appId: process.app_id as AppId,
-      resourceId: grant.resource_id as string,
+      resourceId: grant.resource_id as ResourceId,
+      grantId: grant.grant_id as GrantId,
       args: args.value,
     };
   }
@@ -471,55 +582,35 @@ export class Store {
     subjectId: string,
     detail: JsonValue | null = null,
     actorId: AuditEvent["actorId"] = undefined,
-  ): void {
-    const last = this.#db
-      .prepare("SELECT sequence, hash FROM audit_event WHERE org_id = ? ORDER BY sequence DESC LIMIT 1")
-      .get(orgId) as Pick<AuditEvent, "sequence" | "hash"> | undefined;
-    const sequence = (last?.sequence ?? 0) + 1;
-    const at = new Date().toISOString();
-    const previousHash = last?.hash ?? null;
-    const hashed = {
-      orgId,
-      sequence,
-      at,
-      kind,
-      subjectId,
-      ...(actorId && { actorId }),
-      ...(detail !== null && { detail }),
-      previousHash,
-    };
-    const hash = sha256(JSON.stringify(hashed));
-    this.#db
-      .prepare(
-        `INSERT INTO audit_event (org_id, sequence, at, kind, subject_id, actor_id, detail, previous_hash, hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        orgId,
-        sequence,
-        at,
-        kind,
-        subjectId,
-        actorId ?? null,
-        detail === null ? null : JSON.stringify(detail),
-        previousHash,
-        hash,
-      );
+  ) {
+    return this.#audit.append(orgId, kind, subjectId, detail, actorId);
   }
 
-  listAudit(org: OrgId): AuditEvent[] {
+  listAudit(org: OrgId, filter?: unknown): AuditEvent[] {
+    return this.#audit.list(org, filter);
+  }
+
+  auditCheckpoint(org: OrgId): AuditCheckpoint | null {
+    return this.#audit.checkpoint(org);
+  }
+
+  verifyAudit(org: OrgId, checkpoint?: unknown) {
+    return this.#audit.verify(org, checkpoint);
+  }
+
+  pruneAudit(scope: Scope, now = Date.now()) {
+    const { org, actor } = scopeOf(scope);
+    return transaction(this.#db, () => {
+      const cutoff = new Date(now - this.#policy.retention(org) * 86_400_000).toISOString();
+      return this.#audit.prune(org, cutoff, actor ?? undefined);
+    });
+  }
+
+  listObservations(org: OrgId): Observation[] {
     return this.#db
-      .prepare(
-        `SELECT org_id AS orgId, sequence, at, kind, subject_id AS subjectId, actor_id AS actorId, detail, previous_hash AS previousHash, hash
-        FROM audit_event WHERE org_id = ? ORDER BY sequence`,
-      )
+      .prepare(`SELECT sequence, process_id AS processId, grant_id AS grantId, resource_id AS resourceId
+      FROM observation WHERE org_id = ? ORDER BY sequence`)
       .all(org)
-      .map((row) => {
-        const event: Record<string, unknown> = { ...row };
-        if (row.actorId === null) delete event.actorId;
-        if (row.detail === null) delete event.detail;
-        else event.detail = JSON.parse(row.detail as string);
-        return event as AuditEvent;
-      });
+      .map((row) => ({ ...row }) as Observation);
   }
 }

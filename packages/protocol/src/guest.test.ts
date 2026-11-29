@@ -14,6 +14,12 @@ const frames: Frame[] = [
   { type: "result", id: 3, result: { status: "error", code: "no_grant", message: "No hay una grant." } },
 ];
 
+test("a lower process frame limit bounds both directions", () => {
+  const frame = frames[0] as Frame;
+  assert.throws(() => encodeFrame(frame, 16), ProtocolViolation);
+  assert.throws(() => new FrameReader(16).push(Buffer.from(encodeFrame(frame))), ProtocolViolation);
+});
+
 test("encodes and decodes the five frame types and the three call results", () => {
   for (const frame of frames) {
     const line = encodeFrame(frame);
