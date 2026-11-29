@@ -4,9 +4,17 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { CallResult, GuestCalls, ProcessId, ProcessLimits, WorkspaceId } from "../../protocol/src/index.ts";
-import { DEFAULT_LIMITS } from "../../protocol/src/index.ts";
-import { isolateContainerArgs, WorkspaceChannel } from "./driver.ts";
+import type {
+  AppId,
+  BundleId,
+  CallResult,
+  GuestCalls,
+  ProcessId,
+  ProcessLimits,
+  WorkspaceId,
+} from "../../protocol/src/index.ts";
+import { DEFAULT_LIMITS, GuestError } from "../../protocol/src/index.ts";
+import { createIsolateDriver, isolateContainerArgs, WorkspaceChannel } from "./driver.ts";
 import { decodeSupervisorFrame, SupervisorFrameReader } from "./protocol.ts";
 
 const wsA = "ws-alpha" as WorkspaceId;
@@ -235,4 +243,33 @@ test("SupervisorFrameReader enforces exact frame size boundaries", () => {
   const reader = new SupervisorFrameReader(16);
   assert.throws(() => reader.push(Buffer.from("a".repeat(17))));
   assert.equal(reader.pendingBytes, 0);
+});
+
+test("refuses to start an app whose bundle has a file named like the supervisor shim", async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), "agos-isolate-test-"));
+  const driver = createIsolateDriver({ runtime: "runsc", workDir });
+  t.after(async () => {
+    await driver.shutdown();
+    rmSync(workDir, { recursive: true, force: true });
+  });
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const files = new Map([
+    ["main.js", encode("export default class App {}")],
+    ["__agos_entry.js", encode("export default {}")],
+  ]);
+  await assert.rejects(
+    driver.spawn(
+      {
+        processId: "proc-shim" as ProcessId,
+        appId: "app-shim" as AppId,
+        workspaceId: wsA,
+        runtime: "isolate",
+        bundle: { id: "bundle-shim" as BundleId, entry: "main.js", files },
+        bindings: [],
+        limits: DEFAULT_LIMITS,
+      },
+      { call: async () => ({ status: "done", value: null }) },
+    ),
+    (error) => error instanceof GuestError && error.code === "invalid_bundle" && /__agos_entry\.js/.test(error.message),
+  );
 });
