@@ -8,6 +8,7 @@
     "pnpm": ">=11"
   },
   "scripts": {
+    "agos": "node packages/cli/src/agos.ts",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm skills:check",
     "lint": "biome check",
     "typecheck": "tsc --noEmit",

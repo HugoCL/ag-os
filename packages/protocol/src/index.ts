@@ -1,3 +1,14 @@
+export {
+  bundlePath,
+  canonicalBundle,
+  MAX_BUNDLE_BYTES,
+  MAX_BUNDLE_FILES,
+  MAX_FILE_BYTES,
+  StoreInputError,
+  sha256,
+} from "./bundle.ts";
 export type { ActionId, AppId, BundleId, Id, OrgId, ProcessId, UserId, WorkspaceId } from "./ids.ts";
 export type { JsonParseResult, JsonRejection, JsonValue } from "./json.ts";
 export { MAX_JSON_DEPTH, parseJsonValue } from "./json.ts";
+export { LOCAL_HOST, LOCAL_RPC_PATH, localOwnerConfig, OWNER_TOKEN_FILE } from "./local-owner.ts";
+export type { App, AuditEvent, AuditKind, Bundle, BundleFile, Runtime, StoreApi, Workspace } from "./store-api.ts";
