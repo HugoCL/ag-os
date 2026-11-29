@@ -1,11 +1,20 @@
-import { Buffer } from "node:buffer";
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { OrgId, StoreApi } from "@ag-os/protocol";
-import { LOCAL_HOST, LOCAL_RPC_PATH, OWNER_TOKEN_FILE, StoreInputError } from "@ag-os/protocol";
+import {
+  LOCAL_AUTH_HEX,
+  LOCAL_AUTH_NONCE,
+  LOCAL_AUTH_PROOF,
+  LOCAL_HOST,
+  LOCAL_RPC_PATH,
+  localOwnerProof,
+  matchesLocalOwnerProof,
+  OWNER_TOKEN_FILE,
+  StoreInputError,
+} from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { WebSocketServer } from "ws";
 import { Store } from "./store.ts";
@@ -49,7 +58,17 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
   }
 
   const token = randomBytes(32).toString("hex");
-  const expected = Buffer.from(`Bearer ${token}`);
+  const tokenFile = join(options.dir, OWNER_TOKEN_FILE);
+  const tokenContents = `${token}\n`;
+  let published = false;
+  function removeToken() {
+    if (!published) return;
+    try {
+      if (readFileSync(tokenFile, "utf8") === tokenContents) rmSync(tokenFile, { force: true });
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+  }
   const store = new Store(join(options.dir, "control.sqlite"));
   const server = createServer((_request, response) => response.writeHead(404).end());
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
@@ -62,7 +81,12 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
           server.close((error) => (error ? reject(error) : resolve()));
         });
     } finally {
-      store.close();
+      process.off("exit", removeToken);
+      try {
+        removeToken();
+      } finally {
+        store.close();
+      }
     }
   }
 
@@ -77,12 +101,19 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
     });
     const address = server.address() as AddressInfo;
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
+    sockets.on("headers", (headers, request) => {
+      const nonce = request.headers[LOCAL_AUTH_NONCE];
+      if (typeof nonce === "string") headers.push(`${LOCAL_AUTH_PROOF}: ${localOwnerProof(token, nonce, "server")}`);
+    });
     server.on("upgrade", (request, socket, head) => {
-      const actual = Buffer.from(request.headers.authorization ?? "");
+      const nonce = request.headers[LOCAL_AUTH_NONCE];
+      const proof = request.headers[LOCAL_AUTH_PROOF];
       const status =
         request.url !== LOCAL_RPC_PATH
           ? 404
-          : actual.length !== expected.length || !timingSafeEqual(expected, actual)
+          : typeof nonce !== "string" ||
+              !LOCAL_AUTH_HEX.test(nonce) ||
+              !matchesLocalOwnerProof(proof, localOwnerProof(token, nonce, "client"))
             ? 401
             : request.headers.origin !== allowedOrigin
               ? 403
@@ -105,8 +136,10 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
     });
     const temporary = join(options.dir, `.${OWNER_TOKEN_FILE}-${randomBytes(16).toString("hex")}`);
     try {
-      writeFileSync(temporary, `${token}\n`, { flag: "wx", mode: 0o600 });
-      renameSync(temporary, join(options.dir, OWNER_TOKEN_FILE));
+      writeFileSync(temporary, tokenContents, { flag: "wx", mode: 0o600 });
+      renameSync(temporary, tokenFile);
+      published = true;
+      process.once("exit", removeToken);
     } finally {
       rmSync(temporary, { force: true });
     }

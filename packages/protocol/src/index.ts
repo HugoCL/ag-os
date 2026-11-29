@@ -10,5 +10,15 @@ export {
 export type { ActionId, AppId, BundleId, Id, OrgId, ProcessId, UserId, WorkspaceId } from "./ids.ts";
 export type { JsonParseResult, JsonRejection, JsonValue } from "./json.ts";
 export { MAX_JSON_DEPTH, parseJsonValue } from "./json.ts";
-export { LOCAL_HOST, LOCAL_RPC_PATH, localOwnerConfig, OWNER_TOKEN_FILE } from "./local-owner.ts";
+export {
+  LOCAL_AUTH_HEX,
+  LOCAL_AUTH_NONCE,
+  LOCAL_AUTH_PROOF,
+  LOCAL_HOST,
+  LOCAL_RPC_PATH,
+  localOwnerConfig,
+  localOwnerProof,
+  matchesLocalOwnerProof,
+  OWNER_TOKEN_FILE,
+} from "./local-owner.ts";
 export type { App, AuditEvent, AuditKind, Bundle, BundleFile, Runtime, StoreApi, Workspace } from "./store-api.ts";

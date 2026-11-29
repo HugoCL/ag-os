@@ -1,15 +1,21 @@
 #!/usr/bin/env node
+import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { BundleFile, StoreApi } from "@ag-os/protocol";
 import {
   bundlePath,
+  LOCAL_AUTH_HEX,
+  LOCAL_AUTH_NONCE,
+  LOCAL_AUTH_PROOF,
   LOCAL_HOST,
   LOCAL_RPC_PATH,
   localOwnerConfig,
+  localOwnerProof,
   MAX_BUNDLE_BYTES,
   MAX_BUNDLE_FILES,
   MAX_FILE_BYTES,
+  matchesLocalOwnerProof,
   OWNER_TOKEN_FILE,
   parseJsonValue,
 } from "@ag-os/protocol";
@@ -83,14 +89,26 @@ async function run(args: string[]) {
   const invoke = command(args);
   const { dir, port } = localOwnerConfig();
   const token = readFileSync(join(dir, OWNER_TOKEN_FILE), "utf8").trim();
-  if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("El token local no es válido.");
+  if (!LOCAL_AUTH_HEX.test(token)) throw new Error("El token local no es válido.");
+  const nonce = randomBytes(32).toString("hex");
   const host = `${LOCAL_HOST}:${port}`;
   const socket = new WebSocket(`ws://${host}${LOCAL_RPC_PATH}`, {
     origin: `http://${host}`,
-    headers: { authorization: `Bearer ${token}` },
+    headers: { [LOCAL_AUTH_NONCE]: nonce, [LOCAL_AUTH_PROOF]: localOwnerProof(token, nonce, "client") },
     handshakeTimeout: 5000,
   });
   try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("upgrade", (response) => {
+        if (matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, nonce, "server"))) {
+          resolve();
+        } else {
+          reject(new Error("No se pudo autenticar el kernel."));
+          socket.terminate();
+        }
+      });
+    });
     const api = newWebSocketRpcSession<StoreApi>(socket as unknown as globalThis.WebSocket);
     const payload = await invoke(api);
     if (typeof payload !== "object" || payload === null) throw new Error("La respuesta del kernel no es válida.");

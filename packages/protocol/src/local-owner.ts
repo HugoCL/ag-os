@@ -1,9 +1,26 @@
+import { Buffer } from "node:buffer";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const LOCAL_HOST = "127.0.0.1";
 export const LOCAL_RPC_PATH = "/rpc";
 export const OWNER_TOKEN_FILE = "owner.token";
+export const LOCAL_AUTH_NONCE = "agos-nonce";
+export const LOCAL_AUTH_PROOF = "agos-proof";
+export const LOCAL_AUTH_HEX = /^[a-f0-9]{64}$/;
+
+export function localOwnerProof(token: string, nonce: string, role: "client" | "server"): string {
+  return createHmac("sha256", Buffer.from(token, "hex")).update(`ag-os/local-owner/v1/${role}/${nonce}`).digest("hex");
+}
+
+export function matchesLocalOwnerProof(proof: unknown, expected: string): boolean {
+  return (
+    typeof proof === "string" &&
+    LOCAL_AUTH_HEX.test(proof) &&
+    timingSafeEqual(Buffer.from(proof, "hex"), Buffer.from(expected, "hex"))
+  );
+}
 
 export function localOwnerConfig() {
   const port = Number(process.env.AGOS_PORT ?? 8740);
