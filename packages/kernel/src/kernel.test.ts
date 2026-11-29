@@ -145,3 +145,29 @@ test("enforces per-process concurrency and rate limits independently across apps
   now += 1000;
   assert.equal((await spawned[0]?.calls.call("NOTES", "get", ["k"]))?.status, "done");
 });
+
+test("reconciles stale running processes on kernel restart so process quotas recover", async (t) => {
+  const store = new Store(":memory:", { limits: { workspaceProcesses: 1, hostProcesses: 1 } });
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Principal");
+  const bundle = store.uploadBundle(org, "index.js", [
+    { path: "index.js", bytes: new TextEncoder().encode("export {}") },
+  ]);
+  const app = store.createApp(org, "Notas", workspace.id, bundle.id, "container");
+
+  // Simulate an abrupt crash leaving a running row that fills the workspace and host quota.
+  const orphan = store.startProcess(org, app.id).process;
+  assert.throws(() => store.startProcess(org, app.id), /Límite de procesos del workspace/);
+
+  const { driver } = fakeDriver();
+  const restarted = new Kernel(store, { container: () => driver });
+  t.after(async () => {
+    await restarted.shutdown();
+    store.close();
+  });
+
+  assert.equal(store.getProcess(org, orphan.id)?.state, "stopped");
+  assert.equal(store.getProcess(org, orphan.id)?.exitReason, "kernel_restarted");
+  const fresh = await restarted.startApp(org, app.id);
+  assert.equal(store.getProcess(org, fresh.id)?.state, "running");
+});

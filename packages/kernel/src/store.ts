@@ -403,6 +403,21 @@ export class Store {
     });
   }
 
+  reconcileRunningProcesses(reason = "kernel_restarted"): number {
+    return transaction(this.#db, () => {
+      const stale = this.#db.prepare("SELECT org_id, id FROM process WHERE state = 'running'").all() as {
+        org_id: OrgId;
+        id: ProcessId;
+      }[];
+      if (stale.length === 0) return 0;
+      this.#db.prepare("UPDATE process SET state = 'stopped', exit_reason = ? WHERE state = 'running'").run(reason);
+      for (const row of stale) {
+        this.#appendAudit(row.org_id, "process.stop", row.id, { reason });
+      }
+      return stale.length;
+    });
+  }
+
   getProcess(org: OrgId, processId: ProcessId): ProcessRecord | undefined {
     const row = this.#db
       .prepare("SELECT id, app_id AS appId, state, exit_reason AS exitReason FROM process WHERE org_id = ? AND id = ?")

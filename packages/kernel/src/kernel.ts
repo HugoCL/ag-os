@@ -37,6 +37,7 @@ export class Kernel {
     this.#drivers = drivers;
     this.#limits = { ...DEFAULT_LIMITS, ...options.limits };
     this.#clock = options.clock;
+    this.#store.reconcileRunningProcesses();
   }
 
   #driver(runtime: Runtime): RuntimeDriver {
