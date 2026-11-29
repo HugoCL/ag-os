@@ -317,6 +317,23 @@ const migrations = [
       FOREIGN KEY (org_id, turn_id) REFERENCES chat_turn(org_id, id) ON DELETE CASCADE
     ) STRICT;
   `,
+  `
+    CREATE TABLE chat_share (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      recipient_id TEXT NOT NULL,
+      recipient_email TEXT NOT NULL,
+      title TEXT NOT NULL,
+      messages TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, owner_id) REFERENCES user(org_id, id),
+      FOREIGN KEY (org_id, recipient_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE INDEX chat_share_owner ON chat_share (org_id, owner_id, created_at DESC, id DESC);
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

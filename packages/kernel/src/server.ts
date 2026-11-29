@@ -328,6 +328,7 @@ export async function startOrganization(
   const shell = createShell(
     options.identity.redirect.origin,
     store.chats,
+    store.chatShares,
     options.model && createReply(options.model),
     createChatSources(store.chats, options.sources),
     canSendSourceHistory,

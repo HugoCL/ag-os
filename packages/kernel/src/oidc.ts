@@ -4,6 +4,7 @@ import type { Identity, OrgId } from "@ag-os/protocol";
 import { API_TOKEN } from "@ag-os/protocol";
 import { EncryptJWT, jwtDecrypt } from "jose";
 import * as oidc from "openid-client";
+import { sharedChatPath } from "./chat-shares.ts";
 import type { IdentityStore } from "./identity-store.ts";
 
 const CALLBACK = "/auth/callback";
@@ -149,7 +150,7 @@ export async function createOidc(
         contentEncryptionAlgorithms: [ATTEMPT_HEADER.enc],
         requiredClaims: ["exp", "jti"],
       });
-      const { jti, state, nonce, verifier, shell, app, binding } = payload;
+      const { jti, state, nonce, verifier, shell, sharedChat, app, binding } = payload;
       if (
         typeof jti === "string" &&
         typeof state === "string" &&
@@ -163,6 +164,7 @@ export async function createOidc(
           nonce,
           verifier,
           shell: shell === true,
+          sharedChat: typeof sharedChat === "string" && sharedChatPath.test(sharedChat) ? sharedChat : undefined,
           back: app === undefined ? undefined : { app, binding: binding as string },
         };
       }
@@ -218,7 +220,10 @@ export async function createOidc(
         code_challenge_method: "S256",
         code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
       });
-      const browser = await new EncryptJWT({ ...attempt, shell: url.pathname === "/auth/shell/login" })
+      const shell = url.pathname === "/auth/shell/login";
+      const destinationPath = url.searchParams.get("next");
+      const sharedChat = shell && destinationPath && sharedChatPath.test(destinationPath) ? destinationPath : null;
+      const browser = await new EncryptJWT({ ...attempt, shell, sharedChat })
         .setProtectedHeader(ATTEMPT_HEADER)
         .setJti(randomUUID())
         .setExpirationTime(`${ATTEMPT_TTL}s`)
@@ -270,7 +275,9 @@ export async function createOidc(
           })
           .end();
       }
-      if (attempt.shell) return response.writeHead(303, { location: "/shell", "set-cookie": cookies }).end();
+      if (attempt.shell) {
+        return response.writeHead(303, { location: attempt.sharedChat ?? "/shell", "set-cookie": cookies }).end();
+      }
       return response
         .writeHead(200, {
           "content-type": "text/plain; charset=utf-8",

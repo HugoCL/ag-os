@@ -156,6 +156,116 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
   return { request, begin, signIn, rpc, restart, origin, db: join(dir, "control.sqlite") };
 }
 
+test("a chat share grants one named user an immutable snapshot and can be revoked", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const foreign = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const owner = await app.signIn("owner@example.test");
+  const recipient = await app.signIn("recipient@example.test");
+  const uninvited = await app.signIn("stranger@example.test");
+  const otherOrg = await foreign.signIn("recipient@example.test");
+  await foreign.signIn("foreign-only@example.test");
+  const createChat = async () => {
+    const response = await app.request("/shell/api/chats", {
+      method: "POST",
+      headers: { cookie: owner, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Un chat privado" }),
+    });
+    assert.equal(response.status, 201);
+    return `/shell/api/chats/${((await response.json()) as { chat: { id: string } }).chat.id}`;
+  };
+  const turn = async (chat: string, prompt: string) => {
+    const response = await app.request(`${chat}/messages`, {
+      method: "POST",
+      headers: { cookie: owner, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId: prompt, prompt }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+  };
+  const chat = await createChat();
+  const previewPath = `${chat}/share`;
+  const get = (path: string, cookie: string) => app.request(path, { headers: { cookie } });
+  const preview = async (path: string) => {
+    const result = await get(path, owner);
+    assert.equal(result.status, 200);
+    return (await result.json()) as { version: string; snapshot: { title: string; messages: unknown[] } };
+  };
+  const issue = (path: string, version: string, email = "recipient@example.test", origin = app.origin) =>
+    app.request(path, {
+      method: "POST",
+      headers: { cookie: owner, origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ email, version }),
+    });
+  assert.equal((await get(previewPath, owner)).status, 409);
+  assert.equal((await get(previewPath, uninvited)).status, 404);
+  await turn(chat, "La primera pregunta");
+  const stale = await preview(previewPath);
+  await turn(chat, "La segunda pregunta");
+  assert.equal((await issue(previewPath, stale.version)).status, 409);
+  const current = await preview(previewPath);
+  assert.equal(current.snapshot.messages.length, 4);
+  assert.equal((await issue(previewPath, current.version, "foreign-only@example.test")).status, 404);
+  assert.equal(
+    (await issue(previewPath, current.version, "recipient@example.test", "https://foreign.test")).status,
+    403,
+  );
+  const grant = await issue(previewPath, current.version);
+  assert.equal(grant.status, 201);
+  const { id } = (await grant.json()) as { id: string };
+  const share = `/shell/api/shared-chats/${id}`;
+  const recipientPage = `/shell/shared-chats/${id}`;
+  const login = await app.begin("recipient@example.test", `/auth/shell/login?next=${recipientPage}`);
+  assert.equal((await get(login.callback.href, login.attempt)).headers.get("location"), recipientPage);
+  assert.equal((await app.request(share)).status, 401);
+  assert.equal((await get(share, owner)).status, 404);
+  assert.equal((await get(share, uninvited)).status, 404);
+  assert.equal((await foreign.request(share, { headers: { cookie: otherOrg } })).status, 404);
+  assert.equal((await get(chat, recipient)).status, 404);
+  assert.equal((await get(share.replace(id, "a".repeat(36)), recipient)).status, 404);
+  assert.deepEqual(await (await get("/shell/api/share-grants", uninvited)).json(), { grants: [] });
+  assert.deepEqual(await (await get("/shell/api/share-grants", owner)).json(), {
+    grants: [{ id, title: current.snapshot.title, recipientEmail: "recipient@example.test", revokedAt: null }],
+  });
+  const allowed = await get(share, recipient);
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await allowed.json(), current.snapshot);
+  assert.deepEqual(Object.keys(current.snapshot).sort(), ["messages", "title"]);
+  assert.deepEqual(Object.keys(current.snapshot.messages[0] as object).sort(), ["role", "text"]);
+  await turn(chat, "Un mensaje que no se comparte");
+  assert.deepEqual(await (await get(share, recipient)).json(), current.snapshot);
+  const revoke = (cookie: string) => app.request(share, { method: "DELETE", headers: { cookie, origin: app.origin } });
+  assert.equal((await revoke(recipient)).status, 404);
+  assert.equal((await revoke(owner)).status, 204);
+  const revoked = await get(share, recipient);
+  assert.equal(revoked.status, 404);
+  assert.equal(revoked.headers.get("cache-control"), "private, no-store");
+  assert.equal((await revoke(owner)).status, 404);
+
+  const sourced = await createChat();
+  await turn(sourced, "Aún sin fuentes");
+  const beforeSource = await preview(`${sourced}/share`);
+  const db = new DatabaseSync(app.db);
+  db.prepare("UPDATE chat SET externally_sourced = 1 WHERE id = ?").run(sourced.split("/").at(-1) ?? "");
+  const entries = db
+    .prepare("SELECT kind, subject_id AS id, detail FROM audit_event WHERE kind LIKE 'chat_share.%' ORDER BY sequence")
+    .all();
+  db.close();
+  assert.deepEqual(
+    entries.map((entry) => ({ ...entry })),
+    [
+      { kind: "chat_share.create", id, detail: null },
+      { kind: "chat_share.revoke", id, detail: null },
+    ],
+  );
+  assert.equal((await get(`${sourced}/share`, owner)).status, 409);
+  assert.equal((await issue(`${sourced}/share`, beforeSource.version)).status, 409);
+});
+
 test("sourced chat history cannot reach an external model without opt-in, even with no source policy", async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);

@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type createReply, replayReply } from "@ag-os/agent";
+import { type ChatShares, sharedChatPath } from "./chat-shares.ts";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import type { ChatStore } from "./chat-store.ts";
 import { normalizeTitle } from "./chat-store.ts";
@@ -90,6 +91,7 @@ function parseRenameBody(input: Record<string, unknown>): string | undefined {
 export function createShell(
   origin: string,
   chats: ChatStore,
+  shares: ChatShares,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
   canSendSourceHistory: boolean,
@@ -125,7 +127,7 @@ export function createShell(
 
       if (request.method === "GET") {
         if (path === "/shell/session") return response.writeHead(authenticate(request, oidc) ? 204 : 401).end();
-        if (path === "/shell" || /^\/shell\/chats\/[A-Za-z0-9-]+$/.test(path)) {
+        if (path === "/shell" || /^\/shell\/chats\/[A-Za-z0-9-]+$/.test(path) || sharedChatPath.test(path)) {
           return serveStatic(response, "index.html", "text/html");
         }
         const asset = path.match(/^\/shell\/(assets\/[\w-]+\.(js|css|svg))$/);
@@ -142,6 +144,64 @@ export function createShell(
       const auth = authenticate(request, oidc);
       if (!auth) return response.writeHead(401).end();
       const { session, user } = auth;
+
+      const shareMatch = path.match(/^\/shell\/api\/chats\/([A-Za-z0-9-]+)\/share$/);
+      if (shareMatch?.[1]) {
+        const chatId = shareMatch[1];
+        const unavailable = {
+          not_found: [404, "Chat no disponible."],
+          private: [409, "Los chats con datos de fuentes no se pueden compartir."],
+          empty: [409, "Aún no hay mensajes para compartir."],
+          streaming: [409, "Espera a que termine la respuesta para compartir."],
+          changed: [409, "El chat cambió. Revisa la vista previa antes de compartir."],
+          recipient_unavailable: [404, "Destinatario no disponible."],
+        } as const;
+        if (request.method === "GET") {
+          const result = shares.preview(user, chatId);
+          if (result.status === "ready") {
+            return sendJson(response, 200, { snapshot: result.snapshot, version: result.version });
+          }
+          const [status, error] = unavailable[result.status];
+          return sendJson(response, status, { error });
+        }
+        if (request.method === "POST") {
+          const body = await readJsonObject(request);
+          if (typeof body === "number") return response.writeHead(body).end();
+          if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+          const { email, version } = body;
+          if (
+            Object.keys(body).length !== 2 ||
+            typeof email !== "string" ||
+            !email ||
+            email.length > 254 ||
+            !email.isWellFormed() ||
+            /\s|\p{Cc}/u.test(email) ||
+            typeof version !== "string" ||
+            !/^[0-9a-f]{64}$/u.test(version)
+          ) {
+            return response.writeHead(400).end();
+          }
+          const result = shares.issue(user, chatId, email, version);
+          if (result.status === "issued") return sendJson(response, 201, { id: result.id });
+          const [status, error] = unavailable[result.status];
+          return sendJson(response, status, { error });
+        }
+        return response.writeHead(405).end();
+      }
+
+      if (request.method === "GET" && path === "/shell/api/share-grants") {
+        return sendJson(response, 200, { grants: shares.list(user) });
+      }
+
+      const sharedId = path.match(/^\/shell\/api\/shared-chats\/([0-9a-f-]{36})$/u)?.[1];
+      if (sharedId) {
+        if (request.method === "GET") {
+          const snapshot = shares.read(user, sharedId);
+          if (snapshot) return sendJson(response, 200, snapshot);
+        }
+        if (request.method === "DELETE" && shares.revoke(user, sharedId)) return response.writeHead(204).end();
+        return response.writeHead(404).end();
+      }
 
       if (request.method === "GET" && path === "/shell/api/workspaces") {
         return sendJson(response, 200, { workspaces: chats.listWorkspaces(user) });

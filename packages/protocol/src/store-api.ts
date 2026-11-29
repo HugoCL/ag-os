@@ -48,7 +48,9 @@ export type AuditKind =
   | "app.unpublish"
   | "app_session.create"
   | "app_session.end"
-  | "app_access.refused";
+  | "app_access.refused"
+  | "chat_share.create"
+  | "chat_share.revoke";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;
