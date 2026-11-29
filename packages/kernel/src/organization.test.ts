@@ -26,9 +26,18 @@ type Api = ReturnType<typeof newWebSocketRpcSession<OrganizationApi>>;
 
 const driver: RuntimeDriver = {
   runtime: "container",
-  async spawn(spec) {
+  async spawn(spec, calls) {
     const { promise, resolve } = Promise.withResolvers<"stopped">();
-    return { exited: promise, invoke: async () => spec.bindings.length, stop: async () => resolve("stopped") };
+    return {
+      exited: promise,
+      async invoke(method, args) {
+        if (method === "bindings") return spec.bindings.length;
+        const result = await calls.call("NOTES", method, args);
+        if (result.status === "error") throw new Error(result.message);
+        return result.status === "pending" ? { pending: result.actionId } : result.value;
+      },
+      stop: async () => resolve("stopped"),
+    };
   },
   async shutdown() {},
 };
@@ -320,6 +329,84 @@ async function workspace(api: Api, label: string) {
   const token = await api.createApiToken(label, 60);
   return { place, bundle, app, resource, grant, process, token };
 }
+
+test("CLI actions allow the workspace owner and org admin, but not another member", { timeout: 25_000 }, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const owner = await app.rpc({ cookie: await app.signIn("owner@example.test") });
+  const admin = await app.rpc({ cookie: await app.signIn(adminEmail) });
+  const other = await app.rpc({ cookie: await app.signIn("other@example.test") });
+  const cliFor = async (api: Api) => {
+    const { token } = await api.createApiToken("CLI", 60);
+    return async (...args: string[]) => {
+      const { stdout } = await exec(
+        process.execPath,
+        [new URL("../../cli/src/agos.ts", import.meta.url).pathname, ...args],
+        {
+          env: { ...process.env, AGOS_URL: app.origin, AGOS_API_TOKEN: token, AGOS_DEV_OIDC_HTTP: "1" },
+        },
+      );
+      return JSON.parse(stdout);
+    };
+  };
+  const [ownerCli, adminCli, otherCli] = await Promise.all([cliFor(owner), cliFor(admin), cliFor(other)]);
+  const place = await owner.createWorkspace("Taller");
+  const bundle = await owner.uploadBundle("main.js", [
+    {
+      path: "main.js",
+      bytes: new TextEncoder().encode(
+        "export default class App { constructor(env) { this.env = env; } put(...args) { return this.env.NOTES.put(...args); } get(...args) { return this.env.NOTES.get(...args); } }",
+      ),
+    },
+  ]);
+  const notes = await owner.createApp("Notas", place.id, bundle.id, "container");
+  const resource = await owner.createResource(place.id, "kv");
+  const grant = await ownerCli("grant", "create", notes.id, resource.id, "NOTES", "get,put", "manual");
+  assert.equal(grant.approval, "manual");
+  const guest = await owner.startApp(notes.id);
+  assert.deepEqual(await ownerCli("action", "list", place.id), []);
+  const propose = async (key: string) => {
+    const result = await owner.invoke(guest.id, "put", [key, 1]);
+    assert.ok(result && typeof result === "object" && "pending" in result && typeof result.pending === "string");
+    return result.pending;
+  };
+  const id = await propose("approved");
+  const denied = await propose("denied");
+  assert.equal(await owner.invoke(guest.id, "get", ["approved"]), null);
+  const listed = await ownerCli("action", "list", place.id);
+  assert.deepEqual(listed[0], { id, grantId: grant.id, method: "put", args: ["approved", 1], state: "proposed" });
+  assert.deepEqual(await adminCli("action", "list", place.id), listed);
+  assert.deepEqual(await otherCli("action", "list"), []);
+  await assert.rejects(otherCli("action", "list", place.id), /Workspace no disponible/);
+  await assert.rejects(otherCli("action", "approve", id), /Acción no disponible/);
+  await assert.rejects(otherCli("action", "deny", denied), /Acción no disponible/);
+  const approvals = await Promise.all([adminCli("action", "approve", id), ownerCli("action", "approve", id)]);
+  assert.ok(approvals.every(({ state }) => state === "applied" || state === "applying"));
+  assert.equal((await ownerCli("action", "deny", denied)).state, "denied");
+  const adminDenied = await propose("admin-denied");
+  assert.equal((await adminCli("action", "deny", adminDenied)).state, "denied");
+  const ownerApproved = await propose("owner-approved");
+  assert.equal((await ownerCli("action", "approve", ownerApproved)).state, "applied");
+  assert.equal(await owner.invoke(guest.id, "get", ["approved"]), 1);
+  assert.equal(await owner.invoke(guest.id, "get", ["denied"]), null);
+  const events = (await admin.listAudit()).filter(
+    ({ kind, subjectId }) => kind === "action.transition" && subjectId === id,
+  );
+  assert.deepEqual(
+    events.map(({ actorId, detail }) => {
+      assert.ok(detail && typeof detail === "object" && "to" in detail);
+      return [actorId, detail.to];
+    }),
+    [
+      ["kernel", "proposed"],
+      [events[1]?.actorId, "approved"],
+      ["kernel", "applying"],
+      ["kernel", "applied"],
+    ],
+  );
+  assert.ok([(await admin.whoAmI()).id, (await owner.whoAmI()).id].some((actor) => actor === events[1]?.actorId));
+});
 
 test("members are scoped to their own IDs in every workspace, bundle, app, resource, grant and process call", {
   timeout: 90_000,

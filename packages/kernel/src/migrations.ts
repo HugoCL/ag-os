@@ -180,6 +180,23 @@ const migrations = [
     ALTER TABLE audit_event ADD COLUMN actor_id TEXT;
     CREATE UNIQUE INDEX audit_refused_attempt ON audit_event (org_id, subject_id, actor_id) WHERE kind = 'auth.refused';
   `,
+  `
+    ALTER TABLE capability_grant ADD COLUMN approval TEXT NOT NULL DEFAULT 'auto' CHECK (approval IN ('auto', 'manual'));
+    CREATE TABLE action (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      grant_id TEXT NOT NULL,
+      process_id TEXT NOT NULL,
+      method TEXT NOT NULL,
+      args TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('proposed', 'approved', 'denied', 'applying', 'applied', 'failed', 'unknown')),
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, grant_id) REFERENCES capability_grant(org_id, id),
+      FOREIGN KEY (org_id, process_id) REFERENCES process(org_id, id)
+    ) STRICT;
+    CREATE INDEX action_by_grant_state ON action (org_id, grant_id, state);
+    CREATE INDEX action_recovery ON action (state) WHERE state IN ('approved', 'applying');
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

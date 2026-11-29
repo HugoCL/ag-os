@@ -236,7 +236,7 @@ Sign-in is OpenID Connect with the authorization code flow and PKCE. The issuer,
 
 A web page that a person visits can try to reach the API from the browser of that person. The API therefore accepts a cookie session only from an origin on its allow list, on the WebSocket upgrade and on every route that changes state. The local owner mode for development listens on the loopback address and needs a random token from a file that only the user of the kernel can read.
 
-Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object exposes org audit, not access to members' workspaces. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md).
+Each RPC call resolves its user again so an open socket does not prolong a revoked or expired credential. Workspace ownership scopes apps, resources, grants, and processes. Bundle bytes are deduplicated within the org, but a bundle ID is usable only by a user who uploaded those bytes. The admin object exposes org audit. An org admin can list and decide actions in members' workspaces; this does not grant access to other workspace operations. See [ADR 0011](adr/0011-oidc-sessions-and-workspace-ownership.md).
 
 ## Audit and observations
 

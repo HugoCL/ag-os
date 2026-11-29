@@ -106,6 +106,73 @@ test("dispatch refuses every call it cannot trace to a live grant on a running p
   assert.deepEqual(calls.at(-1)?.detail, { binding: "NOTES", method: "get", status: "error", code: "process_stopped" });
 });
 
+test("a manual grant holds valid writes but not reads", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  const grant = store.createGrant(org, notes.id, resource.id, "NOTES", ["get", "put"], "manual");
+  const { process } = store.startProcess(org, notes.id);
+  assert.equal(grant.approval, "manual");
+  assert.deepEqual(store.listActions(org), []);
+  assert.deepEqual(pick(await store.dispatch(org, process.id, "NOTES", "put", [])), error("invalid_arguments"));
+  const pending = await store.dispatch(org, process.id, "NOTES", "put", ["a", 1]);
+  assert.equal(pending.status, "pending");
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"]), { status: "done", value: null });
+  assert.deepEqual(store.listActions(org), [
+    { id: pending.actionId, grantId: grant.id, method: "put", args: ["a", 1], state: "proposed" },
+  ]);
+});
+
+test("the proposed limit frees slots after a decision, and revocation denies pending actions", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  assert.throws(() => store.createGrant(org, notes.id, resource.id, "NOTES", ["put"], "invalid"), {
+    message: "Aprobación no válida.",
+  });
+  const grant = store.createGrant(org, notes.id, resource.id, "NOTES", ["put"], "manual");
+  const { process } = store.startProcess(org, notes.id);
+  const propose = () => store.dispatch(org, process.id, "NOTES", "put", ["key", 1]);
+  for (let i = 0; i < 100; i++) assert.equal((await propose()).status, "pending");
+  assert.deepEqual(pick(await propose()), error("action_limit"));
+  const [action] = store.listActions(org);
+  assert.ok(action);
+  await assert.rejects(store.decideAction(org, action.id, "retry"), /Transición/);
+  await assert.rejects(store.decideAction(org, action.id, "drop"), /Transición/);
+  assert.equal((await store.decideAction(org, action.id, "deny")).state, "denied");
+  assert.equal((await propose()).status, "pending");
+  assert.equal(store.revokeGrant(org, grant.id).approval, "manual");
+  assert.deepEqual(
+    store.listActions(org).map(({ state }) => state),
+    Array(101).fill("denied"),
+  );
+  await assert.rejects(store.decideAction(org, action.id, "approve"), /Transición/);
+});
+
+test("a failed resource operation becomes failed without an automatic retry", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "NOTES", ["put"], "manual");
+  const { process } = store.startProcess(org, notes.id);
+  const pending = await store.dispatch(org, process.id, "NOTES", "put", ["key", "a".repeat(KV_MAX_VALUE_BYTES)]);
+  assert.equal(pending.status, "pending");
+  assert.equal((await store.decideAction(org, pending.actionId, "approve")).state, "failed");
+  assert.equal((await store.decideAction(org, pending.actionId, "approve")).state, "failed");
+  assert.deepEqual(
+    store
+      .listAudit(org)
+      .filter(({ subjectId, kind }) => subjectId === pending.actionId && kind === "action.transition")
+      .map(({ detail }) => detail),
+    [
+      { from: null, to: "proposed", reason: "call" },
+      { from: "proposed", to: "approved", reason: "approve" },
+      { from: "approved", to: "applying", reason: "start" },
+      { from: "applying", to: "failed", reason: "limit_exceeded" },
+    ],
+  );
+});
+
 test("guest-visible errors are a code and a short message, never a host path or a stack", async (t) => {
   const { store, org, workspace, app, path } = fixture(t);
   const notes = app();

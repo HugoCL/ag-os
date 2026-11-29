@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { type TestContext, test } from "node:test";
+import { promisify } from "node:util";
+import { startLocalOwner } from "./server.ts";
+import { Store } from "./store.ts";
+
+const exec = promisify(execFile);
+const increment = "UPDATE counter SET n = n + 1";
+
+async function fixture(t: TestContext, type: "kv" | "sqlite") {
+  const dir = mkdtempSync(join(homedir(), ".agos-action-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "control.sqlite");
+  const store = new Store(path);
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const app = store.createApp(org, "Contador", workspace.id, bundle.id, "container");
+  const resource = store.createResource(org, workspace.id, type);
+  const guest = store.startProcess(org, app.id).process;
+  const write = type === "kv" ? "put" : "exec";
+  let countPath = path;
+  if (type === "kv") {
+    using db = new DatabaseSync(path);
+    db.exec(`
+      CREATE TABLE counter (n INTEGER) STRICT;
+      INSERT INTO counter VALUES (0);
+      CREATE TRIGGER count_insert AFTER INSERT ON kv_entry BEGIN UPDATE counter SET n = n + 1; END;
+      CREATE TRIGGER count_update AFTER UPDATE ON kv_entry BEGIN UPDATE counter SET n = n + 1; END;
+    `);
+  } else {
+    store.createGrant(org, app.id, resource.id, "SETUP", ["exec"]);
+    for (const sql of ["CREATE TABLE counter (n INTEGER) STRICT", "INSERT INTO counter VALUES (0)"]) {
+      assert.equal((await store.dispatch(org, guest.id, "SETUP", "exec", [sql])).status, "done");
+    }
+    countPath = join(dir, "app-state", `${org}-${app.id}.sqlite`);
+  }
+  const count = () => {
+    using db = new DatabaseSync(countPath, { readOnly: true });
+    return db.prepare("SELECT n FROM counter").get()?.n;
+  };
+  const grant = store.createGrant(org, app.id, resource.id, "WRITE", [write], "manual");
+  const pending = await store.dispatch(org, guest.id, "WRITE", write, type === "kv" ? ["key", 1] : [increment]);
+  assert.equal(pending.status, "pending");
+  return { dir, path, store, org, id: pending.actionId, count, grant };
+}
+
+type CrashPoint = "approved" | "applying" | "effect";
+
+function crashDuringApproval(path: string, org: string, id: string, type: string, point: CrashPoint) {
+  const source = `
+    import assert from "node:assert/strict";
+    import { DatabaseSync } from "node:sqlite";
+    import { SqlPool } from ${JSON.stringify(new URL("./sqlite.ts", import.meta.url).href)};
+    import { Store } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
+    const [path, org, id, type, point] = process.argv.slice(1);
+    const store = new Store(path);
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = exec.call(this, sql);
+      if (sql !== "COMMIT") return result;
+      const state = this.prepare("SELECT state FROM action WHERE id = ?").get(id).state;
+      const kvEffect = type === "kv" && point === "effect" &&
+        state === "applying" && this.prepare("SELECT n FROM counter").get().n === 1;
+      if (state === point || kvEffect) {
+        if (point === "applying") assert.equal(this.prepare("PRAGMA synchronous").get().synchronous, 2);
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+    const run = SqlPool.prototype.run;
+    SqlPool.prototype.run = async function (request) {
+      const result = await run.call(this, request);
+      if (point === "effect") {
+        assert.equal(result.status, "done");
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+    await store.decideAction(org, id, "approve");
+    throw new Error("Missed crash point");
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", source, path, org, id, type, point], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(result.signal, "SIGKILL", result.stderr || result.error?.message);
+}
+
+async function restart(t: TestContext, dir: string) {
+  const kernel = await startLocalOwner({ dir, port: 0, devLocalOwner: true });
+  t.after(() => kernel.close());
+  const env: NodeJS.ProcessEnv = { ...process.env, AGOS_STATE_DIR: dir, AGOS_PORT: String(kernel.address.port) };
+  delete env.AGOS_URL;
+  delete env.AGOS_API_TOKEN;
+  return async (...args: string[]) => {
+    const { stdout, stderr } = await exec(
+      process.execPath,
+      [new URL("../../cli/src/agos.ts", import.meta.url).pathname, "action", ...args],
+      { env },
+    );
+    return { value: JSON.parse(stdout), stderr };
+  };
+}
+
+for (const type of ["kv", "sqlite"] as const) {
+  for (const point of ["approved", "applying", "effect"] as const) {
+    test(`${type}: recovery after killing the kernel at ${point}`, { timeout: 20_000 }, async (t) => {
+      const { dir, path, store, org, id, count } = await fixture(t, type);
+      assert.equal(count(), 0);
+      await store.close();
+      crashDuringApproval(path, org, id, type, point);
+      assert.equal(count(), point === "effect" ? 1 : 0);
+      const cli = await restart(t, dir);
+      const {
+        value: [action],
+      } = await cli("list");
+      assert.equal(action.id, id);
+      assert.equal(action.state, point === "approved" ? "applied" : "unknown");
+      assert.equal(count(), point === "applying" ? 0 : 1);
+      if (point === "applying") {
+        const { value } = await cli("drop", id);
+        assert.equal(value.state, "denied");
+        assert.equal(count(), 0);
+      }
+      if (point === "effect") {
+        await assert.rejects(cli("approve", id), /Transición/);
+        const { value, stderr } = await cli("retry", id);
+        assert.equal(value.state, "applied");
+        assert.match(stderr, /La primera ejecución puede haber surtido efecto/);
+        assert.equal(count(), 2);
+        using db = new DatabaseSync(path, { readOnly: true });
+        const transition = db
+          .prepare(`SELECT actor_id, detail FROM audit_event
+          WHERE org_id = ? AND subject_id = ? AND kind = 'action.transition'
+          AND json_extract(detail, '$.reason') = 'retry'`)
+          .get(org, id);
+        assert.equal(transition?.actor_id, "local-owner");
+        assert.deepEqual(JSON.parse(transition?.detail as string), {
+          from: "unknown",
+          to: "approved",
+          reason: "retry",
+        });
+      }
+    });
+  }
+
+  test(`${type}: recovery denies an approved action if its grant was revoked before the effect`, async (t) => {
+    const { dir, path, store, org, id, grant, count } = await fixture(t, type);
+    await store.close();
+    crashDuringApproval(path, org, id, type, "approved");
+    const beforeRestart = new Store(path);
+    try {
+      assert.equal(beforeRestart.listActions(org)[0]?.state, "approved");
+      beforeRestart.revokeGrant(org, grant.id);
+    } finally {
+      await beforeRestart.close();
+    }
+    const cli = await restart(t, dir);
+    assert.equal((await cli("list")).value[0]?.state, "denied");
+    assert.equal(count(), 0);
+  });
+}
+
+test("concurrent SQLite approvals start one effect", async (t) => {
+  const { store, org, id, count } = await fixture(t, "sqlite");
+  t.after(() => store.close());
+  const verdicts = await Promise.all([store.decideAction(org, id, "approve"), store.decideAction(org, id, "approve")]);
+  assert.deepEqual(
+    verdicts.map(({ state }) => state),
+    ["applied", "applying"],
+  );
+  assert.equal(count(), 1);
+  assert.equal((await store.decideAction(org, id, "approve")).state, "applied");
+  assert.equal(count(), 1);
+});

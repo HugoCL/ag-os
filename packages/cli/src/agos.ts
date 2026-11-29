@@ -39,8 +39,13 @@ const usage = `Uso:
   agos app invoke <process-id> <método> [argumentos JSON]
   agos app stop <process-id>
   agos resource create <workspace-id> <kv|sqlite>
-  agos grant create <app-id> <resource-id> <binding> <método,método...>
+  agos grant create <app-id> <resource-id> <binding> <método,método...> [auto|manual]
   agos grant revoke <grant-id>
+  agos action list [workspace-id]
+  agos action approve <action-id>
+  agos action deny <action-id>
+  agos action retry <action-id>
+  agos action drop <action-id>
   agos token list
   agos token revoke <token-id>
   agos identity show
@@ -76,7 +81,7 @@ type Api = StoreApi & ProcessApi & IdentityApi;
 type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<Api>>) => PromiseLike<unknown>;
 
 function command([group, action, ...args]: string[]): Invoke {
-  const [first, second, third, fourth] = args;
+  const [first, second, third, fourth, fifth] = args;
   switch (`${group} ${action}`) {
     case "workspace create":
       if (first !== undefined && args.length === 1) return (api) => api.createWorkspace(first);
@@ -127,14 +132,32 @@ function command([group, action, ...args]: string[]): Invoke {
         second !== undefined &&
         third !== undefined &&
         fourth !== undefined &&
-        args.length === 4
+        args.length <= 5 &&
+        (fifth === undefined || fifth === "auto" || fifth === "manual")
       ) {
         const methods = fourth.split(",");
-        return (api) => api.createGrant(first, second, third, methods);
+        return (api) => api.createGrant(first, second, third, methods, fifth ?? "auto");
       }
       break;
     case "grant revoke":
       if (first !== undefined && args.length === 1) return (api) => api.revokeGrant(first);
+      break;
+    case "action list":
+      if (args.length === 0) return (api) => api.listActions();
+      if (args.length === 1) return (api) => api.listActions(first);
+      break;
+    case "action approve":
+    case "action deny":
+    case "action retry":
+    case "action drop":
+      if (first !== undefined && args.length === 1) {
+        if (action !== "approve" && action !== "deny" && action !== "retry" && action !== "drop") break;
+        return (api) => {
+          if (action === "retry")
+            console.error("La primera ejecución puede haber surtido efecto. El reintento puede repetirlo.");
+          return api.decideAction(first, action);
+        };
+      }
       break;
     case "audit list":
       if (args.length === 0) return (api) => api.listAudit();

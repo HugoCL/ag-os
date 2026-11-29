@@ -89,11 +89,17 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   createResource(workspaceId: unknown, type: unknown) {
     return this.#store.createResource(this.#scope(), workspaceId, type);
   }
-  createGrant(appId: unknown, resourceId: unknown, binding: unknown, methods: unknown) {
-    return this.#store.createGrant(this.#scope(), appId, resourceId, binding, methods);
+  createGrant(appId: unknown, resourceId: unknown, binding: unknown, methods: unknown, approval?: unknown) {
+    return this.#store.createGrant(this.#scope(), appId, resourceId, binding, methods, approval);
   }
   revokeGrant(grantId: unknown) {
     return this.#store.revokeGrant(this.#scope(), grantId);
+  }
+  listActions(workspaceId?: unknown) {
+    return this.#store.listActions(this.#scope(), workspaceId);
+  }
+  decideAction(id: unknown, decision: unknown) {
+    return this.#store.decideAction(this.#scope(), id, decision);
   }
   startApp(appId: unknown) {
     return this.#kernel.startApp(this.#scope(), appId);
@@ -179,6 +185,7 @@ function createControl(options: ServerOptions) {
     }
   }
   async function listen() {
+    await store.recoverActions();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(options.port, LOCAL_HOST, () => {
