@@ -1,0 +1,4 @@
+The Message and MessageContent components are adapted from Vercel AI Elements.
+Copyright 2023 Vercel, Inc. Licensed under the Apache License, Version 2.0.
+The original Tailwind classes are replaced by Shell semantic styles.
+https://github.com/vercel/ai-elements/blob/main/packages/elements/src/message.tsx

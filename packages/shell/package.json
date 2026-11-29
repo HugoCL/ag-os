@@ -1,0 +1,23 @@
+{
+  "name": "@ag-os/shell",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ai-sdk/react": "4.0.188",
+    "ai": "7.0.183",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "zod": "4.1.13"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.2",
+    "@types/react-dom": "19.2.3",
+    "vite": "8.3.0"
+  }
+}

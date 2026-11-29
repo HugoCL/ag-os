@@ -83,7 +83,12 @@ function readCookie(request: IncomingMessage, name: string) {
   if (matches?.length === 1) return matches[0]?.slice(name.length + 1);
 }
 
-export async function createOidc(config: Config, store: IdentityStore, org: OrgId) {
+export async function createOidc(
+  config: Config,
+  store: IdentityStore,
+  org: OrgId,
+  onLogout: (session: string) => void,
+) {
   const secure = config.redirect.protocol === "https:";
   const sessionName = secure ? "__Host-agos_session" : "agos_session";
   const attemptName = secure ? "__Host-agos_oidc" : "agos_oidc";
@@ -136,14 +141,14 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
         contentEncryptionAlgorithms: [ATTEMPT_HEADER.enc],
         requiredClaims: ["exp", "jti"],
       });
-      const { jti, state, nonce, verifier } = payload;
+      const { jti, state, nonce, verifier, shell } = payload;
       if (
         typeof jti === "string" &&
         typeof state === "string" &&
         typeof nonce === "string" &&
         typeof verifier === "string"
       ) {
-        return { id: jti, state, nonce, verifier };
+        return { id: jti, state, nonce, verifier, shell: shell === true };
       }
     } catch {
       return;
@@ -157,6 +162,11 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
   const issuer = client.serverMetadata().issuer;
   store.reconcileAdminSeeds(org, issuer, config.admins);
   const authenticate = ({ kind, value }: Credential) => store.authenticate(org, issuer, kind, value);
+  const sessionActive = (value: string) => authenticate({ kind: "session", value }) !== undefined;
+  function browserSession(request: IncomingMessage) {
+    const value = session(request);
+    return value && sessionActive(value) ? value : undefined;
+  }
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("Cache-Control", "no-store");
@@ -165,7 +175,7 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
     const url = new URL(request.url, config.redirect);
     if (request.headers.origin !== undefined && !originAllowed(request)) return response.writeHead(403).end();
 
-    if (request.method === "GET" && url.pathname === "/auth/login") {
+    if (request.method === "GET" && (url.pathname === "/auth/login" || url.pathname === "/auth/shell/login")) {
       const attempt = {
         state: oidc.randomState(),
         nonce: oidc.randomNonce(),
@@ -180,7 +190,7 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
         code_challenge_method: "S256",
         code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
       });
-      const browser = await new EncryptJWT(attempt)
+      const browser = await new EncryptJWT({ ...attempt, shell: url.pathname === "/auth/shell/login" })
         .setProtectedHeader(ATTEMPT_HEADER)
         .setJti(randomUUID())
         .setExpirationTime(`${ATTEMPT_TTL}s`)
@@ -221,10 +231,12 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
       }
       const role = config.admins.has(email.toLowerCase()) ? "admin" : "member";
       const token = store.signIn(org, claims.iss, claims.sub, email, role, Date.now() + config.sessionTtl * 1000);
+      const cookies = [cookie(attemptName, "", 0), cookie(sessionName, token, config.sessionTtl)];
+      if (attempt.shell) return response.writeHead(303, { location: "/shell", "set-cookie": cookies }).end();
       return response
         .writeHead(200, {
           "content-type": "text/plain; charset=utf-8",
-          "set-cookie": [cookie(attemptName, "", 0), cookie(sessionName, token, config.sessionTtl)],
+          "set-cookie": cookies,
         })
         .end("Sesión iniciada.");
     }
@@ -239,6 +251,7 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
       const user = value && authenticate({ kind: "session", value });
       if (!user) return response.writeHead(401).end();
       store.signOut(user, value);
+      onLogout(value);
       return response.writeHead(204, { "set-cookie": cookie(sessionName, "", 0) }).end();
     }
 
@@ -252,5 +265,5 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
     return token ? { kind: "api_token", value: token } : 401;
   }
 
-  return { authenticate, handle, upgrade };
+  return { authenticate, browserSession, handle, originAllowed, sessionActive, upgrade };
 }

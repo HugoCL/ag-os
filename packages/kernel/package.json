@@ -9,6 +9,7 @@
     "start": "node src/main.ts"
   },
   "dependencies": {
+    "@ag-os/agent": "workspace:*",
     "@ag-os/driver-container": "workspace:*",
     "@ag-os/driver-isolate": "workspace:*",
     "@ag-os/protocol": "workspace:*",
