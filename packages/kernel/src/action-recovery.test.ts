@@ -201,6 +201,28 @@ test("concurrent SQLite approvals start one effect", async (t) => {
   assert.equal(count(), 1);
 });
 
+for (const pathToApply of ["approve", "recovery", "retry"] as const) {
+  test(`a disabled resource type blocks a manual write on ${pathToApply}`, async (t) => {
+    const { path, store, org, id, count } = await fixture(t, "kv");
+    if (pathToApply !== "approve") {
+      await store.close();
+      crashDuringApproval(path, org, id, "kv", pathToApply === "recovery" ? "approved" : "applying");
+    }
+    const active = pathToApply === "approve" ? store : new Store(path);
+    t.after(() => active.close());
+    active.setResourceType(org, "kv", false);
+    if (pathToApply !== "approve") await active.recoverActions();
+    if (pathToApply !== "recovery") await active.decideAction(org, id, pathToApply);
+
+    assert.equal(active.listActions(org)[0]?.state, "denied");
+    assert.equal(count(), 0);
+    assert.deepEqual(active.listObservations(org), []);
+    const audit = active.listAudit(org);
+    assert.deepEqual(audit.at(-1)?.detail, { from: "approved", to: "denied", reason: "resource_disabled" });
+    assert.deepEqual(active.verifyAudit(org), { verified: audit.length });
+  });
+}
+
 test("KV approval rolls back the effect when its outcome cannot commit", async (t) => {
   const { path, store, org, id, count } = await fixture(t, "kv");
   t.after(() => store.close());

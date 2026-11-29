@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createContainerDriver } from "@ag-os/driver-container";
 import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
 import { identityConfig } from "./oidc.ts";
+import { policyBounds } from "./policy.ts";
 import { startLocalOwner, startOrganization } from "./server.ts";
 
 try {
@@ -12,6 +13,7 @@ try {
   const config = localOwnerConfig();
   const options = {
     ...config,
+    storeOptions: { bounds: policyBounds() },
     drivers: {
       container: () => {
         const workDir = join(config.dir, "runtime");

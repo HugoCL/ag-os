@@ -192,6 +192,32 @@ const migrations = [
     ) STRICT;
   `,
   `
+    INSERT OR IGNORE INTO workspace_bundle (org_id, workspace_id, bundle_id)
+      SELECT org_id, workspace_id, bundle_id FROM app;
+    CREATE TABLE org_policy (
+      org_id TEXT NOT NULL REFERENCES org(org_id),
+      key TEXT NOT NULL,
+      value REAL NOT NULL,
+      PRIMARY KEY (org_id, key)
+    ) STRICT;
+    ALTER TABLE user ADD COLUMN role_managed INTEGER NOT NULL DEFAULT 0 CHECK (role_managed IN (0, 1));
+    CREATE INDEX app_in_workspace ON app (org_id, workspace_id, bundle_id);
+    CREATE INDEX running_process_by_app ON process (org_id, app_id) WHERE state = 'running';
+    CREATE TABLE audit_anchor (
+      org_id TEXT PRIMARY KEY NOT NULL REFERENCES org(org_id),
+      sequence INTEGER NOT NULL,
+      hash TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE observation (
+      org_id TEXT NOT NULL REFERENCES org(org_id),
+      sequence INTEGER NOT NULL,
+      process_id TEXT NOT NULL,
+      grant_id TEXT NOT NULL,
+      resource_id TEXT NOT NULL,
+      PRIMARY KEY (org_id, sequence)
+    ) STRICT;
+  `,
+  `
     ALTER TABLE capability_grant ADD COLUMN approval TEXT NOT NULL DEFAULT 'auto' CHECK (approval IN ('auto', 'manual'));
     CREATE TABLE action (
       org_id TEXT NOT NULL,

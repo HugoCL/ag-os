@@ -41,3 +41,5 @@ node -e 'const assert = require("node:assert/strict"); const [listed, id, grantI
 test "$(field "$(agos action approve "$action")" state)" = applied
 test "$(agos app invoke "$guest" getNote '["saludo"]')" = '"hola con aprobación"'
 agos app stop "$guest" >/dev/null
+verified=$(agos audit verify)
+node -e 'const { verified } = JSON.parse(process.argv[1]); if (!Number.isSafeInteger(verified) || verified < 1) process.exit(1);' "$verified"

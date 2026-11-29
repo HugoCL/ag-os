@@ -8,7 +8,7 @@ import type {
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { DEFAULT_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter } from "./limits.ts";
 import type { Store } from "./store.ts";
@@ -27,7 +27,7 @@ type Running = { scope: Scope; info: ProcessInfo; handle: ProcessHandle };
 export class Kernel {
   #store: Store;
   #drivers: Partial<Record<Runtime, () => RuntimeDriver>>;
-  #limits: ProcessLimits;
+  #limits: Partial<ProcessLimits>;
   #clock: (() => number) | undefined;
   #started = new Map<Runtime, RuntimeDriver>();
   #running = new Map<ProcessId, Running>();
@@ -35,7 +35,7 @@ export class Kernel {
   constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>, options: KernelOptions = {}) {
     this.#store = store;
     this.#drivers = drivers;
-    this.#limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.#limits = options.limits ?? {};
     this.#clock = options.clock;
     this.#store.reconcileRunningProcesses();
   }
@@ -53,9 +53,12 @@ export class Kernel {
 
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
-    const { process, runtime, bundle, bindings } = this.#store.startProcess(scope, appId);
+    const { process, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
+    for (const key of Object.keys(limits) as (keyof ProcessLimits)[]) {
+      limits[key] = Math.min(limits[key], this.#limits[key] ?? limits[key]);
+    }
     const clock = this.#clock ?? (() => performance.now());
-    const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, clock);
+    const limiter = new CallLimiter(limits.maxConcurrentCalls, limits.maxCallsPerSecond, clock);
     const lastRefusalAudit = new Map<string, number>();
     const calls: GuestCalls = {
       call: async (binding, method, args) => {
@@ -80,7 +83,7 @@ export class Kernel {
     let handle: ProcessHandle;
     try {
       handle = await this.#driver(runtime).spawn(
-        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: this.#limits },
+        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits },
         calls,
       );
     } catch (error) {

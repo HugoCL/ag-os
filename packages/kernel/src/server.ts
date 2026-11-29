@@ -4,7 +4,7 @@ import { createServer, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AdminApi, Identity, IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import type { AdminApi, Identity, IdentityApi, OrgId, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
@@ -22,7 +22,7 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
-import type { Scope } from "./identity-store.ts";
+import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
 import { Store, type StoreOptions } from "./store.ts";
@@ -46,15 +46,37 @@ function lockState(dir: string): DatabaseSync {
 }
 
 class AdminTarget extends RpcTarget implements AdminApi {
-  #audit: AdminApi["listAudit"];
+  #store: Store;
+  #scope: () => Scope;
 
-  constructor(audit: AdminApi["listAudit"]) {
+  constructor(store: Store, scope: () => Scope) {
     super();
-    this.#audit = audit;
+    this.#store = store;
+    this.#scope = scope;
   }
 
-  listAudit() {
-    return this.#audit();
+  listAudit(filter?: unknown) {
+    return this.#store.listAudit(scopeOf(this.#scope()).org, filter);
+  }
+  setResourceType(type: unknown, enabled: unknown) {
+    return this.#store.setResourceType(this.#scope(), type, enabled);
+  }
+  setLimit(name: unknown, value: unknown) {
+    return this.#store.setLimit(this.#scope(), name, value);
+  }
+  setRetention(days: unknown) {
+    return this.#store.setRetention(this.#scope(), days);
+  }
+  listUsers() {
+    return this.#store.identity.listUsers(scopeOf(this.#scope()).org);
+  }
+  setRole(id: unknown, role: unknown) {
+    const scope = this.#scope();
+    if (typeof scope === "string") throw new StoreInputError("El modo local no usa una identidad OIDC.");
+    return this.#store.identity.setRole(scope, id, role);
+  }
+  pruneAudit() {
+    return this.#store.pruneAudit(this.#scope());
   }
 }
 
@@ -111,11 +133,24 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   stopProcess(processId: unknown) {
     return this.#kernel.stopProcess(this.#scope(), processId);
   }
-  listAudit() {
+  #adminScope(): Scope {
     const scope = this.#scope();
-    if (typeof scope === "string") return this.#store.listAudit(scope);
-    if (scope.role !== "admin") throw new StoreInputError("La auditoría no está disponible.");
-    return this.#store.listAudit(scope.orgId);
+    if (typeof scope !== "string" && scope.role !== "admin") {
+      throw new StoreInputError("La auditoría no está disponible.");
+    }
+    return scope;
+  }
+  listAudit(filter?: unknown) {
+    return this.#store.listAudit(scopeOf(this.#adminScope()).org, filter);
+  }
+  auditCheckpoint() {
+    return this.#store.auditCheckpoint(scopeOf(this.#adminScope()).org);
+  }
+  verifyAudit(checkpoint?: unknown) {
+    return this.#store.verifyAudit(scopeOf(this.#adminScope()).org, checkpoint);
+  }
+  listObservations(page?: unknown) {
+    return this.#store.listObservations(scopeOf(this.#adminScope()).org, page);
   }
   #identity(): Identity {
     const scope = this.#scope();
@@ -127,7 +162,9 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   }
   admin() {
     const scope = this.#scope();
-    return typeof scope !== "string" && scope.role === "admin" ? new AdminTarget(() => this.listAudit()) : null;
+    return typeof scope === "string" || scope.role === "admin"
+      ? new AdminTarget(this.#store, () => this.#adminScope())
+      : null;
   }
   createApiToken(name: unknown, lifetimeSeconds: unknown) {
     if (this.#kind !== "session") throw new StoreInputError("Se requiere una sesión del navegador.");
@@ -167,7 +204,21 @@ function createControl(options: ServerOptions) {
   const kernel = new Kernel(store, options.drivers ?? {}, options.kernelOptions);
   const server = createServer();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+  let retention: NodeJS.Timeout | undefined;
+  function maintain(org: OrgId) {
+    const prune = () => {
+      try {
+        store.pruneAudit(org);
+      } catch (error) {
+        const detail = error instanceof StoreInputError ? ` ${error.message}` : "";
+        console.error(`No se pudo aplicar la retención de auditoría.${detail}`);
+      }
+    };
+    prune();
+    retention = setInterval(prune, 86_400_000).unref();
+  }
   async function close() {
+    clearInterval(retention);
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
     try {
@@ -198,7 +249,7 @@ function createControl(options: ServerOptions) {
     });
     return server.address() as AddressInfo;
   }
-  return { store, kernel, server, sockets, close, listen };
+  return { store, kernel, server, sockets, close, listen, maintain };
 }
 
 function connect(socket: WebSocket, api: ControlApi) {
@@ -212,9 +263,10 @@ function connect(socket: WebSocket, api: ControlApi) {
 }
 
 export async function startOrganization(options: ServerOptions & { identity: ReturnType<typeof identityConfig> }) {
-  const { store, kernel, server, sockets, close, listen } = createControl(options);
+  const { store, kernel, server, sockets, close, listen, maintain } = createControl(options);
   try {
     const org = store.localOrg();
+    maintain(org);
     const oidc = await createOidc(options.identity, store.identity, org);
     server.on("request", (request, response) => {
       void oidc.handle(request, response).catch(() => {
@@ -237,7 +289,6 @@ export async function startOrganization(options: ServerOptions & { identity: Ret
         () => {
           const user = identify();
           if (!user) throw new StoreInputError("La sesión o el token ya no es válido.");
-          if (user.role === "admin" && !options.identity.admins.has(user.email.toLowerCase())) user.role = "member";
           return user;
         },
         credential.kind,
@@ -265,7 +316,7 @@ export async function startLocalOwner(options: ServerOptions & { devLocalOwner: 
       if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
     }
   }
-  const { store, kernel, server, sockets, close: closeControl, listen } = createControl(options);
+  const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
   async function close() {
     try {
       process.off("exit", removeToken);
@@ -276,6 +327,7 @@ export async function startLocalOwner(options: ServerOptions & { devLocalOwner: 
   }
   try {
     const org = store.localOrg();
+    maintain(org);
     const api = new ControlApi(store, kernel, () => org);
     const address = await listen();
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
