@@ -1,6 +1,6 @@
 // Throwaway. Runs the workerd driver of spikes/runtime inside a container that has the flags of the container driver.
 import { execFile, execFileSync, spawn as spawnProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, createWriteStream, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -21,7 +21,15 @@ const gvisor = variant.endsWith("-gvisor");
 const experimental = process.env.AGOS_NO_EXPERIMENTAL ? [] : ["--experimental"];
 export const MEMORY = process.env.AGOS_MEMORY ?? "1g";
 
-export const IMAGE = "agos-isolate-boundary:1";
+const imageInputs = [
+  ...["Dockerfile", "relay.mjs", "standin.mjs"].map((file) => path.join(here, file)),
+  path.join(spike, "harness/app/probes.js"),
+  path.join(spike, "node_modules/workerd/bin/workerd"),
+];
+// The tag is a hash of what goes into the image, so a changed relay or a new workerd gets a new image.
+const imageHash = createHash("sha256");
+for (const file of imageInputs) imageHash.update(readFileSync(file));
+export const IMAGE = `agos-isolate-boundary:${imageHash.digest("hex").slice(0, 12)}`;
 export function ensureImage() {
   try {
     return void execFileSync("docker", ["image", "inspect", IMAGE], { stdio: "ignore" });
@@ -29,9 +37,7 @@ export function ensureImage() {
   const context = path.join(here, ".tmp/image");
   rmSync(context, { recursive: true, force: true });
   mkdirSync(context, { recursive: true });
-  for (const file of ["Dockerfile", "relay.mjs", "standin.mjs"]) copyFileSync(path.join(here, file), path.join(context, file));
-  copyFileSync(path.join(spike, "harness/app/probes.js"), path.join(context, "probes.js"));
-  copyFileSync(path.join(spike, "node_modules/workerd/bin/workerd"), path.join(context, "workerd"));
+  for (const file of imageInputs) copyFileSync(file, path.join(context, path.basename(file)));
   execFileSync("docker", ["build", "-q", "-t", IMAGE, context], { stdio: ["ignore", "ignore", "inherit"] });
 }
 

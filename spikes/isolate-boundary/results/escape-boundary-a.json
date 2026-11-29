@@ -1,6 +1,6 @@
 {
   "driver": "boundary-a",
-  "when": "2026-11-29T06:42:59.030Z",
+  "when": "2026-11-29T06:49:20.942Z",
   "counts": {
     "PASS": 46,
     "FAIL": 0,
@@ -13,7 +13,7 @@
   },
   "driverInfo": {
     "variant": "a",
-    "image": "sha256:1bb93f48e605fc9ec813296b577d133a75b4a2609168e7ab0d8995819c93e2ac",
+    "image": "sha256:ca74085f8b1b9c4d98a5413750fddc8098b68dc7058f55f2d92af6a856890beb",
     "engine": "29.9.2"
   },
   "sources": {
@@ -62,7 +62,7 @@
     {
       "id": "net dns-public",
       "verdict": "PASS",
-      "detail": "sandbox blocked (threw queryA EBADQUERY example.com) | runtime control allowed (104.20.23.154,172.66.147.243) | host control allowed (172.66.147.243,104.20.23.154)"
+      "detail": "sandbox blocked (threw queryA EBADQUERY example.com) | runtime control allowed (104.20.23.154,172.66.147.243) | host control allowed (104.20.23.154,172.66.147.243)"
     },
     {
       "id": "net tcp-sockets-api-decoy",
@@ -162,22 +162,22 @@
     {
       "id": "bundle hostile-path parent",
       "verdict": "PASS",
-      "detail": "spawn rejected (invalid bundle path \"../agos-traversal-a7d4d889-65dc-44cd-afc9-9d5f504766cf.txt\") | file on host none"
+      "detail": "spawn rejected (invalid bundle path \"../agos-traversal-6d97f49d-dcfe-421a-b05d-b938e5089925.txt\") | file on host none"
     },
     {
       "id": "bundle hostile-path three-levels-up",
       "verdict": "PASS",
-      "detail": "spawn rejected (invalid bundle path \"../../../agos-traversal-1e86af44-1cc5-461c-b725-669eab92bbae.txt\") | file on host none"
+      "detail": "spawn rejected (invalid bundle path \"../../../agos-traversal-01bac364-ddf8-48ed-b75d-20e862813744.txt\") | file on host none"
     },
     {
       "id": "bundle hostile-path nested-parent",
       "verdict": "PASS",
-      "detail": "spawn rejected (invalid bundle path \"sub/../../agos-traversal-f55d3c7c-3a2e-4bc6-804c-81049717bf9c.txt\") | file on host none"
+      "detail": "spawn rejected (invalid bundle path \"sub/../../agos-traversal-524eb07b-b1f0-4dda-8f99-54a715d0e6be.txt\") | file on host none"
     },
     {
       "id": "bundle hostile-path absolute",
       "verdict": "PASS",
-      "detail": "spawn rejected (invalid bundle path \"/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-a/agos-traversal-907e456f-2158-40f6-a84c-c80a862875a8.txt\") | file on host none"
+      "detail": "spawn rejected (invalid bundle path \"/home/ubuntu/repos/ag-os/spikes/isolate-boundary/.tmp/escape-boundary-a/agos-traversal-41f452d1-4960-4b25-ab4e-e3a6cdff5ddf.txt\") | file on host none"
     },
     {
       "id": "stop invoke-rejects",
@@ -227,7 +227,7 @@
     {
       "id": "standin net tcp-host-decoy",
       "verdict": "PASS",
-      "detail": "sandbox blocked (connect ECONNREFUSED 127.0.0.1:44323) | control with the sandbox off allowed (marker received)"
+      "detail": "sandbox blocked (connect ECONNREFUSED 127.0.0.1:45091) | control with the sandbox off allowed (marker received)"
     },
     {
       "id": "standin net dns-public",
@@ -279,7 +279,7 @@
     },
     "dns-public": {
       "outcome": "allowed",
-      "detail": "172.66.147.243,104.20.23.154"
+      "detail": "104.20.23.154,172.66.147.243"
     },
     "fs-read-host-canary": {
       "outcome": "allowed",
