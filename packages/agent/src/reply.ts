@@ -168,9 +168,9 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
           failed = true;
           settle("failed", text);
         },
-        onFinish({ text: finalText }) {
+        onFinish() {
           if (failed) return;
-          settle(abortSignal.aborted ? "cancelled" : "completed", finalText || text);
+          settle(abortSignal.aborted ? "cancelled" : "completed", text);
         },
       });
     const uiOptions = {

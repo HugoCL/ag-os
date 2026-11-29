@@ -77,6 +77,7 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
     const first = calls.length === 1;
     const delta = first
       ? {
+          content: "Consultaré las fuentes. ",
           tool_calls: [0, 1].map((index) => ({
             index,
             id: `call_${index}`,
@@ -105,10 +106,11 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
     apiKey: undefined,
     displayUi: true,
   };
+  const complete = t.mock.fn<(result: { outcome: string; text: string }) => void>();
   const { response } = createReply(config)(
     [{ role: "user", content: "Hola" }],
     AbortSignal.timeout(5000),
-    undefined,
+    complete,
     async () => {
       reads++;
       return [
@@ -128,5 +130,10 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
   assert.ok(!calls[1]?.tools?.length, "no tools after reading untrusted text");
   assert.match(stream, /"type":"data-sources".*"id":"issued-by-kernel".*"Sur: Fuente no disponible\."/);
   assert.match(stream, /"delta":"Resultado combinado\."/);
+  assert.match(stream, /"delta":"Consultaré las fuentes\. "/);
+  assert.deepEqual(
+    complete.mock.calls.map(({ arguments: args }) => args),
+    [[{ outcome: "completed", text: "Consultaré las fuentes. Resultado combinado." }]],
+  );
   assert.doesNotMatch(stream, /Texto privado/);
 });
