@@ -74,6 +74,8 @@ type ThreadProps = {
 };
 
 function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBackToChats }: ThreadProps) {
+  const conversation = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState("");
   const [loadState, setLoadState] = useState<"ready" | "loading" | "denied" | "error">(chatId ? "loading" : "ready");
@@ -152,7 +154,6 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       onRefreshChats();
     },
   });
-
   useEffect(() => {
     if (!chatId) {
       createdChatIdRef.current = null;
@@ -175,6 +176,30 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     };
   }, [chatId, loadThread, setMessages]);
 
+  useEffect(() => {
+    if (loadState !== "ready") return;
+    const transcript = conversation.current;
+    const form = composer.current;
+    const page = document.scrollingElement;
+    if (!transcript || !form || !page) return;
+
+    const nearBottom = () => page.scrollHeight - page.clientHeight - page.scrollTop <= 24;
+    let following = true;
+    const updateFollowing = () => {
+      following = nearBottom();
+    };
+    const observer = new ResizeObserver(() => {
+      if (following) page.scrollTop = page.scrollHeight;
+    });
+
+    window.addEventListener("scroll", updateFollowing, { passive: true });
+    observer.observe(transcript);
+    observer.observe(form);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("scroll", updateFollowing);
+    };
+  }, [loadState]);
   const busy = status === "submitted" || status === "streaming";
   const lastTurn = lastTurns.at(-1);
   const lastFailedOrStopped =
@@ -267,7 +292,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
 
   return (
     <>
-      <div className="conversation">
+      <div className="conversation" ref={conversation}>
         {messages.length === 0 ? (
           <section className="empty" aria-labelledby="chat-heading">
             <p className="eyebrow">Nuevo chat</p>
@@ -307,7 +332,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
           </section>
         )}
       </div>
-      <form className="composer" onSubmit={send}>
+      <form className="composer" ref={composer} onSubmit={send}>
         <label htmlFor="prompt">Tu mensaje</label>
         <textarea
           id="prompt"
