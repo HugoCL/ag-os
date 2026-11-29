@@ -11,4 +11,4 @@ Status. Proposed in the [Chat Shell milestone](../../.scratch/chat-shell/spec.md
 
 ## Consequences
 
-The Shell keeps one stream and one renderer. The model endpoint must support tool calling to produce a catalog payload. This is not an A2UI protocol implementation. Revisit A2UI if external agents or multiple client frameworks need interoperable surfaces, patches, or data binding. See the [research notes](../../.scratch/chat-shell/generative-ui-research.md) for the alternatives.
+The Shell keeps one stream and one renderer. Set `AGOS_MODEL_TOOLS=display-ui` only when the configured model supports tool calling. Without that setting, requests omit tools and chat streams text. This is not an A2UI protocol implementation. Revisit A2UI if external agents or multiple client frameworks need interoperable surfaces, patches, or data binding. See the [research notes](../../.scratch/chat-shell/generative-ui-research.md) for the alternatives.

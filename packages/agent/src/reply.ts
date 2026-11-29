@@ -12,8 +12,18 @@ const displayUi = tool({
 export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
   const endpoint = env.AGOS_MODEL_ENDPOINT;
   const model = env.AGOS_MODEL_NAME?.trim();
-  if (endpoint === undefined && env.AGOS_MODEL_NAME === undefined && env.AGOS_MODEL_API_KEY === undefined) return;
+  const tools = env.AGOS_MODEL_TOOLS;
+  if (
+    endpoint === undefined &&
+    env.AGOS_MODEL_NAME === undefined &&
+    env.AGOS_MODEL_API_KEY === undefined &&
+    tools === undefined
+  )
+    return;
   if (!endpoint || !model) throw new Error("Configura AGOS_MODEL_ENDPOINT y AGOS_MODEL_NAME.");
+  if (tools !== undefined && tools !== "display-ui") {
+    throw new Error("AGOS_MODEL_TOOLS solo admite display-ui.");
+  }
   const url = URL.parse(endpoint);
   const host = url?.hostname ?? "";
   const loopback = host === "localhost" || host === "[::1]" || (isIPv4(host) && host.startsWith("127."));
@@ -27,7 +37,7 @@ export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
   ) {
     throw new Error("AGOS_MODEL_ENDPOINT requiere HTTPS o HTTP en loopback, sin credenciales, consulta ni fragmento.");
   }
-  return { endpoint: url.href, model, apiKey: env.AGOS_MODEL_API_KEY };
+  return { endpoint: url.href, model, apiKey: env.AGOS_MODEL_API_KEY, displayUi: tools === "display-ui" };
 }
 
 export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>) {
@@ -46,7 +56,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
       abortSignal,
       maxRetries: 0,
       maxOutputTokens: 1024,
-      tools: { displayUi },
+      ...(config.displayUi ? { tools: { displayUi } } : {}),
       onError() {},
     }).toUIMessageStreamResponse({
       sendReasoning: false,
