@@ -32,6 +32,7 @@ import type {
 } from "@ag-os/protocol";
 import { canonicalBundle, DEFAULT_HOST_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { transition } from "./actions.ts";
+import { AppAccess } from "./app-access.ts";
 import { Audit } from "./audit.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
@@ -86,6 +87,7 @@ export type StoreOptions = {
   bounds?: ReturnType<typeof policyBounds>;
   limits?: Partial<HostLimits>;
   freeDiskFraction?: () => number;
+  clock?: () => number;
 };
 
 function diskFreeAt(path: string): () => number {
@@ -106,6 +108,7 @@ export class Store {
   #policy: Policy;
   #audit: Audit;
   readonly identity: IdentityStore;
+  readonly appAccess: AppAccess;
 
   constructor(path: string, options: StoreOptions = {}) {
     this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
@@ -123,6 +126,7 @@ export class Store {
     });
     this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
+    this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);

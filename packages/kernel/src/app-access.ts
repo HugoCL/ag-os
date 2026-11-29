@@ -1,0 +1,176 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type { AppId, AuditEvent, AuditKind, Identity, JsonValue, OrgId, UserId } from "@ag-os/protocol";
+import { API_TOKEN, StoreInputError, sha256 } from "@ag-os/protocol";
+import { transaction } from "./migrations.ts";
+
+/** One exact HTTPS origin that serves one kernel App until the operator removes it. */
+export type Publication = { id: string; org: OrgId; origin: string; appId: AppId };
+/** What the App Gateway may act on: the current publication and the user who currently owns its App. */
+export type AppGrant = { publication: Publication; identity: Identity };
+export type AppRefusal = "invalid" | "not_owner";
+
+type Audit = (
+  org: OrgId,
+  kind: AuditKind,
+  subject: string,
+  detail: JsonValue | null,
+  actor: AuditEvent["actorId"],
+) => void;
+
+const secret = () => randomBytes(32).toString("base64url");
+const publicationOf = (row: Record<string, unknown>): Publication => ({
+  id: row.id as string,
+  org: row.org_id as OrgId,
+  origin: row.origin as string,
+  appId: row.app_id as AppId,
+});
+
+/** Publications, single-use handoffs, and App sessions. App sessions live apart from control sessions, so Shell and RPC never accept them. */
+export class AppAccess {
+  #db: DatabaseSync;
+  #audit: Audit;
+  #now: () => number;
+
+  constructor(db: DatabaseSync, audit: Audit, now: () => number = Date.now) {
+    this.#db = db;
+    this.#audit = audit;
+    this.#now = now;
+  }
+
+  /** Makes the active publications match the operator's routes. A changed or removed route ends its sessions. */
+  publish(org: OrgId, routes: ReadonlyMap<string, AppId>): Publication[] {
+    return transaction(this.#db, () => {
+      const active = this.#db
+        .prepare("SELECT org_id, id, origin, app_id FROM app_publication WHERE org_id = ? AND active = 1")
+        .all(org)
+        .map(publicationOf);
+      for (const publication of active) {
+        if (routes.get(publication.origin) === publication.appId) continue;
+        this.#db.prepare("UPDATE app_publication SET active = 0 WHERE org_id = ? AND id = ?").run(org, publication.id);
+        this.#end(org, publication.id);
+        this.#audit(org, "app.unpublish", publication.appId, { origin: publication.origin }, undefined);
+      }
+      for (const [origin, appId] of routes) {
+        if (active.some((p) => p.origin === origin && p.appId === appId)) continue;
+        if (!this.#db.prepare("SELECT 1 FROM app WHERE org_id = ? AND id = ?").get(org, appId)) {
+          throw new StoreInputError(`La ruta ${origin} apunta a una app que no existe.`);
+        }
+        this.#db
+          .prepare("INSERT INTO app_publication (org_id, id, origin, app_id) VALUES (?, ?, ?, ?)")
+          .run(org, randomUUID(), origin, appId);
+        this.#audit(org, "app.publish", appId, { origin }, undefined);
+      }
+      return this.#db
+        .prepare(
+          "SELECT org_id, id, origin, app_id FROM app_publication WHERE org_id = ? AND active = 1 ORDER BY origin",
+        )
+        .all(org)
+        .map(publicationOf);
+    });
+  }
+
+  route(origin: string): Publication | undefined {
+    const row = this.#db
+      .prepare("SELECT org_id, id, origin, app_id FROM app_publication WHERE origin = ? AND active = 1")
+      .get(origin);
+    return row && publicationOf(row);
+  }
+
+  /** A short-lived code for one browser, redeemable once on one App origin. It grants nothing on the control origin. */
+  issueHandoff(identity: Identity, origin: string, binding: string, ttlMs: number): string | undefined {
+    const publication = this.route(origin);
+    if (!publication || publication.org !== identity.orgId) return undefined;
+    const value = secret();
+    this.#db.prepare("DELETE FROM app_handoff WHERE expires <= ?").run(this.#now());
+    this.#db
+      .prepare(
+        "INSERT INTO app_handoff (org_id, hash, publication_id, user_id, binding, expires) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(identity.orgId, sha256(value), publication.id, identity.id, binding, this.#now() + ttlMs);
+    return value;
+  }
+
+  /** Spends a handoff and, when its user still owns the App, opens an App session bound to this route. */
+  redeem(
+    origin: string,
+    code: string,
+    binding: string,
+    ttlMs: number,
+  ): { value: string; grant: AppGrant } | AppRefusal {
+    if (!API_TOKEN.test(code)) return "invalid";
+    return transaction(this.#db, () => {
+      const handoff = this.#db
+        .prepare("DELETE FROM app_handoff WHERE hash = ? RETURNING org_id, publication_id, user_id, binding, expires")
+        .get(sha256(code));
+      const publication = this.route(origin);
+      if (
+        !handoff ||
+        !publication ||
+        handoff.publication_id !== publication.id ||
+        handoff.binding !== binding ||
+        (handoff.expires as number) <= this.#now()
+      ) {
+        return "invalid";
+      }
+      const grant = this.#grant(publication, handoff.user_id as string);
+      if (typeof grant === "string") return grant;
+      const value = secret();
+      this.#db.prepare("DELETE FROM app_session WHERE expires <= ?").run(this.#now());
+      this.#db
+        .prepare("INSERT INTO app_session (org_id, hash, publication_id, user_id, expires) VALUES (?, ?, ?, ?, ?)")
+        .run(publication.org, sha256(value), publication.id, grant.identity.id, this.#now() + ttlMs);
+      this.#audit(publication.org, "app_session.create", publication.appId, { origin }, grant.identity.id);
+      return { value, grant };
+    });
+  }
+
+  /** Checks one request: a live session for this route, a current publication, and the user owning the App now. */
+  authorize(origin: string, value: string | undefined): AppGrant | AppRefusal {
+    if (!value || !API_TOKEN.test(value)) return "invalid";
+    const session = this.#db
+      .prepare(`SELECT s.user_id FROM app_session s
+      JOIN app_publication p ON p.org_id = s.org_id AND p.id = s.publication_id
+      WHERE s.hash = ? AND s.expires > ? AND p.active = 1 AND p.origin = ?`)
+      .get(sha256(value), this.#now(), origin);
+    const publication = session && this.route(origin);
+    return publication ? this.#grant(publication, session.user_id as string) : "invalid";
+  }
+
+  endSession(origin: string, value: string) {
+    const publication = this.route(origin);
+    if (!publication || !API_TOKEN.test(value)) return;
+    const ended = this.#db
+      .prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ? AND hash = ? RETURNING user_id")
+      .get(publication.org, publication.id, sha256(value));
+    if (ended) this.#audit(publication.org, "app_session.end", publication.appId, { origin }, ended.user_id as UserId);
+  }
+
+  refused(publication: Publication, reason: string, actor?: UserId) {
+    this.#audit(
+      publication.org,
+      "app_access.refused",
+      publication.appId,
+      { origin: publication.origin, reason },
+      actor,
+    );
+  }
+
+  #grant(publication: Publication, userId: string): AppGrant | AppRefusal {
+    const row = this.#db
+      .prepare(`SELECT u.id, u.org_id AS orgId, u.email, u.role, w.owner_id IS u.id AS owner FROM user u
+      JOIN app a ON a.org_id = u.org_id AND a.id = ?
+      JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+      WHERE u.org_id = ? AND u.id = ?`)
+      .get(publication.appId, publication.org, userId);
+    if (!row) return "invalid";
+    if (row.owner !== 1) return "not_owner";
+    const { owner: _, ...identity } = row;
+    return { publication, identity: identity as Identity };
+  }
+
+  #end(org: OrgId, publicationId: string) {
+    this.#db.prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ?").run(org, publicationId);
+    this.#db.prepare("DELETE FROM app_handoff WHERE org_id = ? AND publication_id = ?").run(org, publicationId);
+  }
+}

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createContainerDriver } from "@ag-os/driver-container";
 import { createIsolateDriver } from "@ag-os/driver-isolate";
 import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
+import { appGatewayConfig } from "./app-gateway.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startLocalOwner, startOrganization } from "./server.ts";
@@ -30,7 +31,7 @@ try {
   };
   const kernel = devLocalOwner
     ? await startLocalOwner({ ...options, devLocalOwner })
-    : await startOrganization({ ...options, identity: identityConfig() });
+    : await startOrganization({ ...options, identity: identityConfig(), apps: appGatewayConfig() });
   console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${RPC_PATH}`);
   const stop = () => {
     process.off("SIGINT", stop);

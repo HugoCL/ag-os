@@ -15,6 +15,7 @@ export async function startIssuer(clientAuth: "client_secret_basic" | "client_se
   const jwk = await exportJWK(key.publicKey);
   const codes = new Map<string, URLSearchParams>();
   let fault: BadClaim | undefined;
+  let defaultEmail = "member@example.test";
   let issuer = "";
   const server = createServer(async (request, response) => {
     try {
@@ -74,7 +75,7 @@ export async function startIssuer(clientAuth: "client_secret_basic" | "client_se
             .update(body.get("code_verifier") ?? "")
             .digest("base64url");
           assert.equal(challenge, auth.get("code_challenge"));
-          const email = auth.get("test_email") ?? "member@example.test";
+          const email = auth.get("test_email") ?? defaultEmail;
           const token = await new SignJWT({
             email,
             email_verified: fault !== "email",
@@ -102,6 +103,10 @@ export async function startIssuer(clientAuth: "client_secret_basic" | "client_se
     issuer,
     fault: (value: BadClaim | undefined) => {
       fault = value;
+    },
+    /** Who a browser without `test_email` signs in as. */
+    signInAs: (email: string) => {
+      defaultEmail = email;
     },
     close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
   };
