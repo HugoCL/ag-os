@@ -631,6 +631,7 @@ class WorkspaceBox {
       await this.ensureLoaded(entry);
     } catch (error) {
       entry.terminate(error instanceof GuestError && error.code === "timeout" ? "timeout" : "exited");
+      if (this.#processes.size === 0) await this.stopContainer("stopped");
       throw error;
     }
 
