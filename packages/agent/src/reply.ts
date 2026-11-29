@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { streamText } from "ai";
 
@@ -7,15 +8,17 @@ export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
   if (endpoint === undefined && env.AGOS_MODEL_NAME === undefined && env.AGOS_MODEL_API_KEY === undefined) return;
   if (!endpoint || !model) throw new Error("Configura AGOS_MODEL_ENDPOINT y AGOS_MODEL_NAME.");
   const url = URL.parse(endpoint);
+  const host = url?.hostname ?? "";
+  const loopback = host === "localhost" || host === "[::1]" || (isIPv4(host) && host.startsWith("127."));
   if (
     !url ||
-    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
     url.username ||
     url.password ||
     url.search ||
     url.hash
   ) {
-    throw new Error("AGOS_MODEL_ENDPOINT requiere una URL HTTP o HTTPS sin credenciales, consulta ni fragmento.");
+    throw new Error("AGOS_MODEL_ENDPOINT requiere HTTPS o HTTP en loopback, sin credenciales, consulta ni fragmento.");
   }
   return { endpoint: url.href, model, apiKey: env.AGOS_MODEL_API_KEY };
 }
