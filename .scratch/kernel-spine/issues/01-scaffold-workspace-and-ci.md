@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 - [ ] `pnpm install` at the root succeeds under the settings in `pnpm-workspace.yaml`, and the workspace lists `packages/*`. `spikes/runtime` stays its own project.
 - [ ] `pnpm check` runs the linter, `tsc --noEmit` in strict mode, `node --test` for every package, and `pnpm skills:check`. It exits 0.
