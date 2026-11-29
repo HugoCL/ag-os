@@ -56,6 +56,8 @@ test("SQL bindings require exactly one value per positional placeholder", async 
     ["query", "SELECT ?", []],
     ["query", "SELECT ?", ["extra", "extra"]],
     ["query", "SELECT :named", []],
+    ["query", "SELECT #named", []],
+    ["query", "SELECT \uFEFF$named", []],
     ["query", "SELECT ?2", []],
   ] as const) {
     const result = await call(mode, sql, [...params]);
