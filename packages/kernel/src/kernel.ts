@@ -11,6 +11,9 @@ import type {
 import { DEFAULT_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import type { Store } from "./store.ts";
 
+// C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
+const CONTROL_CHARS = /\p{Cc}/gu;
+
 type Running = { org: OrgId; info: ProcessInfo; handle: ProcessHandle };
 
 /** Starts, invokes, and stops processes. Drivers carry the calls; every capability call goes to Store.dispatch. */
@@ -77,7 +80,9 @@ export class Kernel {
       if (!result.ok) throw new GuestError("invalid_result", "La app devolvió un valor no válido.");
       return result.value;
     } catch (error) {
-      throw new StoreInputError(error instanceof GuestError ? error.message : "La app no respondió.");
+      throw new StoreInputError(
+        error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.",
+      );
     }
   }
 

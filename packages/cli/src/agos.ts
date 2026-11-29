@@ -223,7 +223,12 @@ async function run(args: string[]) {
     try {
       const result = parseJsonValue(payload);
       if (!result.ok) throw new Error("La respuesta del kernel no es válida.");
-      console.log(JSON.stringify(result.value));
+      console.log(
+        JSON.stringify(result.value).replace(
+          /[\u007f-\u009f]/g,
+          (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+        ),
+      );
     } finally {
       dispose?.();
     }
