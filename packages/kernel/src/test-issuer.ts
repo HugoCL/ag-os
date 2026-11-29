@@ -9,7 +9,7 @@ export const clientSecret = "test-issuer-not-a-real-secret";
 export const adminEmail = "admin@example.test";
 export type BadClaim = "issuer" | "audience" | "expiration" | "signature" | "nonce" | "email";
 
-export async function startIssuer() {
+export async function startIssuer(clientAuth: "client_secret_basic" | "client_secret_post" = "client_secret_basic") {
   const key = await generateKeyPair("RS256");
   const otherKey = await generateKeyPair("RS256");
   const jwk = await exportJWK(key.publicKey);
@@ -30,6 +30,7 @@ export async function startIssuer() {
             jwks_uri: `${issuer}/keys`,
             id_token_signing_alg_values_supported: ["RS256"],
             code_challenge_methods_supported: ["S256"],
+            token_endpoint_auth_methods_supported: [clientAuth],
           });
         case "/keys":
           return json({ keys: [{ ...jwk, kid: "test", alg: "RS256" }] });
@@ -57,8 +58,17 @@ export async function startIssuer() {
           assert.ok(auth);
           codes.delete(code);
           assert.equal(body.get("grant_type"), "authorization_code");
-          assert.equal(body.get("client_id"), clientId);
-          assert.equal(body.get("client_secret"), clientSecret);
+          if (clientAuth === "client_secret_basic") {
+            const header = request.headers.authorization ?? "";
+            assert.match(header, /^Basic [A-Za-z0-9+/=]+$/);
+            const credentials = Buffer.from(header.slice(6), "base64").toString().split(":").map(decodeURIComponent);
+            assert.deepEqual(credentials, [clientId, clientSecret]);
+            assert.equal(body.get("client_secret"), null);
+          } else {
+            assert.equal(request.headers.authorization, undefined);
+            assert.equal(body.get("client_id"), clientId);
+            assert.equal(body.get("client_secret"), clientSecret);
+          }
           assert.equal(body.get("redirect_uri"), auth.get("redirect_uri"));
           const challenge = createHash("sha256")
             .update(body.get("code_verifier") ?? "")

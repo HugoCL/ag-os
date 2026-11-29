@@ -9,6 +9,13 @@ const CALLBACK = "/auth/callback";
 const ATTEMPT_TTL = 600;
 const MAX_ATTEMPTS = 256;
 
+type TokenAuthMethod = "client_secret_basic" | "client_secret_post";
+
+function tokenAuthMethod(value: string | undefined): TokenAuthMethod | undefined {
+  if (value === undefined || value === "client_secret_basic" || value === "client_secret_post") return value;
+  throw new Error("AGOS_OIDC_TOKEN_AUTH_METHOD requiere client_secret_basic o client_secret_post.");
+}
+
 function configuredUrl(value: string, allowLoopbackHttp: boolean) {
   const url = new URL(value);
   if (
@@ -54,6 +61,7 @@ export function identityConfig(env: NodeJS.ProcessEnv = process.env) {
     allowLoopbackHttp,
     clientId: required("AGOS_OIDC_CLIENT_ID"),
     clientSecret: required("AGOS_OIDC_CLIENT_SECRET"),
+    tokenAuthMethod: tokenAuthMethod(env.AGOS_OIDC_TOKEN_AUTH_METHOD),
     admins: new Set(
       (env.AGOS_FIRST_ADMINS ?? "")
         .split(",")
@@ -83,11 +91,26 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
   const attemptName = secure ? "__Host-agos_oidc" : "agos_oidc";
   const cookie = (name: string, value: string, ttl: number) =>
     `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}${secure ? "; Secure" : ""}`;
-  const client = await oidc.discovery(config.issuer, config.clientId, config.clientSecret, undefined, {
+  const clientAuth = {
+    client_secret_basic: oidc.ClientSecretBasic(config.clientSecret),
+    client_secret_post: oidc.ClientSecretPost(config.clientSecret),
+  };
+  const method = (metadata: oidc.ServerMetadata): TokenAuthMethod => {
+    const supported = metadata.token_endpoint_auth_methods_supported ?? ["client_secret_basic"];
+    if (config.tokenAuthMethod && supported.includes(config.tokenAuthMethod)) return config.tokenAuthMethod;
+    if (config.tokenAuthMethod === undefined) {
+      if (supported.includes("client_secret_basic")) return "client_secret_basic";
+      if (supported.includes("client_secret_post")) return "client_secret_post";
+    }
+    throw new Error("El proveedor OIDC no anuncia un método de autenticación de cliente compatible.");
+  };
+  const authenticateClient: oidc.ClientAuth = (metadata, ...args) => clientAuth[method(metadata)](metadata, ...args);
+  const client = await oidc.discovery(config.issuer, config.clientId, undefined, authenticateClient, {
     execute: config.allowLoopbackHttp
       ? [oidc.allowInsecureRequests, oidc.enableNonRepudiationChecks]
       : [oidc.enableNonRepudiationChecks],
   });
+  method(client.serverMetadata());
   // The test switch should not make a non-loopback endpoint eligible for plaintext.
   for (const endpoint of [
     client.serverMetadata().authorization_endpoint,

@@ -35,6 +35,7 @@ Run `pnpm --filter @ag-os/kernel start` behind a TLS reverse proxy that forwards
 |---|---|
 | `AGOS_OIDC_ISSUER` | The HTTPS issuer URL advertised by the organization's OIDC provider. |
 | `AGOS_OIDC_CLIENT_ID`, `AGOS_OIDC_CLIENT_SECRET` | A confidential web client with authorization code, S256 PKCE, and the `openid email` scopes. The provider must return verified email in the ID token. |
+| `AGOS_OIDC_TOKEN_AUTH_METHOD` | Optional token endpoint method, `client_secret_basic` or `client_secret_post`. The kernel prefers Basic when the provider supports both. Set this if the client's registration requires Post. |
 | `AGOS_OIDC_REDIRECT_URI` | Register the HTTPS URL ending in `/auth/callback` with the provider. |
 | `AGOS_ALLOWED_ORIGINS` | Comma-separated exact HTTPS origins for the browser client, such as `https://agos.example.com`. |
 | `AGOS_FIRST_ADMINS` | Comma-separated verified emails to grant admin access at sign-in. Other accounts are members. |

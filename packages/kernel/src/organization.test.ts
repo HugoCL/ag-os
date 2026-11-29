@@ -254,7 +254,7 @@ test("CLI bearer tokens are named, hashed, expiring and revocable; sessions expi
 });
 
 test("HTTPS deployments emit host-only Secure HttpOnly browser cookies", { timeout: 25_000 }, async (t) => {
-  const issuer = await startIssuer();
+  const issuer = await startIssuer("client_secret_post");
   t.after(issuer.close);
   const origin = "https://agos.example.test";
   const app = await kernel(t, issuer.issuer, 3600, origin);
