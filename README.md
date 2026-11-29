@@ -6,7 +6,7 @@ Every app and every agent starts with no network, no host disk, and no credentia
 
 ## Status
 
-The kernel runs the same JavaScript bundle in a container or a workerd isolate. Apps use granted `kv` and `sqlite` resources. The kernel supports organization sign-in, approval before writes, revocation, and a verifiable audit log.
+The kernel runs the same JavaScript bundle in a container or a workerd isolate. Apps use granted `kv` and `sqlite` resources. The kernel supports organization sign-in, approval before some writes, revocation, and a verifiable audit log.
 
 The repository also includes the React web Shell (`packages/shell`), the Agent adapter for one operator-configured OpenAI-compatible endpoint (`packages/agent`), read-only MCP sources, checklist app drafts, private chat snapshot sharing, and the App Gateway for published apps. It runs on one Linux host and has no Blueprint sharing, multi-provider model gateway, or cluster packaging yet.
 
