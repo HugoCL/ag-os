@@ -5,7 +5,12 @@ import { canonicalBundle, StoreInputError } from "./index.ts";
 const file = (path: string) => ({ path, bytes: new TextEncoder().encode(path) });
 
 test("refuses a bundle where one path is a file and a directory prefix of another", () => {
-  for (const paths of [["a", "a/b.js"], ["a/b.js", "a"], ["a", "a/b/c.js"], ["a/b", "a/b/c.js", "a/d.js"]]) {
+  for (const paths of [
+    ["a", "a/b.js"],
+    ["a/b.js", "a"],
+    ["a", "a/b/c.js"],
+    ["a/b", "a/b/c.js", "a/d.js"],
+  ]) {
     assert.throws(
       () => canonicalBundle(paths[0], paths.map(file)),
       (error) => error instanceof StoreInputError && /ruta/i.test(error.message),

@@ -51,6 +51,12 @@ export function canonicalBundle(rawEntry: unknown, rawFiles: unknown) {
     return { path, bytes, sortKey: Buffer.from(path) };
   });
   if (!paths.has(entry)) throw new StoreInputError("El archivo de entrada no está en el bundle.");
+  for (const path of paths) {
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+      if (paths.has(path.slice(0, slash)))
+        throw new StoreInputError("Ruta de bundle en conflicto: un archivo no puede ser también un directorio.");
+    }
+  }
   files.sort((a, b) => Buffer.compare(a.sortKey, b.sortKey));
   const hashed = files.map(({ path, bytes }) => ({ path, bytes, hash: sha256(bytes) }));
   const manifest = JSON.stringify({ entry, files: hashed.map(({ path, hash }) => [path, hash]) });
