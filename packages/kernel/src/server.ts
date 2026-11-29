@@ -8,6 +8,8 @@ import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
   LOCAL_AUTH_PROOF,
+  LOCAL_AUTH_SERVER_NONCE,
+  LOCAL_CHALLENGE_PATH,
   LOCAL_HOST,
   LOCAL_RPC_PATH,
   localOwnerProof,
@@ -18,6 +20,9 @@ import {
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { WebSocketServer } from "ws";
 import { Store } from "./store.ts";
+
+const MAX_CHALLENGES = 256;
+const CHALLENGE_TTL_MS = 10_000;
 
 class OwnerApi extends RpcTarget implements StoreApi {
   #store: Store;
@@ -70,7 +75,7 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
     }
   }
   const store = new Store(join(options.dir, "control.sqlite"));
-  const server = createServer((_request, response) => response.writeHead(404).end());
+  const server = createServer();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
   async function close() {
     for (const socket of sockets.clients) socket.terminate();
@@ -101,27 +106,56 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
     });
     const address = server.address() as AddressInfo;
     const allowedOrigin = `http://${LOCAL_HOST}:${address.port}`;
+    const challenges = new Map<string, { serverNonce: string; expires: number }>();
+    server.on("request", (request, response) => {
+      if (request.method !== "GET" || request.url !== LOCAL_CHALLENGE_PATH) return response.writeHead(404).end();
+      if (request.headers.origin !== allowedOrigin) return response.writeHead(403).end();
+      const clientNonce = request.headers[LOCAL_AUTH_NONCE];
+      if (typeof clientNonce !== "string" || !LOCAL_AUTH_HEX.test(clientNonce)) return response.writeHead(400).end();
+      const serverNonce = randomBytes(32).toString("hex");
+      const oldest = challenges.keys().next().value;
+      if (challenges.size >= MAX_CHALLENGES && oldest !== undefined) challenges.delete(oldest);
+      challenges.set(clientNonce, { serverNonce, expires: Date.now() + CHALLENGE_TTL_MS });
+      response
+        .writeHead(204, {
+          "Cache-Control": "no-store",
+          [LOCAL_AUTH_SERVER_NONCE]: serverNonce,
+          [LOCAL_AUTH_PROOF]: localOwnerProof(token, { origin: allowedOrigin, clientNonce, serverNonce }, "server"),
+        })
+        .end();
+    });
     sockets.on("headers", (headers, request) => {
-      const nonce = request.headers[LOCAL_AUTH_NONCE];
-      if (typeof nonce === "string") headers.push(`${LOCAL_AUTH_PROOF}: ${localOwnerProof(token, nonce, "server")}`);
+      const clientNonce = request.headers[LOCAL_AUTH_NONCE];
+      const serverNonce = request.headers[LOCAL_AUTH_SERVER_NONCE];
+      if (typeof clientNonce === "string" && typeof serverNonce === "string") {
+        const proof = localOwnerProof(token, { origin: allowedOrigin, clientNonce, serverNonce }, "upgrade");
+        headers.push(`${LOCAL_AUTH_PROOF}: ${proof}`);
+      }
     });
     server.on("upgrade", (request, socket, head) => {
-      const nonce = request.headers[LOCAL_AUTH_NONCE];
-      const proof = request.headers[LOCAL_AUTH_PROOF];
+      const clientNonce = request.headers[LOCAL_AUTH_NONCE];
+      const serverNonce = request.headers[LOCAL_AUTH_SERVER_NONCE];
+      const pending = typeof clientNonce === "string" ? challenges.get(clientNonce) : undefined;
       const status =
         request.url !== LOCAL_RPC_PATH
           ? 404
-          : typeof nonce !== "string" ||
-              !LOCAL_AUTH_HEX.test(nonce) ||
-              !matchesLocalOwnerProof(proof, localOwnerProof(token, nonce, "client"))
-            ? 401
-            : request.headers.origin !== allowedOrigin
-              ? 403
+          : request.headers.origin !== allowedOrigin
+            ? 403
+            : typeof clientNonce !== "string" ||
+                typeof serverNonce !== "string" ||
+                pending?.serverNonce !== serverNonce ||
+                pending.expires < Date.now() ||
+                !matchesLocalOwnerProof(
+                  request.headers[LOCAL_AUTH_PROOF],
+                  localOwnerProof(token, { origin: allowedOrigin, clientNonce, serverNonce }, "client"),
+                )
+              ? 401
               : 0;
       if (status) {
         socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
         return;
       }
+      if (typeof clientNonce === "string") challenges.delete(clientNonce);
       sockets.handleUpgrade(request, socket, head, (webSocket) => {
         newWebSocketRpcSession(webSocket as unknown as globalThis.WebSocket, api, {
           onSendError(error) {

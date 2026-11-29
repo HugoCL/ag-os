@@ -8,6 +8,8 @@ import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
   LOCAL_AUTH_PROOF,
+  LOCAL_AUTH_SERVER_NONCE,
+  LOCAL_CHALLENGE_PATH,
   LOCAL_HOST,
   LOCAL_RPC_PATH,
   localOwnerConfig,
@@ -90,18 +92,38 @@ async function run(args: string[]) {
   const { dir, port } = localOwnerConfig();
   const token = readFileSync(join(dir, OWNER_TOKEN_FILE), "utf8").trim();
   if (!LOCAL_AUTH_HEX.test(token)) throw new Error("El token local no es válido.");
-  const nonce = randomBytes(32).toString("hex");
+  const clientNonce = randomBytes(32).toString("hex");
   const host = `${LOCAL_HOST}:${port}`;
+  const origin = `http://${host}`;
+  const response = await fetch(`${origin}${LOCAL_CHALLENGE_PATH}`, {
+    headers: { origin, [LOCAL_AUTH_NONCE]: clientNonce },
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => {
+    throw new Error("No se pudo autenticar el kernel.");
+  });
+  const serverNonce = response.headers.get(LOCAL_AUTH_SERVER_NONCE);
+  if (response.status !== 204 || serverNonce === null || !LOCAL_AUTH_HEX.test(serverNonce)) {
+    throw new Error("No se pudo autenticar el kernel.");
+  }
+  const challenge = { origin, clientNonce, serverNonce };
+  if (!matchesLocalOwnerProof(response.headers.get(LOCAL_AUTH_PROOF), localOwnerProof(token, challenge, "server"))) {
+    throw new Error("No se pudo autenticar el kernel.");
+  }
   const socket = new WebSocket(`ws://${host}${LOCAL_RPC_PATH}`, {
-    origin: `http://${host}`,
-    headers: { [LOCAL_AUTH_NONCE]: nonce, [LOCAL_AUTH_PROOF]: localOwnerProof(token, nonce, "client") },
+    origin,
+    headers: {
+      [LOCAL_AUTH_NONCE]: clientNonce,
+      [LOCAL_AUTH_SERVER_NONCE]: serverNonce,
+      [LOCAL_AUTH_PROOF]: localOwnerProof(token, challenge, "client"),
+    },
     handshakeTimeout: 5000,
   });
   try {
     await new Promise<void>((resolve, reject) => {
       socket.once("error", reject);
       socket.once("upgrade", (response) => {
-        if (matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, nonce, "server"))) {
+        if (matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, challenge, "upgrade"))) {
           resolve();
         } else {
           reject(new Error("No se pudo autenticar el kernel."));

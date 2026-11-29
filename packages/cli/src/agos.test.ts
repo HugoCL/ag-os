@@ -20,9 +20,11 @@ test("does not send the token or an RPC request to an unproven server", async (t
     fake.close();
   });
   await once(fake, "listening");
+  let receivedUpgrade = false;
   let receivedToken = false;
   let receivedRpc = false;
   fake.on("connection", (socket, request) => {
+    receivedUpgrade = true;
     receivedToken = JSON.stringify(request.headers).includes(token);
     socket.on("message", () => {
       receivedRpc = true;
@@ -41,4 +43,5 @@ test("does not send the token or an RPC request to an unproven server", async (t
   );
   assert.equal(receivedToken, false);
   assert.equal(receivedRpc, false);
+  assert.equal(receivedUpgrade, false);
 });

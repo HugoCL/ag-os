@@ -6,13 +6,23 @@ import { fileURLToPath } from "node:url";
 
 export const LOCAL_HOST = "127.0.0.1";
 export const LOCAL_RPC_PATH = "/rpc";
+export const LOCAL_CHALLENGE_PATH = "/rpc/challenge";
 export const OWNER_TOKEN_FILE = "owner.token";
 export const LOCAL_AUTH_NONCE = "agos-nonce";
+export const LOCAL_AUTH_SERVER_NONCE = "agos-server-nonce";
 export const LOCAL_AUTH_PROOF = "agos-proof";
 export const LOCAL_AUTH_HEX = /^[a-f0-9]{64}$/;
 
-export function localOwnerProof(token: string, nonce: string, role: "client" | "server"): string {
-  return createHmac("sha256", Buffer.from(token, "hex")).update(`ag-os/local-owner/v1/${role}/${nonce}`).digest("hex");
+export type LocalOwnerChallenge = { origin: string; clientNonce: string; serverNonce: string };
+
+export function localOwnerProof(
+  token: string,
+  { origin, clientNonce, serverNonce }: LocalOwnerChallenge,
+  role: "client" | "server" | "upgrade",
+): string {
+  return createHmac("sha256", Buffer.from(token, "hex"))
+    .update(`ag-os/local-owner/v2/${role}/${origin}/${clientNonce}/${serverNonce}`)
+    .digest("hex");
 }
 
 export function matchesLocalOwnerProof(proof: unknown, expected: string): boolean {
