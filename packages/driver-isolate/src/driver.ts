@@ -491,12 +491,12 @@ type LiveProcessEntry = {
   terminate(reason: ExitReason): void;
 };
 
-function limitsTightened(current: ProcessLimits, requested: ProcessLimits): boolean {
+function containerLimitsDiffer(a: ProcessLimits, b: ProcessLimits): boolean {
   return (
-    requested.memoryBytes < current.memoryBytes ||
-    requested.cpus < current.cpus ||
-    requested.frameBytes < current.frameBytes ||
-    requested.stderrBytes < current.stderrBytes
+    a.memoryBytes !== b.memoryBytes ||
+    a.cpus !== b.cpus ||
+    a.frameBytes !== b.frameBytes ||
+    a.stderrBytes !== b.stderrBytes
   );
 }
 
@@ -518,28 +518,38 @@ class WorkspaceBox {
     this.#options = options;
   }
 
+  #effectiveLimits(fallback: ProcessLimits): ProcessLimits {
+    const active = [...this.#processes.values()].filter((entry) => entry.alive);
+    if (active.length === 0) return fallback;
+    let memoryBytes = Number.POSITIVE_INFINITY;
+    let cpus = Number.POSITIVE_INFINITY;
+    let frameBytes = Number.POSITIVE_INFINITY;
+    let stderrBytes = Number.POSITIVE_INFINITY;
+    for (const entry of active) {
+      memoryBytes = Math.min(memoryBytes, entry.spec.limits.memoryBytes);
+      cpus = Math.min(cpus, entry.spec.limits.cpus);
+      frameBytes = Math.min(frameBytes, entry.spec.limits.frameBytes);
+      stderrBytes = Math.min(stderrBytes, entry.spec.limits.stderrBytes);
+    }
+    return { ...fallback, memoryBytes, cpus, frameBytes, stderrBytes };
+  }
+
   async ensureChannel(limits: ProcessLimits): Promise<WorkspaceChannel> {
     if (this.#closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
     if (this.#starting) {
       await this.#starting.catch(() => {});
       if (this.#closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
     }
+    const desired = this.#effectiveLimits(limits);
     if (this.#channel?.alive) {
-      if (!this.#channelLimits || !limitsTightened(this.#channelLimits, limits)) {
+      if (!this.#channelLimits || !containerLimitsDiffer(this.#channelLimits, desired)) {
         return this.#channel;
       }
-      const tighter: ProcessLimits = {
-        ...limits,
-        memoryBytes: Math.min(this.#channelLimits.memoryBytes, limits.memoryBytes),
-        cpus: Math.min(this.#channelLimits.cpus, limits.cpus),
-        frameBytes: Math.min(this.#channelLimits.frameBytes, limits.frameBytes),
-        stderrBytes: Math.min(this.#channelLimits.stderrBytes, limits.stderrBytes),
-      };
       await this.restartContainer("stopped");
-      return await this.ensureChannel(tighter);
+      return await this.ensureChannel(desired);
     }
     if (!this.#starting) {
-      this.#starting = this.#startContainer(limits).finally(() => {
+      this.#starting = this.#startContainer(desired).finally(() => {
         this.#starting = undefined;
       });
     }
