@@ -169,6 +169,19 @@ export class AppAccess {
     return { publication, identity: identity as Identity };
   }
 
+  /** Ends App sessions and handoffs of users from any other OIDC provider, so a provider change signs everyone out of every App. */
+  trustIssuer(org: OrgId, issuer: string) {
+    transaction(this.#db, () => {
+      for (const table of ["app_session", "app_handoff"]) {
+        this.#db
+          .prepare(
+            `DELETE FROM ${table} WHERE org_id = ? AND user_id IN (SELECT id FROM user WHERE org_id = ? AND issuer != ?)`,
+          )
+          .run(org, org, issuer);
+      }
+    });
+  }
+
   #end(org: OrgId, publicationId: string) {
     this.#db.prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ?").run(org, publicationId);
     this.#db.prepare("DELETE FROM app_handoff WHERE org_id = ? AND publication_id = ?").run(org, publicationId);

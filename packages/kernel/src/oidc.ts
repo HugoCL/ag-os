@@ -303,5 +303,5 @@ export async function createOidc(
     return token ? { kind: "api_token", value: token } : 401;
   }
 
-  return { authenticate, browserSession, handle, originAllowed, sessionActive, upgrade };
+  return { authenticate, browserSession, handle, issuer, originAllowed, sessionActive, upgrade };
 }
