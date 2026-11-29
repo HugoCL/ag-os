@@ -4,7 +4,7 @@
 
 **Blocked by:** 07, 08
 
-**Status:** in-progress
+**Status:** done
 
 - [x] A grant carries its approval setting for writes, `auto` or `manual`. A read is never held.
 - [x] A write under a `manual` grant stores an action in state `proposed` and returns the pending form of the call result. The resource is not called.

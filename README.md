@@ -6,11 +6,27 @@ Every app and every agent starts with no network, no host disk, and no credentia
 
 ## Status
 
-The kernel runs container apps, stores their control data, and supports organization sign-in.
+The kernel runs the same JavaScript bundle in a container or a workerd isolate. Apps use granted `kv` and `sqlite` resources. The kernel supports organization sign-in, approval before some writes, revocation, and a verifiable audit log.
+
+This milestone runs on one Linux host. It has no agent, model gateway, web interface, or cluster packaging.
 
 - `docs/architecture.md` has the design of the kernel and its two runtime drivers, isolates on workerd and containers.
 - `spikes/runtime/` has a throwaway prototype that ran the same app in both runtimes and tested that it could not escape. Its README has the results and the limits.
 - `.scratch/kernel-spine/` has the spec and the tickets for the first milestone.
+
+## Prove the milestone
+
+From the repository root on Linux, with access to a local Docker Engine and its Buildx plugin, run:
+
+```sh
+scripts/kernel-spine/11-scenario.sh
+```
+
+The command fetches missing base images and installs locked dependencies while building the test image. It then starts the kernel and a test identity provider, runs the [milestone checks](.scratch/kernel-spine/spec.md#done-means), and removes the test state. Each check prints a result. A failure exits nonzero.
+
+During the checks, the kernel and identity provider share a container on a Docker `--internal` bridge. They talk over loopback. The production drivers launch apps and workerd boundaries with `--network none`. Unsandboxed conformance controls stay on the internal bridge and use a local fixture for HTTP and TCP. The other conformance jobs still run the public HTTP, TCP, and DNS probes. To verify the bridge blocks outbound requests, the scenario requests an HTTP fixture on a separate internal bridge. It must respond on its own bridge and be unreachable from the kernel's bridge.
+
+Run the scenario only on a trusted checkout. The test runner needs the local Docker socket to launch guest containers. Guests do not receive the socket. The test issuer does not authenticate real users, and the command does not publish any ports.
 
 ## Work on it
 
@@ -40,7 +56,10 @@ Run `pnpm --filter @ag-os/kernel start` behind a TLS reverse proxy that forwards
 | `AGOS_ALLOWED_ORIGINS` | Comma-separated exact HTTPS origins for the browser client, such as `https://agos.example.com`. |
 | `AGOS_FIRST_ADMINS` | Comma-separated verified emails that receive admin access at sign-in unless an administrator has explicitly set their role with `agos admin role`. |
 | `AGOS_SESSION_TTL_SECONDS` | Optional session lifetime, from 1 to 86,400 seconds. Default: 43,200. |
-| `AGOS_STATE_DIR`, `AGOS_PORT` | Private state directory and loopback port. Use a different directory for local owner development. |
+| `AGOS_STATE_DIR` | Private state directory. Default: `~/.agos`. Use a different directory for local owner development. |
+| `AGOS_PORT` | Loopback listen port. Default: `8740`. Set `0` for an ephemeral port. |
+| `AGOS_CONTAINER_RUNTIME` | Docker OCI runtime for container apps and the workerd boundary. Default: `runc`. |
+| `AGOS_DEV_OIDC_HTTP` | Set `1` to allow HTTP on `127.0.0.1` for test OIDC only. Do not set it in a deployment. |
 
 Visit `/auth/login` on the public kernel origin to sign in. Open `/rpc` over WebSocket from an allowed, same-site browser origin; the browser supplies the session cookie. Sign out with `POST /auth/logout` from that origin, including credentials. The API returns the caller through `whoAmI()`, and `admin()` returns the admin object or `null`.
 

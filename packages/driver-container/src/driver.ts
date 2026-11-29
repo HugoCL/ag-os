@@ -50,12 +50,20 @@ export type ContainerDriverOptions = {
   baseImage?: string;
   /** False only for conformance controls: the same container with every restriction off. */
   sandbox?: boolean;
+  controlNetwork?: string;
 };
 
 /** The docker run flags for one process. Exported so a test can read the restrictions. */
 export function containerArgs(
   spec: ProcessSpec,
-  options: { runtime: string; image: string; codeDir: string; name: string; sandbox: boolean },
+  options: {
+    runtime: string;
+    image: string;
+    codeDir: string;
+    name: string;
+    sandbox: boolean;
+    controlNetwork?: string | undefined;
+  },
 ): string[] {
   const { limits } = spec;
   const common = [
@@ -94,8 +102,9 @@ export function containerArgs(
         `${options.codeDir}:/app:ro`,
       ]
     : [
-        "--add-host",
-        "host.docker.internal:host-gateway",
+        ...(options.controlNetwork === undefined
+          ? ["--add-host", "host.docker.internal:host-gateway"]
+          : ["--network", options.controlNetwork]),
         "--security-opt",
         "seccomp=unconfined",
         "--user",
@@ -133,7 +142,7 @@ ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "/guest/packages/gu
       mkdirSync(dirname(join(context, "guest", path)), { recursive: true });
       writeFileSync(join(context, "guest", path), text, { mode: 0o644 });
     }
-    await run("docker", ["build", "-q", "-t", image, context]);
+    await run("docker", ["build", "--network=none", "-q", "-t", image, context]);
     return image;
   } finally {
     rmSync(context, { recursive: true, force: true });
@@ -359,7 +368,14 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
       const codeDir = mkdtempSync(join(options.workDir, "code-"));
       try {
         writeBundle(codeDir, spec.bundle.files);
-        const args = containerArgs(spec, { runtime: options.runtime, image: await image, codeDir, name, sandbox });
+        const args = containerArgs(spec, {
+          runtime: options.runtime,
+          image: await image,
+          codeDir,
+          name,
+          sandbox,
+          controlNetwork: options.controlNetwork,
+        });
         if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
         const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
         const stderrLogPath = join(logDir, `${spec.processId}.stderr.log`);

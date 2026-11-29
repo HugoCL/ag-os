@@ -49,6 +49,14 @@ test("isolate control turns restrictions off while keeping resource limits", () 
   assert.ok(args.includes("--add-host host.docker.internal:host-gateway"));
 });
 
+test("only the unsandboxed control can use the internal conformance network", () => {
+  const controlNetwork = "agos-test";
+  assert.match(isolateContainerArgs(wsA, { ...options, controlNetwork }).join(" "), /--network none/);
+  const control = isolateContainerArgs(wsA, { ...options, sandbox: false, controlNetwork }).join(" ");
+  assert.match(control, /--network agos-test/);
+  assert.doesNotMatch(control, /host-gateway/);
+});
+
 function fakeChannel(
   script: string,
   opts: {

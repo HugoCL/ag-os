@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** in-review
+**Status:** done
 
 Each box is a conformance row. A row that asserts a block has a control.
 

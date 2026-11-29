@@ -33,13 +33,19 @@ if (target !== "container" && target !== "isolate") {
 }
 
 const runtime = localOwnerConfig().containerRuntime;
+const internal = process.argv.indexOf("--internal-network");
+const controlNetwork = internal < 0 ? undefined : process.argv[internal + 1];
+if (internal >= 0 && !controlNetwork) throw new Error("Falta el nombre de la red interna.");
+const controls = controlNetwork === undefined ? {} : { controlNetwork };
 const makeDriver =
   target === "isolate"
-    ? (options: { sandbox: boolean; workDir: string }) => createIsolateDriver({ runtime, ...options })
-    : (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options });
+    ? (options: { sandbox: boolean; workDir: string }) => createIsolateDriver({ runtime, ...options, ...controls })
+    : (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options, ...controls });
 
 const rows = [
-  ...(process.argv.includes("--sqlite-only") ? [] : await runSuite(makeDriver, target)),
+  ...(process.argv.includes("--sqlite-only")
+    ? []
+    : await runSuite(makeDriver, target, controlNetwork && "milestone.test")),
   ...(await runSqliteSuite(makeDriver, target)),
   ...(target === "isolate" && !process.argv.includes("--sqlite-only") ? await runIsolateSuite(runtime) : []),
 ];
