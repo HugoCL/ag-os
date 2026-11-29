@@ -204,7 +204,7 @@ export function createShell(
           }
         }
         try {
-          const result = await run(user, appId, method, args);
+          const result = await run(user, appId, method, args, true);
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
           return sendJson(response, 200, result);
         } catch {

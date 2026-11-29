@@ -278,30 +278,63 @@ function connect(socket: WebSocket, api: ControlApi) {
 }
 
 export function appRunner(kernel: Kernel) {
-  const processes = new Map<string, { scope: Identity; id: Promise<ProcessId> }>();
-  const drop = (key: string, current: { scope: Identity; id: Promise<ProcessId> }) => {
-    if (processes.get(key) === current) processes.delete(key);
-    void current.id.then((id) => kernel.stopProcess(current.scope, id)).catch(() => {});
+  type RunningApp = {
+    scope: Identity;
+    id: Promise<ProcessId>;
+    active: number;
+    expire: boolean;
+    timer?: NodeJS.Timeout;
+    stopping?: Promise<void>;
   };
-  return async (identity: Identity, appId: AppId, method: string, args: JsonValue[]) => {
+  const processes = new Map<string, RunningApp>();
+  const stop = (current: RunningApp) => current.id.then((id) => kernel.stopProcess(current.scope, id)).catch(() => {});
+  const forget = (key: string, current: RunningApp) => {
+    if (processes.get(key) === current) processes.delete(key);
+    clearTimeout(current.timer);
+  };
+  return async function run(
+    identity: Identity,
+    appId: AppId,
+    method: string,
+    args: JsonValue[],
+    expireWhenIdle = false,
+  ): Promise<JsonValue> {
     const key = `${identity.orgId}:${appId}`;
     let current = processes.get(key);
+    if (current?.stopping) {
+      await current.stopping;
+      return run(identity, appId, method, args, expireWhenIdle);
+    }
     if (current && current.scope.id !== identity.id) {
-      drop(key, current);
+      forget(key, current);
+      void stop(current);
       current = undefined;
     }
     if (!current) {
       current = {
         scope: identity,
         id: kernel.startApp(identity, appId).then((process) => process.id),
+        active: 0,
+        expire: false,
       };
       processes.set(key, current);
     }
+    const running = current;
+    clearTimeout(running.timer);
+    running.expire ||= expireWhenIdle;
+    running.active++;
     try {
-      return await kernel.invoke(identity, await current.id, method, args);
+      return await kernel.invoke(identity, await running.id, method, args);
     } catch (error) {
-      drop(key, current);
+      forget(key, running);
+      void stop(running);
       throw error;
+    } finally {
+      if (--running.active === 0 && running.expire && processes.get(key) === running) {
+        running.timer = setTimeout(() => {
+          running.stopping = stop(running).then(() => forget(key, running));
+        }, 60_000).unref();
+      }
     }
   };
 }
