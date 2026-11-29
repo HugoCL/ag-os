@@ -1,4 +1,4 @@
-import { execFileSync, spawn as spawnProcess } from "node:child_process";
+import { execFile, execFileSync, spawn as spawnProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cpSync, createWriteStream, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -102,7 +102,9 @@ export async function createDriver({ kernel, workDir, control }) {
         if (stopped) return;
         stopped = true;
         live.delete(handle);
-        execFileSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+        // Not execFileSync. On Linux the engine drains the container's stdout to this process before the
+        // removal returns, so a blocked event loop here deadlocks with a guest that left bytes in the pipe.
+        await new Promise((resolve) => execFile("docker", ["rm", "-f", name], resolve));
         await exited;
         kernel.unregister(processId);
         rmSync(codeDir, { recursive: true, force: true });

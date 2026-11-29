@@ -2,7 +2,7 @@
 
 ag-os is one place to work with agents, generative apps, and artifacts. It deploys in closed environments, personal or enterprise. It takes its security model and its app model from Cloudflare OS, and it does not depend on workerd alone.
 
-There is no product code yet. The repository holds the design, a throwaway prototype, the tickets for the first milestone, and the skills that agents use to work here.
+The product code starts in `packages/`, with `packages/protocol` so far. The repository also holds the design, a throwaway prototype, the tickets for the first milestone, and the skills that agents use to work here.
 
 ## Start here
 
@@ -25,11 +25,11 @@ Node 26 or later and pnpm 11 or later. Use pnpm, never npm.
 
 | Command | What it does |
 |---|---|
-| `pnpm install` | Installs the root tooling. The hardened pnpm settings are in `pnpm-workspace.yaml`. |
+| `pnpm install` | Installs the root tooling and `packages/*`. The hardened pnpm settings are in `pnpm-workspace.yaml`. |
 | `pnpm skills:check` | Validates skill names and frontmatter, the lock, content hashes, and that `docs/skills.md` is fresh. A vendored skill that was edited by hand fails. |
 | `pnpm skills:sync [ids] [--update]` | Installs or refreshes vendored skills from `scripts/skills/sources.json` and regenerates `docs/skills.md`. |
 | `pnpm skills:link` | Claude Code only. Links `.agents/skills` into `.claude/skills`, which is ignored by git. |
-| `pnpm check` | Lint, types, tests, and the skill check. Ticket 01 adds it. |
+| `pnpm check` | Lint, types, tests, and the skill check. CI runs it on every pull request. |
 
 The prototype in `spikes/runtime/` is its own pnpm project. Its `README.md` has its commands.
 

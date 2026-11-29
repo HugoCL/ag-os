@@ -4,17 +4,17 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `pnpm install` at the root succeeds under the settings in `pnpm-workspace.yaml`, and the workspace lists `packages/*`. `spikes/runtime` stays its own project.
-- [ ] `pnpm check` runs the linter, `tsc --noEmit` in strict mode, `node --test` for every package, and `pnpm skills:check`. It exits 0.
-- [ ] Node runs the TypeScript files directly. There is no build step, and the compiler settings allow only syntax that Node can strip.
-- [ ] `packages/protocol` exports branded id types, `JsonValue`, and a parser that accepts plain JSON values and rejects everything else, such as `BigInt`, typed arrays, functions, and cycles.
-- [ ] A GitHub Actions workflow runs `pnpm check` on Linux for every pull request and for every push to `main`.
-- [ ] A second CI job runs `node harness/escape.mjs docker` and `node harness/escape.mjs workerd` in `spikes/runtime` and uploads the results. Rows about the decoy server can read UNPROVEN on Linux, because the decoy listens on an address that a control container cannot reach there. Record them and do not edit the spike. Ticket 04 fixes the decoy in the conformance suite.
-- [ ] Unit. The parser has a test for each rejected kind of value.
-- [ ] Live. The CI run of the pull request is green, and the pull request links to it. A commit with a failing test turned CI red once, and the pull request links to that run too.
-- [ ] Perf. None. No runtime path exists yet. Say so in the pull request.
+- [x] `pnpm install` at the root succeeds under the settings in `pnpm-workspace.yaml`, and the workspace lists `packages/*`. `spikes/runtime` stays its own project.
+- [x] `pnpm check` runs the linter, `tsc --noEmit` in strict mode, `node --test` for every package, and `pnpm skills:check`. It exits 0.
+- [x] Node runs the TypeScript files directly. There is no build step, and the compiler settings allow only syntax that Node can strip.
+- [x] `packages/protocol` exports branded id types, `JsonValue`, and a parser that accepts plain JSON values and rejects everything else, such as `BigInt`, typed arrays, functions, and cycles.
+- [x] A GitHub Actions workflow runs `pnpm check` on Linux for every pull request and for every push to `main`.
+- [x] A second CI job runs `node harness/escape.mjs docker` and `node harness/escape.mjs workerd` in `spikes/runtime` and uploads the results. Rows about the decoy server can read UNPROVEN on Linux, because the decoy listens on an address that a control container cannot reach there. Record them and do not edit the spike. Ticket 04 fixes the decoy in the conformance suite.
+- [x] Unit. The parser has a test for each rejected kind of value.
+- [x] Live. The CI run of the pull request is green, and the pull request links to it. A commit with a failing test turned CI red once, and the pull request links to that run too.
+- [x] Perf. None. No runtime path exists yet. Say so in the pull request.
 
 ## Decisions already made
 
