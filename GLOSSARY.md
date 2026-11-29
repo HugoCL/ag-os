@@ -31,3 +31,8 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Blueprint | A shareable version of the code of an app, without its data. Not built yet. |
 | Agent | A model that acts for a person with narrower grants than the person has. Not built yet. |
 | Shell | The web interface. Not built yet. |
+| Chat | A private conversation in a workspace. It contains ordered turns. |
+| Turn | A user's message and the attempt to produce a reply to it. |
+| Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
+| App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
+| Chat snapshot | An immutable read-only copy of eligible chat content. |
