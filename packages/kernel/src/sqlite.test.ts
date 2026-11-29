@@ -94,6 +94,45 @@ test("an audit start failure prevents an app SQL effect", async (t) => {
   }
 });
 
+test("closing the store records why it discarded a queued SQL write", async (t) => {
+  const { path, store, org, process } = fixture(t);
+  const call = (statement: string) => store.dispatch(org, process.id, "DB", "exec", [statement]);
+  assert.deepEqual(await call(create), { status: "done", value: null });
+  const active = call(insert);
+  const queued = call("INSERT INTO notes VALUES ('discarded')");
+  await store.close();
+  await active;
+  const result = await queued;
+  const reopened = new Store(path);
+  try {
+    const events = reopened.listAudit(org);
+    const starts = events.filter((x) => x.kind === "capability.effect.start");
+    const outcomes = events.filter((x) => x.kind === "capability.call");
+    assert.equal(starts.length, 3);
+    assert.equal(outcomes.length, 3);
+    const queuedStart = starts.at(-1)?.detail;
+    assert.ok(queuedStart && typeof queuedStart === "object" && !Array.isArray(queuedStart));
+    const outcome = outcomes.find(
+      ({ detail }) =>
+        detail && typeof detail === "object" && !Array.isArray(detail) && detail.callId === queuedStart.callId,
+    );
+    assert.deepEqual(outcome?.detail, {
+      binding: "DB",
+      method: "exec",
+      status: "error",
+      callId: queuedStart.callId,
+      code: "sql_cancelled",
+    });
+    assert.equal(result.status === "error" && result.code, "sql_cancelled");
+    const rows = await reopened.dispatch(org, process.id, "DB", "query", [
+      "SELECT text FROM notes WHERE text = 'discarded'",
+    ]);
+    assert.deepEqual(rows, { status: "done", value: [] });
+  } finally {
+    await reopened.close();
+  }
+});
+
 test("killing the kernel after SQL commits leaves an unmatched durable start", { timeout: 15_000 }, async (t) => {
   const { path, store, org, app, process: guest } = fixture(t);
   assert.deepEqual(await store.dispatch(org, guest.id, "DB", "exec", [create]), { status: "done", value: null });

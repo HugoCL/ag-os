@@ -72,9 +72,8 @@ export class Store {
   }
 
   async close(): Promise<void> {
-    const closed = this.#sql.close();
+    await this.#sql.close();
     this.#db.close();
-    await closed;
   }
 
   #insertOrg(): OrgId {

@@ -23,6 +23,7 @@ const messages = {
   sql_quota: "Cuota de la base de datos alcanzada.",
   sql_result_limit: "Resultado SQL demasiado grande.",
   sql_busy: "No hay espacio en la cola de SQL.",
+  sql_cancelled: "Se canceló la sentencia SQL antes de ejecutarla.",
   sql_worker: "El worker de SQL se detuvo.",
 } as const;
 
@@ -41,7 +42,7 @@ export class SqlPool {
   #closed = false;
 
   run(request: SqlRequest): Promise<CallResult> {
-    if (this.#closed) return Promise.resolve(sqlError("sql_worker"));
+    if (this.#closed) return Promise.resolve(sqlError("sql_cancelled"));
     if (
       this.#pending.length >= MAX_QUEUED_TOTAL ||
       this.#pending.filter(({ request: queued }) => queued.path === request.path).length >= MAX_QUEUED_PER_APP
@@ -56,7 +57,7 @@ export class SqlPool {
 
   async close(): Promise<void> {
     this.#closed = true;
-    for (const job of this.#pending.splice(0)) job.finish(sqlError("sql_worker"));
+    for (const job of this.#pending.splice(0)) job.finish(sqlError("sql_cancelled"));
     await Promise.all(
       [...this.#slots].map(
         ({ child }) =>
