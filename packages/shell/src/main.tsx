@@ -3,6 +3,7 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
@@ -104,6 +105,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const activeChatIdRef = useRef<string | null>(chatId);
   const createdChatIdRef = useRef<string | null>(null);
   const pendingRequestIdRef = useRef<string>("");
+  const pendingPromptRef = useRef("");
   activeChatIdRef.current = chatId;
 
   const transport = useMemo(
@@ -147,7 +149,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     }
   }, []);
 
-  const { messages, setMessages, status, sendMessage, stop } = useChat<ShellMessage>({
+  const { error, messages, setMessages, status, sendMessage, stop } = useChat<ShellMessage>({
     transport,
     onFinish({ isAbort, isDisconnect, isError }) {
       const incomplete = isAbort || isDisconnect || isError;
@@ -162,7 +164,9 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       }
       onRefreshChats();
     },
-    onError() {
+    onError(error) {
+      const unsent = rejectedPrompt(error, pendingPromptRef.current);
+      if (unsent !== undefined) setDraft((current) => current || unsent);
       setNotice("No se pudo generar la respuesta.");
       const id = activeChatIdRef.current;
       if (id) {
@@ -224,7 +228,10 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const lastFailedOrStopped =
     lastTurn !== undefined &&
     (lastTurn.state === "cancelled" || lastTurn.state === "failed" || lastTurn.state === "interrupted");
-  const canRetry = !busy && (status === "error" || notice === "Respuesta detenida." || lastFailedOrStopped);
+  const canRetry =
+    !busy &&
+    rejectedPrompt(error, pendingPromptRef.current) === undefined &&
+    (status === "error" || notice === "Respuesta detenida." || lastFailedOrStopped);
 
   async function submitPrompt(text: string, sourceIds = scopedSelection.ids ?? []) {
     const prompt = text.trim();
@@ -252,6 +259,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       }
     }
     pendingRequestIdRef.current = crypto.randomUUID();
+    pendingPromptRef.current = prompt;
     setNotice("Generando respuesta…");
     setSelectedSources(undefined);
     void sendMessage({ text: prompt }, { body: { sourceIds } });
