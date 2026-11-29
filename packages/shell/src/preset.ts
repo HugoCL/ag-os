@@ -28,6 +28,7 @@ const textPairs: [Role, Role][] = [
   ["mutedForeground", "card"],
   ["primary", "background"],
   ["primary", "card"],
+  ["primary", "secondary"],
   ["primaryForeground", "primary"],
 ];
 const focusPairs: [Role, Role][] = [
@@ -76,7 +77,7 @@ export type ThemePreset = z.infer<typeof presetSchema> & { id: string };
 export type PresetFile = { id: string; json: string; logo: string | undefined };
 export type Installation = { defaultPreset: string; presets: [ThemePreset, ...ThemePreset[]] };
 
-const activeLogo = /<script|<foreignObject|\bon[a-z]+\s*=|(?:href|src)\s*=\s*["']?(?!#)|url\(\s*["']?(?!#)/i;
+const activeLogo = /<script|<foreignObject|\bon[a-z]+\s*=|(?:href|src)\s*=\s*(?!["']?#)|url\(\s*(?!["']?#)/i;
 
 export function parsePreset({ id, json, logo }: PresetFile): ThemePreset | string {
   if (!/^[a-z0-9-]{1,32}$/.test(id)) return "invalid id";

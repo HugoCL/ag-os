@@ -53,6 +53,12 @@ test("presets cannot carry bad tokens, executable or remote content", () => {
     { ...base, logo: '<svg onload="alert(1)"/>' },
     { ...base, logo: '<svg><image href="https://evil.test/a.png"/></svg>' },
   ];
+  const local = '<svg><defs><linearGradient id="g"/></defs><use href="#s"/><rect fill="url(#g)"/></svg>';
+  assert.notEqual(typeof parsePreset({ ...base, logo: local }), "string");
+  rejected.push(
+    edit(base, (p) => Object.assign(p.colors.light, { primary: "#ffffff", secondary: "#ffffff" })),
+    { ...base, logo: '<svg><rect fill="url(https://evil.test/x)"/></svg>' },
+  );
   for (const preset of rejected) assert.equal(typeof parsePreset(preset), "string", preset.json.slice(0, 80));
 });
 
