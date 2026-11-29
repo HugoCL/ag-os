@@ -1,6 +1,6 @@
 # Chat Shell and agentic apps
 
-Sign in, ask a question, and watch the answer arrive. Bring in approved MCP sources, turn an answer or a blank brief into an app, and share eligible work with a named teammate. Brand the same Shell for an organization or a personal installation without editing chat or app components.
+Sign in, ask a question, and watch the answer arrive. Bring in approved MCP sources, turn an answer or a blank brief into an app, and share eligible work with a named teammate. Open a protected app at its own address and choose which identity provider signs its owner in. Brand the same Shell for an organization or a personal installation without editing chat or app components.
 
 ## What to build, in landing order
 
@@ -14,8 +14,10 @@ Sign in, ask a question, and watch the answer arrive. Bring in approved MCP sour
 | [06](issues/06-build-a-mini-app-from-sources.md) | Turn selected source rows into a private app | 04, 05 | Draft inputs, kernel provenance, Shell data preview |
 | [07](issues/07-share-a-private-chat-snapshot.md) | Share and revoke a chat snapshot | 04 | Kernel share records, Shell chat share and recipient view |
 | [08](issues/08-share-an-app-as-a-blueprint.md) | Share an app the recipient can install | 06, 07 | Kernel Blueprint export and import, Shell app share |
+| [09](issues/09-open-an-app-behind-the-access-gateway.md) | Open a deployed app only after its owner signs in | Kernel spine and this plan update | App Gateway HTTP entry point, kernel authorization, deployment config |
+| [10](issues/10-choose-an-oidc-provider-for-an-app.md) | Use your own approved OIDC provider for an app | 05, 09 | App Gateway OIDC config and identity links, Shell app settings |
 
-Start 01 from `main` after this plan lands. After 01, branch 02 and 03 independently. After 02, branch 04 and 05 independently. After 04, start 07 without waiting for 05 or 06. Start 06 only after 04 and 05 land. Start 08 only after 06 and 07 land. Branch from updated `main` at each step. Tickets in the same wave own separate route or component files. Shared migration registration and route indexes may need a clean rebase.
+Start 01 from `main` after the original plan lands. After 01, branch 02 and 03 independently. After 02, branch 04 and 05 independently. After 04, start 07 without waiting for 05 or 06. Start 06 only after 04 and 05 land. Start 08 only after 06 and 07 land. Start 09 after the App Gateway plan update lands, without waiting for the Shell. Start 10 after 05 and 09 land. Branch from updated `main` at each step. Tickets in the same wave own separate route or component files. Shared migration registration and route indexes may need a clean rebase.
 
 Every PR changes a user flow. The operator reviews the screenshot or recording before it merges. Put unit results, the live proof, and the performance comparison in the PR. Check the dependency boxes against merged work, not open PRs.
 
@@ -58,11 +60,17 @@ Record use of an external source on the chat before its response can reach the m
 
 An `AppDraft` has a versioned, bounded `AppSpec` and origin metadata. Start with a single useful app family, a list that supports adding, listing, and checking off items. Use typed fields and fixed controls. Preview separately from creating the App. Confirm through the kernel to compile the spec with a trusted template into an immutable Bundle and start it in the container driver. Store app state using the existing granted resource API. No generated JavaScript, arbitrary iframe HTML, or model-selected grants. Never put source rows in the Bundle. A sourced app gets an owner-confirmed, private seed in app state and no live connector binding.
 
+### Protected app access
+
+The [App Gateway](../../docs/adr/0014-protect-app-web-access.md) borrows the access check in front of each app from [Google Identity-Aware Proxy](https://docs.cloud.google.com/iap/docs/concepts-overview). It does not require Google Cloud. An operator publishes an eligible App at a dedicated HTTPS origin. The kernel checks an app-scoped session and current ownership before the trusted renderer serves the running app. Draft previews and Shell management stay on the Shell origin. The first release supports owner access to a source-free App, not traffic forwarding to arbitrary servers.
+
+The default sign-in uses the deployment's OIDC provider. The operator can register another OIDC provider for the org using their own client and a server-side secret reference. In **Acceso a la app**, the owner links their account at the selected provider before activating it. The new provider affects only that App. The Shell login still uses the main provider and lets the owner change or disable an app's sign-in if the app provider fails.
+
 ### Sharing
 
 Use explicit grants to named users in the same org. The link is a locator, not a credential. Recheck recipient, org, and revocation on every read or install. Grant no workspace, raw Bundle, guest RPC, or process access. Owners see and revoke grants. Recipients see either an immutable read-only chat snapshot or a Blueprint they can install into their own workspace. The Blueprint contains a versioned source-free spec and no state, prompts, connector data, or grants. Install creates separately owned state and never starts the original App.
 
-Keep MCP-sourced chats and derived apps private in this milestone. Check the restriction on the server even if the UI hides the button. Preview the exact content that will be shared. No public links, anonymous viewers, signed URLs that grant access by themselves, collaborative or live app state, copied private datasets, or cross-org sharing. Revocation stops future reads or installs, not screenshots or already-installed copies.
+Keep MCP-sourced chats and derived apps private in this milestone. Check the restriction on the server even if the UI hides the button. Preview the exact content that will be shared. No public links, anonymous viewers, signed URLs that grant access by themselves, collaborative or live app state, copied private datasets, or cross-org sharing. A Blueprint never carries an App Gateway route, provider, identity link, or session. Revocation stops future reads or installs, not screenshots or already-installed copies.
 
 ## Verification and handoff
 
@@ -70,6 +78,6 @@ Use `pnpm check` in every PR. For kernel or driver changes, include a unit or co
 
 Measure the parent before the change on the same machine. Use the same fixture data, warm-up, and 30 measured requests for p95 comparisons. When a route is new, record the named control from the ticket and report the new route separately. Budgets in these tickets are targets, not measured results. Keep the [kernel spine budgets](../kernel-spine/spec.md#perf-budgets) for existing paths.
 
-This milestone does not include general-purpose code generation, MCP OAuth or writes, an app marketplace, workflow automation, dynamic provider choice, recipient source ACL verification, or building an editor for brand presets. Live shared apps and chat sharing with external sources need recipient permission checks against actual data and a different review.
+This milestone does not include general-purpose code generation, MCP OAuth or writes, an app marketplace, workflow automation, dynamic model provider choice, recipient source ACL verification, or building an editor for brand presets. Live shared apps and chat sharing with external sources need recipient permission checks against actual data and a different review.
 
 The sequence follows three decisions: keep the first chat whole before adding features, give durable records one owner, and keep permission checks at the boundary. See the [Cloudflare OS comparison](../../docs/cloudflare-os.md) for inspiration, not a parity list.
