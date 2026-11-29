@@ -72,4 +72,4 @@ Tickets are committed Markdown, so that every agent and person sees the same sta
 - Devin, Codex, Cursor, T3 Code, and Gemini read `.agents/skills` directly.
 - Claude Code needs `pnpm skills:link` once.
 - Tool names differ between harnesses. `$harness-map` has the table.
-- Most skills that came from pstack set `disable-model-invocation: true`, so an agent cannot invoke them by name. When this file names such a skill, open `.agents/skills/<name>/SKILL.md` and follow it.
+- Most skills that came from pstack set `disable-model-invocation: true`, a Claude Code key that stops the model from invoking the skill on its own. When this file names a skill that your harness does not offer, open `.agents/skills/<name>/SKILL.md` and follow it.
