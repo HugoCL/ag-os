@@ -72,8 +72,9 @@ export class Kernel {
         { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: this.#limits },
         calls,
       );
-    } catch {
-      this.#store.endProcess(org, process.id, "start_failed");
+    } catch (error) {
+      const reason = error instanceof GuestError ? error.code : "start_failed";
+      this.#store.endProcess(org, process.id, reason);
       throw new StoreInputError("La app no pudo iniciar.");
     }
     this.#running.set(process.id, { org, info: process, handle });

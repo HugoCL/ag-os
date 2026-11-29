@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExitReason, GuestCalls, ProcessSpec, RuntimeDriver } from "../../protocol/src/index.ts";
+import { GuestError } from "../../protocol/src/index.ts";
 import { Kernel } from "./kernel.ts";
 import { Store } from "./store.ts";
 
@@ -170,4 +171,31 @@ test("reconciles stale running processes on kernel restart so process quotas rec
   assert.equal(store.getProcess(org, orphan.id)?.exitReason, "kernel_restarted");
   const fresh = await restarted.startApp(org, app.id);
   assert.equal(store.getProcess(org, fresh.id)?.state, "running");
+});
+
+test("records detected exit reason when a guest fails before ready", async (t) => {
+  const store = new Store(":memory:");
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Principal");
+  const bundle = store.uploadBundle(org, "index.js", [
+    { path: "index.js", bytes: new TextEncoder().encode("export {}") },
+  ]);
+  const app = store.createApp(org, "OomAlIniciar", workspace.id, bundle.id, "container");
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn() {
+      throw new GuestError("oom", "La app no pudo iniciar.");
+    },
+    async shutdown() {},
+  };
+  const kernel = new Kernel(store, { container: () => driver });
+  t.after(async () => {
+    await kernel.shutdown();
+    store.close();
+  });
+
+  await assert.rejects(() => kernel.startApp(org, app.id), /La app no pudo iniciar/);
+  const stopEvent = store.listAudit(org).find((e) => e.kind === "process.stop");
+  assert.deepEqual(stopEvent?.detail, { reason: "oom" });
+  assert.equal(store.getProcess(org, stopEvent?.subjectId as never)?.exitReason, "oom");
 });

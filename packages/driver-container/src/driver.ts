@@ -227,7 +227,7 @@ export class ContainerProcess implements ProcessHandle {
         this.#alive = false;
         const reason =
           this.#reason ?? (code === 137 || signal === "SIGKILL" || (code === 134 && sawHeapOom) ? "oom" : "exited");
-        this.#ready?.reject(new GuestError("start_failed", "La app no pudo iniciar."));
+        this.#ready?.reject(new GuestError(reason === "exited" ? "start_failed" : reason, "La app no pudo iniciar."));
         for (const invoke of this.#invokes.values())
           invoke.reject(new GuestError("process_exited", "El proceso terminó."));
         this.#invokes.clear();
