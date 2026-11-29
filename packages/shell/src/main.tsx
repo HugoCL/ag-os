@@ -5,7 +5,7 @@ import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useS
 import { createRoot } from "react-dom/client";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
-import { type SourceSelection, scopeSourceSelection } from "./source-selection.ts";
+import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
 import { UiSurfacePart } from "./ui-surface-part";
 import "virtual:ag-os-theme.css";
@@ -93,11 +93,13 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const [turnStates, setTurnStates] = useState<Record<string, TurnState>>({});
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
   const sourceWorkspaceId = chatId ? null : workspaceId;
-  const [sourceSelection, setSourceSelection] = useState<SourceSelection>({ workspaceId: sourceWorkspaceId, ids: [] });
+  const [sourceSelection, setSourceSelection] = useState<SourceSelection>({
+    workspaceId: sourceWorkspaceId,
+    ids: undefined,
+  });
   const scopedSelection = scopeSourceSelection(sourceSelection, sourceWorkspaceId);
   if (scopedSelection !== sourceSelection) setSourceSelection(scopedSelection);
-  const selectedSources = scopedSelection.ids;
-  const setSelectedSources = (ids: string[]) => setSourceSelection({ workspaceId: sourceWorkspaceId, ids });
+  const setSelectedSources = (ids: string[] | undefined) => setSourceSelection({ workspaceId: sourceWorkspaceId, ids });
 
   const activeChatIdRef = useRef<string | null>(chatId);
   const createdChatIdRef = useRef<string | null>(null);
@@ -224,7 +226,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     (lastTurn.state === "cancelled" || lastTurn.state === "failed" || lastTurn.state === "interrupted");
   const canRetry = !busy && (status === "error" || notice === "Respuesta detenida." || lastFailedOrStopped);
 
-  async function submitPrompt(text: string, sourceIds = selectedSources) {
+  async function submitPrompt(text: string, sourceIds = scopedSelection.ids ?? []) {
     const prompt = text.trim();
     if (busy || !prompt) return;
     let targetId = activeChatIdRef.current;
@@ -251,7 +253,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
     }
     pendingRequestIdRef.current = crypto.randomUUID();
     setNotice("Generando respuesta…");
-    setSelectedSources([]);
+    setSelectedSources(undefined);
     void sendMessage({ text: prompt }, { body: { sourceIds } });
   }
 
@@ -272,7 +274,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
         .join("") ??
       "";
     if (!prompt.trim()) return;
-    void submitPrompt(prompt, selectedSources.length ? selectedSources : (lastTurn?.sourceIds ?? []));
+    void submitPrompt(prompt, sourcesForRetry(scopedSelection.ids, lastTurn?.sourceIds));
   }
 
   if (loadState === "loading") {
@@ -373,7 +375,7 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
           <SourcePicker
             chatId={chatId}
             workspaceId={workspaceId}
-            selected={selectedSources}
+            selected={scopedSelection.ids ?? []}
             onSelect={setSelectedSources}
             disabled={busy}
           />
