@@ -145,6 +145,14 @@ test("enforces per-process concurrency and rate limits independently across apps
   assert.deepEqual(await spawned[1]?.calls.call("NOTES", "get", ["k"]), { status: "done", value: null });
   now += 1000;
   assert.equal((await spawned[0]?.calls.call("NOTES", "get", ["k"]))?.status, "done");
+
+  const auditedCodes = store
+    .listAudit(org)
+    .filter((event) => event.kind === "capability.call" && event.subjectId === spawned[0]?.spec.processId)
+    .map((event) => (event.detail as { code?: string } | null)?.code)
+    .filter(Boolean);
+  assert.equal(auditedCodes.filter((code) => code === "too_many_concurrent_calls").length, 2);
+  assert.equal(auditedCodes.filter((code) => code === "rate_limited").length, 1);
 });
 
 test("reconciles stale running processes on kernel restart so process quotas recover", async (t) => {

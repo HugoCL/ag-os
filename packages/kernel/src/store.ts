@@ -445,6 +445,12 @@ export class Store {
     }
   }
 
+  recordCapabilityRefusal(org: OrgId, processId: ProcessId, binding: string, method: string, code: string): void {
+    transaction(this.#db, () => {
+      this.#appendAudit(org, "capability.call", processId, { binding, method, status: "error", code });
+    });
+  }
+
   #call(org: OrgId, processId: ProcessId, binding: string, method: string, rawArgs: unknown): CallResult {
     const process = this.#db
       .prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?")

@@ -57,7 +57,10 @@ export class Kernel {
     const calls: GuestCalls = {
       call: async (binding, method, args) => {
         const slot = limiter.acquire();
-        if (!slot.ok) return { status: "error", code: slot.code, message: slot.message };
+        if (!slot.ok) {
+          this.#store.recordCapabilityRefusal(org, process.id, binding, method, slot.code);
+          return { status: "error", code: slot.code, message: slot.message };
+        }
         try {
           await Promise.resolve();
           return this.#store.dispatch(org, process.id, binding, method, args);
