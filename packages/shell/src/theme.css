@@ -183,6 +183,7 @@ output {
 .composer {
   position: sticky;
   bottom: var(--space);
+  overflow-anchor: none;
   display: grid;
   gap: var(--space);
   background: var(--card);
