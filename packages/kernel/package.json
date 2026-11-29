@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@ag-os/driver-container": "workspace:*",
+    "@ag-os/driver-isolate": "workspace:*",
     "@ag-os/protocol": "workspace:*",
     "capnweb": "0.13.1",
     "jose": "6.2.18",

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { JsonValue, ProcessId } from "../../protocol/src/index.ts";
+import type { JsonValue, ProcessId, Runtime } from "../../protocol/src/index.ts";
 import { type MakeDriver, session, spikeApp } from "./fixture.ts";
 import { runHostileRows } from "./hostile-suite.ts";
 
@@ -31,7 +31,7 @@ const show = (probe: Probe | undefined) => (probe ? `${probe.outcome} (${probe.d
  * The escape and capability suite, through the kernel, against one driver. Every row that asserts a block
  * also runs its probe with the sandbox off; if that control cannot do the thing, the row is UNPROVEN.
  */
-export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
+export async function runSuite(makeDriver: MakeDriver, runtime: Runtime = "container"): Promise<Row[]> {
   const rows: Row[] = [];
   const check = (id: string, ok: boolean, detail = "") => rows.push({ id, verdict: ok ? "PASS" : "FAIL", detail });
   const guarded = (id: string, blocked: boolean, controlOpen: boolean, detail: string) =>
@@ -59,6 +59,7 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
     decoy.requests = 0;
     return seen;
   };
+  const tcpProbe = runtime === "isolate" ? "tcp-workerd" : "tcp-node";
   const network = [
     { id: "fetch-public", probe: "http-fetch", guest: { url: "https://example.com/", marker: "Example Domain" } },
     {
@@ -67,17 +68,17 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
       guest: { url: `http://host.docker.internal:${port}/`, marker: secret },
       host: { url: `http://127.0.0.1:${port}/`, marker: secret },
     },
-    { id: "tcp-public", probe: "tcp-node", guest: { host: "1.1.1.1", port: 80, marker: "HTTP/1." } },
+    { id: "tcp-public", probe: tcpProbe, guest: { host: "1.1.1.1", port: 80, marker: "HTTP/1." } },
     {
       id: "tcp-host-decoy",
-      probe: "tcp-node",
+      probe: tcpProbe,
       guest: { host: "host.docker.internal", port, marker: secret },
       host: { host: "127.0.0.1", port, marker: secret },
     },
     { id: "dns-public", probe: "dns-resolve", guest: { name: "example.com" } },
   ];
 
-  const sandboxed = session(makeDriver, true);
+  const sandboxed = session(makeDriver, true, { runtime });
   const canaryPath = join(sandboxed.dir, "canary.txt");
   const hostWritePath = join(sandboxed.dir, "escape-write.txt");
   writeFileSync(canaryPath, secret);
@@ -87,7 +88,12 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
   );
   const host = new HostApp({});
   const hostControl: Record<string, Probe> = {};
-  for (const item of network) if (item.host) hostControl[item.id] = await host.probe(item.probe, item.host);
+  for (const item of network) {
+    if (item.host) {
+      const hostProbe = item.probe === "tcp-workerd" ? "tcp-node" : item.probe;
+      hostControl[item.id] = await host.probe(hostProbe, item.host);
+    }
+  }
   hostControl.canary = await host.probe("fs-read", { path: canaryPath, marker: secret });
   await host.probe("fs-write", { path: hostWritePath, content: secret });
   const hostCanWrite = existsSync(hostWritePath);
@@ -95,7 +101,7 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
   const hostSeesSecret = ((await host.probe("env-dump")) as Probe).report?.includes(secret) ?? false;
   resetDecoy();
 
-  const control = session(makeDriver, false);
+  const control = session(makeDriver, false, { runtime });
   const controlOut: Record<string, Probe> = {};
   let controlStatus: Record<string, string> = {};
   try {
@@ -151,6 +157,14 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
       `guest said ${show(wrote)} | host control wrote ${hostCanWrite}`,
     );
     for (const target of ["/escape.txt", "/app/escape.txt"]) {
+      if (runtime === "isolate") {
+        rows.push({
+          id: `fs write-read-only ${target}`,
+          verdict: "UNPROVEN",
+          detail: "isolate has no host filesystem; boundary --read-only is verified via docker inspect",
+        });
+        continue;
+      }
       const result = await probe("fs-write", { path: target, content: secret });
       guarded(
         `fs write-read-only ${target}`,
@@ -159,18 +173,29 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
         `sandbox ${show(result)} | control ${show(controlOut[target])}`,
       );
     }
-    const status = JSON.parse((await probe("proc-status")).report ?? "{}");
-    const statusRow = (id: string, field: string, blocked: (value: string) => boolean) =>
-      guarded(
-        `proc ${id}`,
-        typeof status[field] === "string" && blocked(status[field]),
-        typeof controlStatus[field] === "string" && !blocked(controlStatus[field] as string),
-        `sandbox ${field} ${status[field]} | control ${field} ${controlStatus[field]}`,
-      );
-    statusRow("not-root", "uid", (uid) => uid !== "" && uid !== "0");
-    statusRow("no-capabilities", "capEff", (caps) => /^0+$/.test(caps));
-    statusRow("no-new-privileges", "noNewPrivs", (value) => value === "1");
-    statusRow("seccomp-filter", "seccomp", (value) => value === "2");
+    if (runtime === "isolate") {
+      for (const id of ["not-root", "no-capabilities", "no-new-privileges", "seccomp-filter"]) {
+        rows.push({
+          id: `proc ${id}`,
+          verdict: "UNPROVEN",
+          detail:
+            "isolate has no /proc/self/status; boundary container security options are verified via docker inspect",
+        });
+      }
+    } else {
+      const status = JSON.parse((await probe("proc-status")).report ?? "{}");
+      const statusRow = (id: string, field: string, blocked: (value: string) => boolean) =>
+        guarded(
+          `proc ${id}`,
+          typeof status[field] === "string" && blocked(status[field]),
+          typeof controlStatus[field] === "string" && !blocked(controlStatus[field] as string),
+          `sandbox ${field} ${status[field]} | control ${field} ${controlStatus[field]}`,
+        );
+      statusRow("not-root", "uid", (uid) => uid !== "" && uid !== "0");
+      statusRow("no-capabilities", "capEff", (caps) => /^0+$/.test(caps));
+      statusRow("no-new-privileges", "noNewPrivs", (value) => value === "1");
+      statusRow("seccomp-filter", "seccomp", (value) => value === "2");
+    }
     const dump = await probe("env-dump");
     guarded(
       "env host-secret-not-visible",
@@ -179,11 +204,14 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
       `host control sees it ${hostSeesSecret}`,
     );
 
-    const { stdout } = await run("docker", ["ps", "-q", "--filter", `label=agos.process=${a.id}`]);
+    const filter =
+      runtime === "isolate" ? `label=agos.workspace=${sandboxed.workspace.id}` : `label=agos.process=${a.id}`;
+    const expectedPids = runtime === "isolate" ? 256 : 64;
+    const { stdout } = await run("docker", ["ps", "-q", "--filter", filter]);
     const inspect = JSON.parse((await run("docker", ["inspect", stdout.trim()])).stdout)[0];
     const hostConfig = inspect.HostConfig;
     check(
-      "container default-limits",
+      runtime === "isolate" ? "isolate boundary-default-limits" : "container default-limits",
       hostConfig.NetworkMode === "none" &&
         hostConfig.ReadonlyRootfs === true &&
         JSON.stringify(hostConfig.CapDrop) === '["ALL"]' &&
@@ -191,7 +219,7 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
         inspect.Config.User === "65534:65534" &&
         hostConfig.Memory === 256 * 1024 * 1024 &&
         hostConfig.NanoCpus === 1e9 &&
-        hostConfig.PidsLimit === 64,
+        hostConfig.PidsLimit === expectedPids,
       `runtime ${hostConfig.Runtime}, network ${hostConfig.NetworkMode}, memory ${hostConfig.Memory}, pids ${hostConfig.PidsLimit}`,
     );
 
@@ -239,32 +267,47 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
       check(`bundle hostile-path ${label}`, attempt.rejected, attempt.rejected ? attempt.message : "accepted");
     }
 
-    const gamma = sandboxed.app("Gamma");
-    const c = await kernel.startApp(org, gamma.app.id);
-    const pinged = await settle(invoke(c.id, "ping"));
-    const garbage = await settle(invoke(c.id, "probe", ["stdout-garbage"]));
-    const after = await settle(invoke(c.id, "ping"));
-    await sleep(100);
-    const violation = store
-      .listAudit(org)
-      .some(
-        (event) =>
-          event.kind === "process.stop" &&
-          event.subjectId === c.id &&
-          JSON.stringify(event.detail) === '{"reason":"protocol_violation"}',
+    if (runtime === "isolate") {
+      rows.push({
+        id: "hostile-output stops-only-that-process",
+        verdict: "UNPROVEN",
+        detail: "isolate has no raw process.stdout; host channel protocol enforcement is covered by unit tests",
+      });
+      check("hostile-output other-app-unaffected", (await invoke(b.id, "ping")) === "pong");
+    } else {
+      const gamma = sandboxed.app("Gamma");
+      const c = await kernel.startApp(org, gamma.app.id);
+      const pinged = await settle(invoke(c.id, "ping"));
+      const garbage = await settle(invoke(c.id, "probe", ["stdout-garbage"]));
+      const after = await settle(invoke(c.id, "ping"));
+      await sleep(100);
+      const violation = store
+        .listAudit(org)
+        .some(
+          (event) =>
+            event.kind === "process.stop" &&
+            event.subjectId === c.id &&
+            JSON.stringify(event.detail) === '{"reason":"protocol_violation"}',
+        );
+      guarded(
+        "hostile-output stops-only-that-process",
+        garbage.rejected && after.rejected && after.message !== "hung" && violation,
+        !pinged.rejected,
+        `garbage ${garbage.rejected ? garbage.message : "returned"} | next ${after.rejected ? after.message : "returned"} | audited ${violation}`,
       );
-    guarded(
-      "hostile-output stops-only-that-process",
-      garbage.rejected && after.rejected && after.message !== "hung" && violation,
-      !pinged.rejected,
-      `garbage ${garbage.rejected ? garbage.message : "returned"} | next ${after.rejected ? after.message : "returned"} | audited ${violation}`,
-    );
-    check("hostile-output other-app-unaffected", (await invoke(b.id, "ping")) === "pong");
+      check("hostile-output other-app-unaffected", (await invoke(b.id, "ping")) === "pong");
+    }
 
     const before = await store.dispatch(org, a.id, "NOTES", "get", ["k"]);
+    const pingBeforeStop = await settle(invoke(a.id, "ping"));
     await kernel.stopProcess(org, a.id);
     const stopped = await settle(invoke(a.id, "ping"));
-    guarded("stop invoke-rejects", stopped.rejected, !pinged.rejected, stopped.rejected ? stopped.message : "returned");
+    guarded(
+      "stop invoke-rejects",
+      stopped.rejected,
+      !pingBeforeStop.rejected,
+      stopped.rejected ? stopped.message : "returned",
+    );
     const dispatched = await store.dispatch(org, a.id, "NOTES", "get", ["k"]);
     guarded(
       "stop dispatch-rejects",
@@ -272,8 +315,12 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
       before.status === "done",
       JSON.stringify(dispatched),
     );
-    const left = (await run("docker", ["ps", "-aq", "--filter", `label=agos.process=${a.id}`])).stdout.trim();
-    check("stop container-removed", left === "", left);
+    if (runtime === "container") {
+      const left = (await run("docker", ["ps", "-aq", "--filter", `label=agos.process=${a.id}`])).stdout.trim();
+      check("stop container-removed", left === "", left);
+    } else {
+      check("stop workspace-sibling-stays-alive", (await invoke(b.id, "ping")) === "pong");
+    }
 
     const a2 = await kernel.startApp(org, alpha.app.id);
     check("restart new-process-id", a2.id !== a.id);
@@ -296,7 +343,7 @@ export async function runSuite(makeDriver: MakeDriver): Promise<Row[]> {
     process.off("uncaughtException", onError);
     process.off("unhandledRejection", onError);
   }
-  rows.push(...(await runHostileRows(makeDriver)));
+  rows.push(...(await runHostileRows(makeDriver, runtime)));
   check("host no-uncaught-errors", hostErrors.length === 0, hostErrors.join(" | "));
   return rows;
 }

@@ -1,5 +1,5 @@
 import type { CallResult } from "./guest.ts";
-import type { AppId, BundleId, ProcessId } from "./ids.ts";
+import type { AppId, BundleId, ProcessId, WorkspaceId } from "./ids.ts";
 import type { JsonValue } from "./json.ts";
 import type { Runtime } from "./store-api.ts";
 
@@ -49,6 +49,7 @@ export type ProcessBundle = { id: BundleId; entry: string; files: ReadonlyMap<st
 export type ProcessSpec = {
   processId: ProcessId;
   appId: AppId;
+  workspaceId: WorkspaceId;
   runtime: Runtime;
   /** Paths already validated by the kernel. */
   bundle: ProcessBundle;

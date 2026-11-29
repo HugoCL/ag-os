@@ -4,14 +4,19 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createContainerDriver } from "../../driver-container/src/driver.ts";
+import { createIsolateDriver } from "../../driver-isolate/src/driver.ts";
 import { policyBounds } from "../../kernel/src/policy.ts";
 import { startLocalOwner } from "../../kernel/src/server.ts";
-import { DEFAULT_LIMITS, LOCAL_HEALTH_PATH, localOwnerConfig } from "../../protocol/src/index.ts";
+import { DEFAULT_LIMITS, LOCAL_HEALTH_PATH, localOwnerConfig, type Runtime } from "../../protocol/src/index.ts";
 import { session, sqliteSession } from "./fixture.ts";
 import { healthDuringSql } from "./sqlite-health.ts";
 
 // Budgets from .scratch/kernel-spine/spec.md.
-const BUDGETS = { dispatch: 1, call: 5, coldStart: 1000, sqlite: 5, health: 50 };
+const target: Runtime = process.argv[2] === "isolate" ? "isolate" : "container";
+const BUDGETS =
+  target === "isolate"
+    ? { dispatch: 1, call: 5, warmWorkspaceStart: 100, newWorkspaceStart: 1000, sqlite: 5, health: 50 }
+    : { dispatch: 1, call: 5, coldStart: 1000, sqlite: 5, health: 50 };
 const HEALTH_P95_BUDGET = 50;
 const runtime = localOwnerConfig().containerRuntime;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,13 +83,16 @@ async function probeHealth(url: string, runs: number, intervalMs: number) {
   return summary(samples);
 }
 
-const makeDriver = (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options });
+const makeDriver =
+  target === "isolate"
+    ? (options: { sandbox: boolean; workDir: string }) => createIsolateDriver({ runtime, ...options })
+    : (options: { sandbox: boolean; workDir: string }) => createContainerDriver({ runtime, ...options });
 const bounds = policyBounds({});
 bounds.maximum.maxCallsPerSecond = 100_000;
-const unthrottled = { storeOptions: { bounds } };
+const unthrottled = { runtime: target, storeOptions: { bounds } };
 const coreBench = session(makeDriver, true, unthrottled);
 const sqlite = sqliteSession(makeDriver, unthrottled);
-const bench = session(makeDriver, true);
+const bench = session(makeDriver, true, { runtime: target });
 const healthDir = mkdtempSync(join(homedir(), ".agos-bench-health-"));
 const healthServer = await startLocalOwner({ devLocalOwner: true, dir: healthDir, port: 0 });
 const healthUrl = `http://127.0.0.1:${healthServer.address.port}${LOCAL_HEALTH_PATH}`;
@@ -100,32 +108,75 @@ try {
   assert.equal(pending.status, "pending");
   assert.equal((await coreBench.store.decideAction(coreBench.org, pending.actionId, "approve")).state, "applied");
   const database = await sqlite.kernel.startApp(sqlite.org, sqlite.app("Banco SQL").id);
-  const health = await healthDuringSql(makeDriver);
+  const health = await healthDuringSql(makeDriver, target);
   assert.deepEqual(health.result, { status: "error", code: "sql_timeout" });
   assert.ok(health.recovered);
 
-  const results = {
+  const common = {
     dispatch: await time(5000, 500, () => coreBench.store.dispatch(coreBench.org, warm.id, "NOTES", "get", ["k"])),
     call: await time(500, 50, () => coreBench.kernel.invoke(coreBench.org, warm.id, "getNote", ["k"])),
-    coldStart: await time(10, 1, async () => {
-      const cold = await coreBench.kernel.startApp(coreBench.org, app.id);
-      await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
-      await coreBench.kernel.stopProcess(coreBench.org, cold.id);
-    }),
     sqlite: await time(500, 50, async () => {
       assert.deepEqual(await sqlite.call(database.id, "query", "SELECT 1 AS n"), { status: "done", value: [{ n: 1 }] });
     }),
     health: summary(health.samples),
   };
 
+  const warmStartWs = target === "isolate" ? coreBench.store.createWorkspace(coreBench.org, "WarmStart") : undefined;
+  const warmStartAnchorApp =
+    warmStartWs !== undefined
+      ? coreBench.store.createApp(coreBench.org, "Anchor", warmStartWs.id, coreBench.bundle.id, "isolate")
+      : undefined;
+  const warmStartAnchor =
+    warmStartAnchorApp !== undefined
+      ? await coreBench.kernel.startApp(coreBench.org, warmStartAnchorApp.id)
+      : undefined;
+  const results: Record<string, { median: number; p95: number; min: number; max: number; runs: number }> =
+    target === "isolate"
+      ? {
+          dispatch: common.dispatch,
+          call: common.call,
+          warmWorkspaceStart: await time(20, 2, async () => {
+            const cold = await coreBench.kernel.startApp(coreBench.org, warmStartAnchorApp?.id);
+            await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
+            await coreBench.kernel.stopProcess(coreBench.org, cold.id);
+          }),
+          newWorkspaceStart: await time(10, 1, async () => {
+            const ws = coreBench.store.createWorkspace(coreBench.org, `Bench-${Math.random()}`);
+            const wsApp = coreBench.store.createApp(coreBench.org, "First", ws.id, coreBench.bundle.id, "isolate");
+            const first = await coreBench.kernel.startApp(coreBench.org, wsApp.id);
+            await coreBench.kernel.invoke(coreBench.org, first.id, "ping", []);
+            await coreBench.kernel.stopProcess(coreBench.org, first.id);
+          }),
+          sqlite: common.sqlite,
+          health: common.health,
+        }
+      : {
+          dispatch: common.dispatch,
+          call: common.call,
+          coldStart: await time(10, 1, async () => {
+            const cold = await coreBench.kernel.startApp(coreBench.org, app.id);
+            await coreBench.kernel.invoke(coreBench.org, cold.id, "ping", []);
+            await coreBench.kernel.stopProcess(coreBench.org, cold.id);
+          }),
+          sqlite: common.sqlite,
+          health: common.health,
+        };
+
+  if (warmStartAnchor) await coreBench.kernel.stopProcess(coreBench.org, warmStartAnchor.id);
+
   // Warm up /health before measuring under hostile workloads.
   await probeHealth(healthUrl, 5, 0);
 
   // 1. Health during busy loop
   const busyProc = await bench.kernel.startApp(bench.org, hostile.app.id);
-  await bench.kernel.invoke(bench.org, busyProc.id, "busyLoop", [1500]);
+  const busyPending =
+    target === "isolate"
+      ? bench.kernel.invoke(bench.org, busyProc.id, "busyLoopSync", [1500]).catch(() => {})
+      : bench.kernel.invoke(bench.org, busyProc.id, "busyLoop", [1500]);
+  if (target === "container") await busyPending;
   await sleep(30);
   const healthBusyLoop = await probeHealth(healthUrl, 40, 15);
+  if (target === "isolate") await busyPending;
   await bench.kernel.stopProcess(bench.org, busyProc.id);
 
   // 2. Health during memory balloon (until OOM)
@@ -134,14 +185,17 @@ try {
   const healthMemoryBalloon = await probeHealth(healthUrl, 40, 10);
   await balloon;
 
-  // 3. Health during output flood (stderr flood + endless stdout)
-  const outProc = await bench.kernel.startApp(bench.org, hostile.app.id);
-  const flood = bench.kernel
-    .invoke(bench.org, outProc.id, "stderrWrite", [DEFAULT_LIMITS.stderrBytes * 2])
-    .catch(() => {});
-  const healthOutputFlood = await probeHealth(healthUrl, 40, 5);
-  await flood;
-  await bench.kernel.invoke(bench.org, outProc.id, "endlessStdout", [32, 65_536]).catch(() => {});
+  // 3. Health during output flood (container only; isolate has no raw stdout/stderr)
+  let healthOutputFlood: ReturnType<typeof summary> | undefined;
+  if (target === "container") {
+    const outProc = await bench.kernel.startApp(bench.org, hostile.app.id);
+    const flood = bench.kernel
+      .invoke(bench.org, outProc.id, "stderrWrite", [DEFAULT_LIMITS.stderrBytes * 2])
+      .catch(() => {});
+    healthOutputFlood = await probeHealth(healthUrl, 40, 5);
+    await flood;
+    await bench.kernel.invoke(bench.org, outProc.id, "endlessStdout", [32, 65_536]).catch(() => {});
+  }
 
   // 4. Health during capability call flood
   const callProc = await bench.kernel.startApp(bench.org, hostile.app.id);
@@ -150,34 +204,40 @@ try {
   const healthCallFlood = await probeHealth(healthUrl, 40, 15);
   await bench.kernel.stopProcess(bench.org, callProc.id);
 
-  const labels = {
+  const labels: Record<string, string> = {
     dispatch: "kernel dispatch (kv get, in process)",
-    call: "container app invoke with one kv call",
+    call: `${target} app invoke with one kv call`,
     coldStart: "container cold start to first ping",
-    sqlite: "container app query SELECT 1",
+    warmWorkspaceStart: "isolate cold start in a running workspace",
+    newWorkspaceStart: "isolate first app in a new workspace",
+    sqlite: `${target} app query SELECT 1`,
     health: "HTTP health during slow SQL",
   };
-  const healthResults = {
-    healthBusyLoop: ["kernel /health during busy loop (p95)", healthBusyLoop],
-    healthMemoryBalloon: ["kernel /health during memory balloon (p95)", healthMemoryBalloon],
-    healthOutputFlood: ["kernel /health during output flood (p95)", healthOutputFlood],
-    healthCallFlood: ["kernel /health during call flood (p95)", healthCallFlood],
-  } as const;
+  const healthResults: Array<[string, ReturnType<typeof summary>]> = [
+    ["kernel /health during busy loop (p95)", healthBusyLoop],
+    ["kernel /health during memory balloon (p95)", healthMemoryBalloon],
+    ...(healthOutputFlood
+      ? ([["kernel /health during output flood (p95)", healthOutputFlood]] as [string, ReturnType<typeof summary>][])
+      : []),
+    ["kernel /health during call flood (p95)", healthCallFlood],
+  ];
 
-  console.log(`runtime ${runtime}, node ${process.version}`);
+  console.log(`target ${target}, runtime ${runtime}, node ${process.version}`);
   console.log(
     "| metric | median ms | p95 ms | min..max ms | runs | budget ms | verdict |\n|---|---|---|---|---|---|---|",
   );
-  for (const key of Object.keys(results) as (keyof typeof results)[]) {
-    const r = results[key];
+  const budgets = BUDGETS as Record<string, number>;
+  for (const key of Object.keys(results)) {
+    const r = results[key] as ReturnType<typeof summary>;
+    const budget = budgets[key] as number;
     const isP95 = key === "health";
-    const verdict = (isP95 ? r.p95 : r.median) < BUDGETS[key] ? "within" : "OVER";
+    const verdict = (isP95 ? r.p95 : r.median) < budget ? "within" : "OVER";
     console.log(
-      `| ${labels[key]} | ${r.median.toFixed(3)} | ${r.p95.toFixed(3)} | ${r.min.toFixed(3)}..${r.max.toFixed(3)} | ${r.runs} | < ${BUDGETS[key]} (${isP95 ? "p95" : "median"}) | ${verdict} |`,
+      `| ${labels[key]} | ${r.median.toFixed(3)} | ${r.p95.toFixed(3)} | ${r.min.toFixed(3)}..${r.max.toFixed(3)} | ${r.runs} | < ${budget} (${isP95 ? "p95" : "median"}) | ${verdict} |`,
     );
     if (verdict === "OVER") process.exitCode = 1;
   }
-  for (const [label, r] of Object.values(healthResults)) {
+  for (const [label, r] of healthResults) {
     const verdict = r.p95 < HEALTH_P95_BUDGET ? "within" : "OVER";
     console.log(
       `| ${label} | ${r.median.toFixed(3)} | ${r.p95.toFixed(3)} | ${r.min.toFixed(3)}..${r.max.toFixed(3)} | ${r.runs} | < ${HEALTH_P95_BUDGET} (p95) | ${verdict} |`,
@@ -199,7 +259,7 @@ try {
     5000,
   );
   await compareReads(
-    "container invoke (kv get)",
+    `${target} invoke (kv get)`,
     { auto: containerRead(warm.id), manual: containerRead(manual.id) },
     500,
   );

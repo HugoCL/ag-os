@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { SQL_DATABASE_BYTES } from "../../kernel/src/sqlite.ts";
+import type { Runtime } from "../../protocol/src/index.ts";
 import { type MakeDriver, sqliteSession } from "./fixture.ts";
 import { healthDuringSql, SLOW_SQL } from "./sqlite-health.ts";
 import type { Row } from "./suite.ts";
@@ -20,7 +21,7 @@ const SAMPLE = { value: "hola", payload: { blob: "AP8=" }, big: { integer: "9223
 const done = (value: unknown) => ({ status: "done", value });
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-export async function runSqliteSuite(makeDriver: MakeDriver): Promise<Row[]> {
+export async function runSqliteSuite(makeDriver: MakeDriver, runtime: Runtime = "container"): Promise<Row[]> {
   const rows: Row[] = [];
   const check = (id: string, pass: boolean, detail = "") =>
     rows.push({ id: `sqlite ${id}`, verdict: pass ? "PASS" : "FAIL", detail });
@@ -39,7 +40,7 @@ export async function runSqliteSuite(makeDriver: MakeDriver): Promise<Row[]> {
       detail: `${JSON.stringify(result)} | plain connection ${open ? "worked" : "failed"}${note}`,
     });
   };
-  const session = sqliteSession(makeDriver);
+  const session = sqliteSession(makeDriver, { runtime });
   const [a, b] = [session.app("Alfa"), session.app("Beta")];
   const plain = new DatabaseSync(join(session.dir, "control-probe.sqlite"));
   try {
@@ -171,7 +172,7 @@ export async function runSqliteSuite(makeDriver: MakeDriver): Promise<Row[]> {
     plain.close();
     await session.close();
   }
-  const health = await healthDuringSql(makeDriver);
+  const health = await healthDuringSql(makeDriver, runtime);
   guarded("stops timed-out statement", health.result, "sql_timeout", () => {
     const db = new DatabaseSync(":memory:");
     try {

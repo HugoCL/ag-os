@@ -557,6 +557,7 @@ export class Store {
     appId: unknown,
   ): {
     process: ProcessInfo;
+    workspaceId: WorkspaceId;
     runtime: App["runtime"];
     bundle: ProcessBundle;
     bindings: string[];
@@ -615,6 +616,7 @@ export class Store {
       const { entry } = JSON.parse(manifest?.manifest as string) as { entry: string };
       return {
         process,
+        workspaceId: app.workspace_id as WorkspaceId,
         runtime: app.runtime as App["runtime"],
         bundle: { id: bundleId, entry, files },
         bindings,

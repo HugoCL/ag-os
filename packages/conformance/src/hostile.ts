@@ -1,7 +1,5 @@
 // Guest app bundle used by the conformance suite and perf bench to exercise hostile behavior.
 const HOSTILE_SOURCE = `
-import { spawn } from "node:child_process";
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default class HostileApp {
@@ -71,12 +69,18 @@ export default class HostileApp {
     return true;
   }
 
+  busyLoopSync(ms) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+    return true;
+  }
+
   async memoryBalloon(mb) {
     const held = [];
     const stepBytes = 8 * 1024 * 1024;
     let allocated = 0;
     while (mb === 0 || allocated < mb) {
-      held.push(Buffer.alloc(stepBytes, 1));
+      held.push(new Uint8Array(stepBytes).fill(1));
       allocated += 8;
       await sleep(1);
     }
@@ -84,6 +88,7 @@ export default class HostileApp {
   }
 
   async forkBomb(count) {
+    const { spawn } = await import("node:child_process");
     const children = [];
     let spawned = 0;
     let failed = 0;
@@ -158,7 +163,7 @@ export default class HostileApp {
   }
 
   hang() {
-    return new Promise(() => {});
+    return new Promise((resolve) => setTimeout(resolve, 60_000));
   }
 }
 `;

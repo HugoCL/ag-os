@@ -53,7 +53,7 @@ export class Kernel {
 
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
-    const { process, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
+    const { process, workspaceId, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
     for (const key of Object.keys(limits) as (keyof ProcessLimits)[]) {
       limits[key] = Math.min(limits[key], this.#limits[key] ?? limits[key]);
     }
@@ -83,7 +83,7 @@ export class Kernel {
     let handle: ProcessHandle;
     try {
       handle = await this.#driver(runtime).spawn(
-        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits },
+        { processId: process.id, appId: process.appId, workspaceId, runtime, bundle, bindings, limits },
         calls,
       );
     } catch (error) {

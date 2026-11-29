@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { startLocalOwner } from "../../kernel/src/server.ts";
 import { Store } from "../../kernel/src/store.ts";
+import type { Runtime } from "../../protocol/src/index.ts";
 import { type MakeDriver, sqliteFixture } from "./fixture.ts";
 
 const run = promisify(execFile);
@@ -16,19 +17,19 @@ const cli = fileURLToPath(new URL("../../cli/src/agos.ts", import.meta.url));
 export const SLOW_SQL = `WITH RECURSIVE seq(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM seq WHERE x<70000000)
   SELECT max(x) AS n FROM seq`;
 
-export async function healthDuringSql(makeDriver: MakeDriver) {
+export async function healthDuringSql(makeDriver: MakeDriver, runtime: Runtime = "container") {
   const dir = mkdtempSync(join(tmpdir(), "agos-health-"));
   const workDir = join(dir, "runtime");
   mkdirSync(workDir);
   const store = new Store(join(dir, "control.sqlite"));
-  const app = sqliteFixture(store, store.localOrg()).app("Lenta");
+  const app = sqliteFixture(store, store.localOrg(), runtime).app("Lenta");
   await store.close();
   try {
     const server = await startLocalOwner({
       dir,
       port: 0,
       devLocalOwner: true,
-      drivers: { container: () => makeDriver({ sandbox: true, workDir }) },
+      drivers: { [runtime]: () => makeDriver({ sandbox: true, workDir }) },
     });
     try {
       const env = { ...process.env, AGOS_STATE_DIR: dir, AGOS_PORT: String(server.address.port) };
