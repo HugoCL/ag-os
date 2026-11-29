@@ -81,3 +81,18 @@ test("frames after a protocol violation in the same chunk reach no resource", as
   assert.equal(await handle.exited, "protocol_violation");
   assert.deepEqual(calls, []);
 });
+
+test("a guest that sends calls and never reads the answers is stopped", async () => {
+  const { handle } = guest(
+    `
+    process.stdin.once("data", () => {
+      process.stdin.pause();
+      process.stdout.write('{"type":"ready"}\\n');
+      for (let id = 0; id < 40; id++) process.stdout.write(${JSON.stringify(call(0))}.replace('"id":0', '"id":' + id) + "\\n");
+    });
+    setInterval(() => {}, 1000);`,
+    { status: "done", value: "x".repeat(900_000) },
+  );
+  await handle.start("main.js", ["NOTES"]);
+  assert.equal(await handle.exited, "protocol_violation");
+});

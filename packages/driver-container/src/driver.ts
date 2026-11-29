@@ -25,6 +25,8 @@ const GUEST_FILES = [
   "packages/protocol/src/ids.ts",
 ];
 const START_MS = 30_000;
+/** Answers a guest has not read yet. Past this it is not reading stdin, and the kernel stops it. */
+const MAX_UNREAD_BYTES = 16 * 1024 * 1024;
 const NOT_RUNNING = () => new GuestError("process_stopped", "El proceso no está en ejecución.");
 
 export type ContainerDriverOptions = {
@@ -207,6 +209,7 @@ export class ContainerProcess implements ProcessHandle {
 
   #send(frame: Frame) {
     this.#child.stdin.write(encodeFrame(frame));
+    if (this.#child.stdin.writableLength > MAX_UNREAD_BYTES) this.#violate();
   }
 
   #receive(frame: Frame) {
