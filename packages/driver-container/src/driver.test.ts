@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { test } from "node:test";
-import type { BundleId, ProcessSpec } from "../../protocol/src/index.ts";
+import type { BundleId, CallResult, ProcessSpec } from "../../protocol/src/index.ts";
 import { DEFAULT_LIMITS } from "../../protocol/src/index.ts";
-import { containerArgs } from "./driver.ts";
+import { ContainerProcess, containerArgs } from "./driver.ts";
 
 const spec = {
   processId: "p1",
@@ -41,4 +42,32 @@ test("the control turns every restriction off and keeps the limits", () => {
     assert.ok(!args.includes(flag), flag);
   }
   assert.ok(args.includes("--pids-limit 64"));
+});
+
+const call = (id: number) => JSON.stringify({ type: "call", id, binding: "NOTES", method: "get", args: ["k"] });
+
+/** A ContainerProcess over a node child that plays the guest with `script`, with a kernel that counts calls. */
+function guest(script: string, value: CallResult = { status: "done", value: null }) {
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
+  const calls: string[] = [];
+  const kernel = {
+    call: async (binding: string, method: string) => {
+      calls.push(`${binding}.${method}`);
+      return value;
+    },
+  };
+  return { handle: new ContainerProcess(child, `agos-test-${process.pid}`, kernel, 5000, 1024), calls };
+}
+
+test("a guest may use its bindings while it starts, before ready", async () => {
+  const { handle, calls } = guest(`
+    let step = 0;
+    process.stdin.on("data", () => {
+      step++;
+      if (step === 1) process.stdout.write(${JSON.stringify(call(0))} + "\\n");
+      else if (step === 2) process.stdout.write('{"type":"ready"}\\n');
+    });`);
+  await handle.start("main.js", ["NOTES"]);
+  assert.deepEqual(calls, ["NOTES.get"]);
+  await handle.stop();
 });

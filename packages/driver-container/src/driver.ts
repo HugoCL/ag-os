@@ -132,7 +132,7 @@ function writeBundle(codeDir: string, files: ProcessSpec["bundle"]["files"]) {
   }
 }
 
-class ContainerProcess implements ProcessHandle {
+export class ContainerProcess implements ProcessHandle {
   readonly exited: Promise<ExitReason>;
   #child: ChildProcessByStdio<Writable, Readable, Readable>;
   #name: string;
@@ -208,8 +208,7 @@ class ContainerProcess implements ProcessHandle {
 
   #receive(frame: Frame) {
     if (frame.type === "ready" && this.#ready) return this.#ready.resolve();
-    if (frame.type === "call" && !this.#ready)
-      return void this.#answer(frame.id, frame.binding, frame.method, frame.args);
+    if (frame.type === "call") return void this.#answer(frame.id, frame.binding, frame.method, frame.args);
     if (frame.type === "result" && frame.result.status !== "pending" && this.#invokes.has(frame.id)) {
       const invoke = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
