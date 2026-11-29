@@ -134,9 +134,9 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
       else if (isDisconnect || isError) setNotice("No se pudo generar la respuesta.");
       else setNotice("Respuesta completada.");
       const id = activeChatIdRef.current;
-      if (id && incomplete) {
+      if (id) {
         void loadThread(id).then((loaded) => {
-          if (loaded) setMessages(loaded);
+          if (loaded && incomplete) setMessages(loaded);
         });
       }
       onRefreshChats();
