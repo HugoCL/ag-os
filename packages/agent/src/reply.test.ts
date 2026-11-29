@@ -26,3 +26,9 @@ test("requires HTTPS for remote model endpoints and permits loopback HTTP", () =
     assert.throws(() => configure(endpoint), /requiere HTTPS o HTTP en loopback/);
   }
 });
+
+test("rejects model endpoint queries and fragments even when empty", () => {
+  for (const delimiter of ["?", "#", "?key=value", "#section"]) {
+    assert.throws(() => configure(`https://models.example.test/v1${delimiter}`), /consulta ni fragmento/);
+  }
+});

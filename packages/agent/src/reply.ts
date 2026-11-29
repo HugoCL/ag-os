@@ -15,8 +15,8 @@ export function modelConfig(env: NodeJS.ProcessEnv = process.env) {
     (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
     url.username ||
     url.password ||
-    url.search ||
-    url.hash
+    endpoint.includes("?") ||
+    endpoint.includes("#")
   ) {
     throw new Error("AGOS_MODEL_ENDPOINT requiere HTTPS o HTTP en loopback, sin credenciales, consulta ni fragmento.");
   }
