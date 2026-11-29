@@ -24,7 +24,7 @@ scripts/kernel-spine/11-scenario.sh
 
 The command fetches missing base images and installs locked dependencies while building the test image. It then starts the kernel and a test identity provider, runs the [milestone checks](.scratch/kernel-spine/spec.md#done-means), and removes the test state. Each check prints a result. A failure exits nonzero.
 
-During the checks, the kernel and identity provider share a container on a Docker `--internal` bridge. They talk over loopback. The production drivers launch apps and workerd boundaries with `--network none`. Unsandboxed conformance controls stay on the internal bridge and use a local DNS and HTTP fixture. The other conformance jobs still run the public network probes. To verify the bridge blocks outbound requests, the scenario requests the same HTTP fixture on a separate internal bridge. It must respond on its own bridge and be unreachable from the kernel's bridge.
+During the checks, the kernel and identity provider share a container on a Docker `--internal` bridge. They talk over loopback. The production drivers launch apps and workerd boundaries with `--network none`. Unsandboxed conformance controls stay on the internal bridge and use a local fixture for HTTP and TCP. The other conformance jobs still run the public HTTP, TCP, and DNS probes. To verify the bridge blocks outbound requests, the scenario requests an HTTP fixture on a separate internal bridge. It must respond on its own bridge and be unreachable from the kernel's bridge.
 
 Run the scenario only on a trusted checkout. The test runner needs the local Docker socket to launch guest containers. Guests do not receive the socket. The test issuer does not authenticate real users, and the command does not publish any ports.
 

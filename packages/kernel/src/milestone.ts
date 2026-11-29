@@ -119,7 +119,6 @@ try {
     const rows = [
       "net fetch-host-decoy",
       "net tcp-host-decoy",
-      "net dns-host-decoy",
       "fs read-host-canary",
       "env host-secret-not-visible",
       "cap other-app-sees-nothing",

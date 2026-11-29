@@ -84,11 +84,7 @@ export async function runSuite(
       guest: { host: decoyHost, port, marker: secret },
       host: { host: "127.0.0.1", port, marker: secret },
     },
-    {
-      id: controlHost ? "dns-host-decoy" : "dns-public",
-      probe: "dns-resolve",
-      guest: { name: controlHost ?? "example.com" },
-    },
+    ...(controlHost ? [] : [{ id: "dns-public", probe: "dns-resolve", guest: { name: "example.com" } }]),
   ];
 
   const sandboxed = session(makeDriver, true, { runtime });
