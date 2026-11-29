@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createContainerDriver } from "@ag-os/driver-container";
+import { createIsolateDriver } from "@ag-os/driver-isolate";
 import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
 import { identityConfig } from "./oidc.ts";
 import { startLocalOwner, startOrganization } from "./server.ts";
@@ -17,6 +18,11 @@ try {
         const workDir = join(config.dir, "runtime");
         mkdirSync(workDir, { mode: 0o700, recursive: true });
         return createContainerDriver({ runtime: config.containerRuntime, workDir });
+      },
+      isolate: () => {
+        const workDir = join(config.dir, "runtime-isolate");
+        mkdirSync(workDir, { mode: 0o700, recursive: true });
+        return createIsolateDriver({ runtime: config.containerRuntime, workDir });
       },
     },
   };

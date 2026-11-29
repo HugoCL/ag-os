@@ -53,7 +53,7 @@ export class Kernel {
 
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
-    const { process, runtime, bundle, bindings } = this.#store.startProcess(scope, appId);
+    const { process, workspaceId, runtime, bundle, bindings } = this.#store.startProcess(scope, appId);
     const clock = this.#clock ?? (() => performance.now());
     const limiter = new CallLimiter(this.#limits.maxConcurrentCalls, this.#limits.maxCallsPerSecond, clock);
     const lastRefusalAudit = new Map<string, number>();
@@ -80,7 +80,7 @@ export class Kernel {
     let handle: ProcessHandle;
     try {
       handle = await this.#driver(runtime).spawn(
-        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: this.#limits },
+        { processId: process.id, appId: process.appId, workspaceId, runtime, bundle, bindings, limits: this.#limits },
         calls,
       );
     } catch (error) {

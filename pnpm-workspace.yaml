@@ -12,6 +12,9 @@ enableGlobalVirtualStore: false
 # Fail the install when a dependency has an unreviewed build script.
 strictDepBuilds: true
 dangerouslyAllowAllBuilds: false
+# workerd's postinstall swaps the placeholder bin/workerd for the real platform binary.
+allowBuilds:
+  workerd: true
 # Refuse transitive dependencies that come from git or tarball URLs.
 blockExoticSubdeps: true
 # Only install releases that are at least 3 days old (minutes), and fail instead of falling back.

@@ -1,0 +1,189 @@
+// Runs inside the second-boundary container as PID 1.
+// Bridges newline-delimited JSON on stdin/stdout to workerd over authenticated local Unix sockets.
+import { spawn } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
+import http from "node:http";
+import { createInterface } from "node:readline";
+
+const SUPERVISOR_SOCK = "/tmp/s.sock";
+const KERNEL_SOCK = "/tmp/k.sock";
+
+const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const pendingCalls = new Map();
+const specs = new Map();
+let nextCallId = 0;
+let supervisorToken = "";
+let kernelToken = "";
+let initialized = false;
+let workerdExited = false;
+
+function tokenMatches(actual, expected) {
+  if (typeof actual !== "string" || !expected) return false;
+  const a = Buffer.from(actual);
+  const b = Buffer.from(expected);
+  return a.byteLength === b.byteLength && timingSafeEqual(a, b);
+}
+
+function askSupervisor(method, pathname, body) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        socketPath: SUPERVISOR_SOCK,
+        method,
+        path: pathname,
+        headers: {
+          "content-type": "application/json",
+          "x-agos-token": supervisorToken,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 500, text: Buffer.concat(chunks).toString("utf8") }));
+      },
+    );
+    req.on("error", () =>
+      resolve({
+        status: 599,
+        text: JSON.stringify({ status: "error", code: "supervisor_unavailable", message: "Supervisor no disponible." }),
+      }),
+    );
+    req.end(body);
+  });
+}
+
+function startKernelSocket() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      if (!tokenMatches(req.headers["x-agos-token"], kernelToken)) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "error", code: "unauthorized", message: "No autorizado." }));
+        return;
+      }
+      const chunks = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        const url = req.url ?? "";
+        if (req.method === "GET" && url.startsWith("/spec/")) {
+          const processId = url.slice("/spec/".length);
+          const spec = specs.get(processId);
+          if (!spec) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ status: "error", code: "unknown_process", message: "Proceso desconocido." }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(spec));
+          return;
+        }
+        if (req.method === "POST" && url === "/call") {
+          try {
+            const { processId, binding, method, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const id = nextCallId++;
+            pendingCalls.set(id, res);
+            send({ type: "call", id, processId, binding, method, args });
+          } catch {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ status: "error", code: "bad_request", message: "Solicitud no válida." }));
+          }
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "error", code: "not_found", message: "Ruta desconocida." }));
+      });
+    });
+    server.listen(KERNEL_SOCK, resolve);
+  });
+}
+
+async function handleInit(message) {
+  supervisorToken = message.supervisorToken;
+  kernelToken = message.kernelToken;
+  const configPath = message.control ? "/boundary/config-control.capnp" : "/boundary/config.capnp";
+  await startKernelSocket();
+  const workerd = spawn("/boundary/workerd", ["serve", "--experimental", configPath], {
+    env: {
+      AGOS_SUPERVISOR_TOKEN: supervisorToken,
+      AGOS_KERNEL_TOKEN: kernelToken,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  // Forward workerd stdout and stderr to relay stderr so workerd never corrupts the JSON-line stdout channel.
+  workerd.stdout.pipe(process.stderr);
+  workerd.stderr.pipe(process.stderr);
+  workerd.on("exit", (code, signal) => {
+    workerdExited = true;
+    send({ type: "exited", code, signal });
+    process.exit(signal === "SIGKILL" || code === 137 || code === 134 ? 137 : (code ?? 1));
+  });
+  for (;;) {
+    const res = await askSupervisor("GET", "/ping");
+    if (res.status === 200) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  send({ type: "ready" });
+}
+
+function parseResult(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { status: "error", code: "app_error", message: "Respuesta no válida del supervisor." };
+  }
+}
+
+createInterface({ input: process.stdin }).on("line", async (line) => {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    process.exit(2);
+  }
+  if (!initialized) {
+    if (message.type !== "init" || !message.supervisorToken || !message.kernelToken) process.exit(2);
+    initialized = true;
+    await handleInit(message);
+    return;
+  }
+  if (message.type === "call_result") {
+    const res = pendingCalls.get(message.id);
+    if (!res) return;
+    pendingCalls.delete(message.id);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(message.result));
+    return;
+  }
+  if (message.type === "ping") {
+    const res = await askSupervisor("GET", "/ping");
+    send({ type: "pong", id: message.id, ok: res.status === 200 });
+    return;
+  }
+  if (message.type === "load") {
+    specs.set(message.processId, message.spec);
+    try {
+      const res = await askSupervisor("POST", `/load/${encodeURIComponent(message.processId)}`, "{}");
+      if (res.status === 599) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        if (workerdExited) return;
+      }
+      send({ type: "load_result", id: message.id, result: parseResult(res.text) });
+    } finally {
+      specs.delete(message.processId);
+    }
+    return;
+  }
+  if (message.type === "invoke") {
+    const res = await askSupervisor(
+      "POST",
+      `/invoke/${encodeURIComponent(message.processId)}`,
+      JSON.stringify({ method: message.method, args: message.args }),
+    );
+    if (res.status === 599) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (workerdExited) return;
+    }
+    send({ type: "invoke_result", id: message.id, result: parseResult(res.text) });
+  }
+});
+
+process.stdin.on("end", () => process.exit(0));

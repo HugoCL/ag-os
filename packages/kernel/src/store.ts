@@ -384,7 +384,13 @@ export class Store {
   startProcess(
     scope: Scope,
     appId: unknown,
-  ): { process: ProcessInfo; runtime: App["runtime"]; bundle: ProcessBundle; bindings: string[] } {
+  ): {
+    process: ProcessInfo;
+    workspaceId: WorkspaceId;
+    runtime: App["runtime"];
+    bundle: ProcessBundle;
+    bindings: string[];
+  } {
     const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
       const app =
@@ -436,7 +442,13 @@ export class Store {
         .run(org, process.id, process.appId);
       this.#appendAudit(org, "process.start", process.id, { appId: process.appId, bindings }, actor ?? undefined);
       const { entry } = JSON.parse(manifest?.manifest as string) as { entry: string };
-      return { process, runtime: app.runtime as App["runtime"], bundle: { id: bundleId, entry, files }, bindings };
+      return {
+        process,
+        workspaceId: app.workspace_id as WorkspaceId,
+        runtime: app.runtime as App["runtime"],
+        bundle: { id: bundleId, entry, files },
+        bindings,
+      };
     });
   }
 
