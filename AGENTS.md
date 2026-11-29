@@ -2,13 +2,14 @@
 
 ag-os is one place to work with agents, generative apps, and artifacts. It deploys in closed environments, personal or enterprise. It takes its security model and its app model from Cloudflare OS, and it does not depend on workerd alone.
 
-The product code starts in `packages/`, with `packages/protocol` so far. The repository also holds the design, a throwaway prototype, the tickets for the first milestone, and the skills that agents use to work here.
+The product code lives in `packages/`. The repository also holds the architecture, decision records, prototypes under `spikes/`, feature tickets under `.scratch/`, and the skills that agents use to work here.
 
 ## Start here
 
-1. Read `.scratch/kernel-spine/spec.md`. It lists what to read next and the rules for every ticket.
-2. Take the lowest numbered ticket in `.scratch/kernel-spine/issues/` that is not done.
-3. Follow the phase table below.
+1. Find the feature directory under `.scratch/` that still has open tickets. Every ticket in `.scratch/kernel-spine/` is done, and open work is in `.scratch/chat-shell/`.
+2. Read that feature's `spec.md`. It lists the landing order, scope, and verification rules.
+3. Take the lowest numbered ticket in its `issues/` directory whose `Status:` is not `done`.
+4. Follow the phase table below.
 
 | Read | For |
 |---|---|
@@ -29,7 +30,14 @@ Node 26 or later and pnpm 11 or later. Use pnpm, never npm.
 | `pnpm skills:check` | Validates skill names and frontmatter, the lock, content hashes, and that `docs/skills.md` is fresh. A vendored skill that was edited by hand fails. |
 | `pnpm skills:sync [ids] [--update]` | Installs or refreshes vendored skills from `scripts/skills/sources.json` and regenerates `docs/skills.md`. |
 | `pnpm skills:link` | Claude Code only. Links `.agents/skills` into `.claude/skills`, which is ignored by git. |
-| `pnpm check` | Lint, types, tests, and the skill check. CI runs it on every pull request. |
+| `pnpm check` | Lint, types, Shell build, tests, and the skill check. CI runs it on every pull request. |
+
+Platform notes for `pnpm check` and `pnpm test`:
+
+- App SQLite workers (`packages/kernel/src/sqlite.ts`, ADR 0010) apply a 256 MiB data limit with `ulimit -d`, which macOS rejects. App `sqlite` state and its tests need a Linux host today.
+- The isolate driver (`packages/driver-isolate/src/driver.ts`, ADR 0005) copies the host's `workerd` binary into a Linux container image, so it needs a Linux host of the same architecture.
+- `Store` refuses new bundles and writes that add app data when the data volume has less than 10% free space. Disk-backed tests in `pnpm test` fail on a volume with less than 10% free.
+- On macOS, `pnpm lint`, `pnpm typecheck`, `pnpm --filter @ag-os/shell build`, and `pnpm skills:check` run without those runtime paths.
 
 The prototype in `spikes/runtime/` is its own pnpm project. Its `README.md` has its commands.
 
@@ -59,7 +67,7 @@ Tickets are committed Markdown, so that every agent and person sees the same sta
 | Implement | `$poteto-mode` with its Feature playbook, `$tdd`, `$ponytail` |
 | Prototype | `$poteto-mode` with its Prototype playbook, in a directory under `spikes/` |
 | Measure | `$benchmark-checklist` before you report a number |
-| Verify | `$control-cli` for the `agos` command line, `$control-ui` once a web interface exists |
+| Verify | `$control-cli` for the `agos` command line, `$control-ui` for the Shell web interface |
 | Write | `$technical-writing` and `$unslop` for docs, tickets, commit messages, and pull request bodies |
 | Before review | `$deslop`, then `$make-pr-easy-to-review` |
 | Review | `$thermo-nuclear-code-quality-review` for maintainability, `$ponytail-review` for the change, with seats and models from `$subagent-routing` |
