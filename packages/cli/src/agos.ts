@@ -82,7 +82,7 @@ type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<Api>>) => PromiseLi
 
 function command([group, action, ...args]: string[]): Invoke {
   const [first, second, third, fourth, fifth] = args;
-  switch (`${group} ${action}`) {
+  switch (group === "action" ? group : `${group} ${action}`) {
     case "workspace create":
       if (first !== undefined && args.length === 1) return (api) => api.createWorkspace(first);
       break;
@@ -142,16 +142,13 @@ function command([group, action, ...args]: string[]): Invoke {
     case "grant revoke":
       if (first !== undefined && args.length === 1) return (api) => api.revokeGrant(first);
       break;
-    case "action list":
-      if (args.length === 0) return (api) => api.listActions();
-      if (args.length === 1) return (api) => api.listActions(first);
-      break;
-    case "action approve":
-    case "action deny":
-    case "action retry":
-    case "action drop":
-      if (first !== undefined && args.length === 1) {
-        if (action !== "approve" && action !== "deny" && action !== "retry" && action !== "drop") break;
+    case "action":
+      if (action === "list" && args.length <= 1) return (api) => api.listActions(first);
+      if (
+        first !== undefined &&
+        args.length === 1 &&
+        (action === "approve" || action === "deny" || action === "retry" || action === "drop")
+      ) {
         return (api) => {
           if (action === "retry")
             console.error("La primera ejecución puede haber surtido efecto. El reintento puede repetirlo.");

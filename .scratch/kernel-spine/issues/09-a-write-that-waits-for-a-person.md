@@ -20,8 +20,8 @@
 - [x] Revoking the grant denies its pending actions.
 - [x] Each transition writes an audit event that names the person who decided, or the kernel when the kernel decided.
 - [x] Unit. The reducer has a test for every allowed and every refused transition, and `pnpm check` is green.
-- [ ] Live. A scenario script makes a pending write, shows that the resource did not change, approves it, and shows the change. Its output is in the pull request.
-- [ ] Perf. The bench shows that a read under a `manual` grant costs the same as under an `auto` grant, inside the run to run range.
+- [x] Live. A scenario script makes a pending write, shows that the resource did not change, approves it, and shows the change. Its output is in the pull request.
+- [x] Perf. The bench shows that a read under a `manual` grant costs the same as under an `auto` grant, inside the run to run range.
 
 ## Decisions already made
 

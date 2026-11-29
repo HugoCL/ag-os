@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Kernel } from "../../kernel/src/kernel.ts";
 import { Store } from "../../kernel/src/store.ts";
-import type { BundleFile, JsonValue, OrgId, ProcessId, RuntimeDriver } from "../../protocol/src/index.ts";
+import type { Approval, BundleFile, JsonValue, OrgId, ProcessId, RuntimeDriver } from "../../protocol/src/index.ts";
 
 /** The guest app of the runtime spike, read as it is: the suite runs it with no change to its logic. */
 const SPIKE_APP = new URL("../../../spikes/runtime/harness/app/", import.meta.url);
@@ -24,10 +24,10 @@ export function session(makeDriver: MakeDriver, sandbox: boolean) {
   const org = store.createOrg();
   const workspace = store.createWorkspace(org, "Conformidad");
   const bundle = store.uploadBundle(org, "server.js", spikeApp);
-  const app = (name: string, methods = ["get", "put"]) => {
+  const app = (name: string, methods = ["get", "put"], approval: Approval = "auto") => {
     const created = store.createApp(org, name, workspace.id, bundle.id, "container");
     const resource = store.createResource(org, workspace.id, "kv");
-    const grant = store.createGrant(org, created.id, resource.id, "NOTES", methods);
+    const grant = store.createGrant(org, created.id, resource.id, "NOTES", methods, approval);
     return { app: created, grant };
   };
   return {
