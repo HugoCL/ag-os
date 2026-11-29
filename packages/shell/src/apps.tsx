@@ -246,7 +246,7 @@ function AccessPanel({
     const code = new URLSearchParams(window.location.hash.slice(1)).get("link");
     if (!code) return;
     window.history.replaceState(null, "", window.location.pathname);
-    const binding = sessionStorage.getItem(browserKey);
+    const [providerId, binding] = (sessionStorage.getItem(browserKey) ?? "").split(":");
     sessionStorage.removeItem(browserKey);
     setPending(true);
     void post(`${path}/complete`, { code, binding })
@@ -256,12 +256,17 @@ function AccessPanel({
         if (!latest.ok) throw new Error();
         const settings = (await latest.json()) as AppAccess;
         onChange(settings);
-        setSelected(settings.providers.find(({ linked }) => linked)?.id ?? selected);
+        setSelected(
+          settings.providers.find(({ id, linked }) => id === providerId && linked)?.id ??
+            settings.active ??
+            settings.providers[0]?.id ??
+            "",
+        );
         setNotice("Cuenta vinculada.");
       })
       .catch(() => setError("No se pudo confirmar la cuenta vinculada. Vuelve a iniciar la vinculación."))
       .finally(() => setPending(false));
-  }, [browserKey, onChange, path, selected]);
+  }, [browserKey, onChange, path]);
 
   async function update(action: "link" | "activate" | "restore" | "unlink") {
     setPending(true);
@@ -271,7 +276,7 @@ function AccessPanel({
       const body: Record<string, unknown> = action === "restore" ? {} : { provider: selected };
       if (action === "link") {
         const binding = crypto.randomUUID();
-        sessionStorage.setItem(browserKey, binding);
+        sessionStorage.setItem(browserKey, `${selected}:${binding}`);
         body.binding = binding;
       }
       const response = await post(`${path}/${action}`, body);
