@@ -141,8 +141,6 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
     if (request.headers.origin !== undefined && !originAllowed(request)) return response.writeHead(403).end();
 
     if (request.method === "GET" && url.pathname === "/auth/login") {
-      const previous = readCookie(request, attemptName);
-      if (previous) attempts.delete(previous);
       const browser = oidc.randomState();
       const attempt: Attempt = {
         id: randomUUID(),
@@ -160,8 +158,13 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
         code_challenge_method: "S256",
         code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
       });
-      const oldest = attempts.keys().next().value;
-      if (attempts.size >= MAX_ATTEMPTS && oldest !== undefined) attempts.delete(oldest);
+      const previous = readCookie(request, attemptName);
+      if (previous) attempts.delete(previous);
+      const now = Date.now();
+      for (const [key, pending] of attempts) {
+        if (pending.expires <= now) attempts.delete(key);
+      }
+      if (attempts.size >= MAX_ATTEMPTS) return response.writeHead(503).end("Intenta iniciar sesión más tarde.");
       attempts.set(browser, attempt);
       return response
         .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })

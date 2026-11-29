@@ -199,6 +199,19 @@ test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket
   }
 });
 
+test("sign-in capacity rejects new requests without cancelling an in-flight callback", {
+  timeout: 25_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const { callback, attempt } = await app.begin("member@example.test");
+  for (let i = 1; i < 256; i++) assert.equal((await app.request("/auth/login")).status, 303);
+  assert.equal((await app.request("/auth/login")).status, 503);
+  assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 200);
+  assert.equal((await app.request("/auth/login")).status, 303);
+});
+
 test("CLI bearer tokens are named, hashed, expiring and revocable; sessions expire on open sockets", {
   timeout: 25_000,
 }, async (t) => {
