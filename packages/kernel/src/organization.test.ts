@@ -185,10 +185,12 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
   const foreign = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
   const owner = await app.signIn("owner@example.test");
-  const recipient = await app.signIn("recipient@example.test");
-  const otherLocalPart = await app.signIn("Recipient@example.test");
+  const recipientEmail = "recipient@οσ-test.test";
+  const recipient = await app.signIn(recipientEmail);
+  const otherLocalPart = await app.signIn("Recipient@οσ-test.test");
+  const differentIdnaDomain = await app.signIn("recipient@ος-test.test");
   const uninvited = await app.signIn("stranger@example.test");
-  const otherOrg = await foreign.signIn("recipient@example.test");
+  const otherOrg = await foreign.signIn(recipientEmail);
   await foreign.signIn("foreign-only@example.test");
   const createChat = async () => {
     const response = await app.request("/shell/api/chats", {
@@ -216,7 +218,7 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
     assert.equal(result.status, 200);
     return (await result.json()) as { version: string; snapshot: { title: string; messages: unknown[] } };
   };
-  const issue = (path: string, version: string, email = "recipient@example.test", origin = app.origin) =>
+  const issue = (path: string, version: string, email = recipientEmail, origin = app.origin) =>
     app.request(path, {
       method: "POST",
       headers: { cookie: owner, origin, "Content-Type": "application/json" },
@@ -231,22 +233,21 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   const current = await preview(previewPath);
   assert.equal(current.snapshot.messages.length, 4);
   assert.equal((await issue(previewPath, current.version, "foreign-only@example.test")).status, 404);
-  assert.equal(
-    (await issue(previewPath, current.version, "recipient@example.test", "https://foreign.test")).status,
-    403,
-  );
-  assert.equal((await issue(previewPath, current.version, "RECIPIENT@example.test")).status, 404);
-  const grant = await issue(previewPath, current.version, "recipient@EXAMPLE.TEST");
+  assert.equal((await issue(previewPath, current.version, recipientEmail, "https://foreign.test")).status, 403);
+  assert.equal((await issue(previewPath, current.version, "RECIPIENT@xn---test-qce2a.test")).status, 404);
+  assert.equal((await issue(previewPath, current.version, "recipient@ΟΣ-TEST.test/path")).status, 404);
+  const grant = await issue(previewPath, current.version, "recipient@ΟΣ-TEST.test");
   assert.equal(grant.status, 201);
   const { id } = (await grant.json()) as { id: string };
   const share = `/shell/api/shared-chats/${id}`;
   const recipientPage = `/shell/shared-chats/${id}`;
-  const login = await app.begin("recipient@example.test", `/auth/shell/login?next=${recipientPage}`);
+  const login = await app.begin(recipientEmail, `/auth/shell/login?next=${recipientPage}`);
   assert.equal((await get(login.callback.href, login.attempt)).headers.get("location"), recipientPage);
   assert.equal((await app.request(share)).status, 401);
   assert.equal((await get(share, owner)).status, 404);
   assert.equal((await get(share, uninvited)).status, 404);
   assert.equal((await get(share, otherLocalPart)).status, 404);
+  assert.equal((await get(share, differentIdnaDomain)).status, 404);
   assert.equal((await foreign.request(share, { headers: { cookie: otherOrg } })).status, 404);
   assert.equal((await get(chat, recipient)).status, 404);
   assert.equal((await get(share.replace(id, "a".repeat(36)), recipient)).status, 404);
@@ -257,9 +258,7 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   const createdAt = ownerGrants.grants[0]?.createdAt;
   assert.equal(typeof createdAt, "number");
   assert.deepEqual(ownerGrants, {
-    grants: [
-      { id, title: current.snapshot.title, recipientEmail: "recipient@example.test", createdAt, revokedAt: null },
-    ],
+    grants: [{ id, title: current.snapshot.title, recipientEmail, createdAt, revokedAt: null }],
   });
   const allowed = await get(share, recipient);
   assert.equal(allowed.status, 200);

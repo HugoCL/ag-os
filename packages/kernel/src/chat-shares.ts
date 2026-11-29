@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { domainToASCII } from "node:url";
 import type { Identity } from "@ag-os/protocol";
 import type { Audit } from "./audit.ts";
 import type { ChatStore } from "./chat-store.ts";
@@ -10,6 +11,10 @@ type Snapshot = { title: string; messages: SnapshotMessage[] };
 type Unavailable = { status: "not_found" | "private" | "empty" | "streaming" };
 
 export const sharedChatPath = /^\/shell\/shared-chats\/[0-9a-f-]{36}$/u;
+
+function canonicalDomain(domain: string): string {
+  return /[%/\\?#\s\p{Cc}]/u.test(domain) ? "" : domainToASCII(domain).toLowerCase();
+}
 
 export class ChatShares {
   #db: DatabaseSync;
@@ -45,11 +50,12 @@ export class ChatShares {
       const separator = email.lastIndexOf("@");
       if (separator <= 0 || separator === email.length - 1) return { status: "recipient_unavailable" } as const;
       const local = email.slice(0, separator + 1);
-      const domain = email.slice(separator + 1).toLowerCase();
+      const domain = canonicalDomain(email.slice(separator + 1));
+      if (!domain) return { status: "recipient_unavailable" } as const;
       const recipients = this.#db
         .prepare("SELECT id, email FROM user WHERE org_id = ? AND substr(email, 1, length(?)) = ?")
         .all(user.orgId, local, local)
-        .filter((row) => typeof row.email === "string" && row.email.slice(separator + 1).toLowerCase() === domain);
+        .filter((row) => typeof row.email === "string" && canonicalDomain(row.email.slice(separator + 1)) === domain);
       const recipient = recipients[0];
       if (
         recipients.length !== 1 ||
