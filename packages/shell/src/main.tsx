@@ -129,11 +129,12 @@ function ChatThread({ chatId, workspaceId, onChatCreated, onRefreshChats, onBack
   const { messages, setMessages, status, sendMessage, stop } = useChat({
     transport,
     onFinish({ isAbort, isDisconnect, isError }) {
+      const incomplete = isAbort || isDisconnect || isError;
       if (isAbort) setNotice("Respuesta detenida.");
       else if (isDisconnect || isError) setNotice("No se pudo generar la respuesta.");
       else setNotice("Respuesta completada.");
       const id = activeChatIdRef.current;
-      if (id) {
+      if (id && incomplete) {
         void loadThread(id).then((loaded) => {
           if (loaded) setMessages(loaded);
         });
