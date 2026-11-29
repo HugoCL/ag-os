@@ -295,6 +295,7 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
   const sandbox = options.sandbox ?? true;
   let image: Promise<string> | undefined;
   const live = new Set<ContainerProcess>();
+  let closed = false;
   return {
     runtime: "container",
     async spawn(spec: ProcessSpec, kernel: GuestCalls): Promise<ProcessHandle> {
@@ -302,11 +303,13 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
       image.catch(() => {
         image = undefined;
       });
+      if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
       const name = `agos-${randomUUID()}`;
       const codeDir = mkdtempSync(join(options.workDir, "code-"));
       try {
         writeBundle(codeDir, spec.bundle.files);
         const args = containerArgs(spec, { runtime: options.runtime, image: await image, codeDir, name, sandbox });
+        if (closed) throw new GuestError("start_failed", "La app no pudo iniciar.");
         const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
         const handle = new ContainerProcess(child, name, kernel, spec.limits.invokeMs, spec.limits.stderrBytes);
         live.add(handle);
@@ -327,6 +330,7 @@ export function createContainerDriver(options: ContainerDriverOptions): RuntimeD
       }
     },
     async shutdown() {
+      closed = true;
       await Promise.all([...live].map((handle) => handle.stop()));
     },
   };
