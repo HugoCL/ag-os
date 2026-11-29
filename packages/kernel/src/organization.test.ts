@@ -173,11 +173,12 @@ test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket
       }
     });
   }
-  await t.test("sign-in 401 for wrong state or a different browser", async () => {
+  await t.test("sign-in 401 for wrong state or a different browser; one audit entry per attempt", async () => {
     const { callback, attempt } = await app.begin("member@example.test");
     assert.equal((await app.request(callback.href)).status, 401);
     const wrong = new URL(callback);
     wrong.searchParams.set("state", "wrong");
+    assert.equal((await app.request(wrong.href, { headers: { cookie: attempt } })).status, 401);
     assert.equal((await app.request(wrong.href, { headers: { cookie: attempt } })).status, 401);
   });
   const events = await adminObject.listAudit();

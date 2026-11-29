@@ -52,6 +52,10 @@ export class IdentityStore {
 
   refuse(org: OrgId, issuer: string, subject: string | undefined, attempt: string) {
     transaction(this.#db, () => {
+      const recorded = this.#db
+        .prepare("SELECT 1 FROM audit_event WHERE org_id = ? AND subject_id = ? AND kind = 'auth.refused'")
+        .get(org, attempt);
+      if (recorded) return;
       const user =
         subject === undefined
           ? undefined

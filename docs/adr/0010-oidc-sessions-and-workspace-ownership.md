@@ -8,7 +8,7 @@ Status. Proposed in ticket 08.
 - Put the kernel behind a TLS reverse proxy. Keep the login state, nonce, and PKCE verifier in a short-lived encrypted browser cookie, with a key generated at kernel startup. The provider enforces single use of its authorization code. The callback does not authenticate with a pre-existing session cookie. Cookie-authenticated WebSocket upgrades and logout require an exact allowed `Origin`.
 - Hash random sessions and named API tokens with SHA-256. A session can mint a token; an API token cannot mint more tokens. Resolve credentials on each call rather than only at upgrade.
 - Enforce org and owner scope in the store and the running-process lookup. Keep deduplicated bundle content separate from per-user rights to name a bundle ID. Keep workspaces and bundles written in local owner mode in that mode's scope. Admins can read the org audit, not take ownership of other workspaces.
-- Audit rejected sign-in attempts under an existing user only if the provider identity passed validation. Otherwise record `anonymous` and an attempt ID. Do not attribute unsigned, untrusted, or missing claims to a person.
+- Audit a rejection once per sign-in attempt. Name an existing user only if the provider identity passed validation. Otherwise record `anonymous` and the attempt ID. Do not attribute unsigned, untrusted, or missing claims to a person.
 
 ## Consequences
 
