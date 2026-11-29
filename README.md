@@ -44,7 +44,7 @@ Run `pnpm --filter @ag-os/kernel start` behind a TLS reverse proxy that forwards
 
 Visit `/auth/login` on the public kernel origin to sign in. Open `/rpc` over WebSocket from an allowed, same-site browser origin; the browser supplies the session cookie. Sign out with `POST /auth/logout` from that origin, including credentials. The API returns the caller through `whoAmI()`, and `admin()` returns the admin object or `null`.
 
-Rate-limit `/auth/login` at the reverse proxy by client IP; the kernel keeps a bounded pool and refuses new attempts when it is full rather than dropping in-progress sign-ins.
+Rate-limit `/auth/login` at the reverse proxy by client IP. Unfinished sign-ins use a short-lived encrypted cookie, not a shared server-side pool.
 
 From a signed-in browser RPC client, call `createApiToken("terminal", 3600)` to get a token valid for one hour. Copy the `token` field when it is returned; `listApiTokens()` shows metadata only. Set `AGOS_URL` to the kernel's public HTTPS origin and provide the token in `AGOS_API_TOKEN` through your shell or secret manager. Verify with `pnpm agos identity show`. Use `pnpm agos token list` and `pnpm agos token revoke <token-id>` to manage your tokens.
 

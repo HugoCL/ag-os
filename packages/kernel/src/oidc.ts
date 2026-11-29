@@ -1,13 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OrgId } from "@ag-os/protocol";
 import { API_TOKEN } from "@ag-os/protocol";
+import { EncryptJWT, jwtDecrypt } from "jose";
 import * as oidc from "openid-client";
 import type { IdentityStore } from "./identity-store.ts";
 
 const CALLBACK = "/auth/callback";
 const ATTEMPT_TTL = 600;
-const MAX_ATTEMPTS = 256;
+const ATTEMPT_HEADER = { alg: "dir", enc: "A256GCM", typ: "agos-oidc-attempt+jwt" };
 
 type TokenAuthMethod = "client_secret_basic" | "client_secret_post";
 
@@ -72,7 +73,6 @@ export function identityConfig(env: NodeJS.ProcessEnv = process.env) {
 }
 
 type Config = ReturnType<typeof identityConfig>;
-type Attempt = { id: string; state: string; nonce: string; verifier: string; expires: number };
 export type Credential = { kind: "session" | "api_token"; value: string };
 
 function readCookie(request: IncomingMessage, name: string) {
@@ -80,9 +80,7 @@ function readCookie(request: IncomingMessage, name: string) {
     ?.split(";")
     .map((pair) => pair.trim())
     .filter((pair) => pair.startsWith(`${name}=`));
-  if (matches?.length !== 1) return undefined;
-  const value = matches[0]?.slice(name.length + 1) ?? "";
-  return API_TOKEN.test(value) ? value : undefined;
+  if (matches?.length === 1) return matches[0]?.slice(name.length + 1);
 }
 
 export async function createOidc(config: Config, store: IdentityStore, org: OrgId) {
@@ -127,9 +125,35 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
     }
   }
 
-  const attempts = new Map<string, Attempt>();
+  const attemptKey = randomBytes(32);
+  async function readAttempt(request: IncomingMessage) {
+    const value = readCookie(request, attemptName);
+    if (!value || value.length > 1024) return;
+    try {
+      const { payload } = await jwtDecrypt(value, attemptKey, {
+        typ: ATTEMPT_HEADER.typ,
+        keyManagementAlgorithms: [ATTEMPT_HEADER.alg],
+        contentEncryptionAlgorithms: [ATTEMPT_HEADER.enc],
+        requiredClaims: ["exp", "jti"],
+      });
+      const { jti, state, nonce, verifier } = payload;
+      if (
+        typeof jti === "string" &&
+        typeof state === "string" &&
+        typeof nonce === "string" &&
+        typeof verifier === "string"
+      ) {
+        return { id: jti, state, nonce, verifier };
+      }
+    } catch {
+      return;
+    }
+  }
   const originAllowed = (request: IncomingMessage) => config.origins.has(request.headers.origin ?? "");
-  const session = (request: IncomingMessage) => readCookie(request, sessionName);
+  const session = (request: IncomingMessage) => {
+    const value = readCookie(request, sessionName);
+    return value && API_TOKEN.test(value) ? value : undefined;
+  };
   const issuer = client.serverMetadata().issuer;
   const authenticate = ({ kind, value }: Credential) => store.authenticate(org, issuer, kind, value);
 
@@ -141,13 +165,10 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
     if (request.headers.origin !== undefined && !originAllowed(request)) return response.writeHead(403).end();
 
     if (request.method === "GET" && url.pathname === "/auth/login") {
-      const browser = oidc.randomState();
-      const attempt: Attempt = {
-        id: randomUUID(),
+      const attempt = {
         state: oidc.randomState(),
         nonce: oidc.randomNonce(),
         verifier: oidc.randomPKCECodeVerifier(),
-        expires: Date.now() + ATTEMPT_TTL * 1000,
       };
       const destination = oidc.buildAuthorizationUrl(client, {
         redirect_uri: config.redirect.href,
@@ -158,28 +179,21 @@ export async function createOidc(config: Config, store: IdentityStore, org: OrgI
         code_challenge_method: "S256",
         code_challenge: await oidc.calculatePKCECodeChallenge(attempt.verifier),
       });
-      const previous = readCookie(request, attemptName);
-      if (previous) attempts.delete(previous);
-      const now = Date.now();
-      for (const [key, pending] of attempts) {
-        if (pending.expires <= now) attempts.delete(key);
-      }
-      if (attempts.size >= MAX_ATTEMPTS) return response.writeHead(503).end("Intenta iniciar sesión más tarde.");
-      attempts.set(browser, attempt);
+      const browser = await new EncryptJWT(attempt)
+        .setProtectedHeader(ATTEMPT_HEADER)
+        .setJti(randomUUID())
+        .setExpirationTime(`${ATTEMPT_TTL}s`)
+        .encrypt(attemptKey);
       return response
         .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })
         .end();
     }
 
     if (request.method === "GET" && url.pathname === CALLBACK) {
-      const browser = readCookie(request, attemptName);
-      const attempt = browser && attempts.get(browser);
-      if (browser) attempts.delete(browser);
+      const attempt = await readAttempt(request);
       if (!attempt) return response.writeHead(401).end("No se pudo iniciar sesión.");
-      response.setHeader("Set-Cookie", cookie(attemptName, "", 0));
       let claims: ReturnType<oidc.TokenEndpointResponseHelpers["claims"]>;
       try {
-        if (attempt.expires <= Date.now()) throw new Error();
         const callback = new URL(config.redirect);
         callback.search = url.search;
         const tokens = await oidc.authorizationCodeGrant(client, callback, {

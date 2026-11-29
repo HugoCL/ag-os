@@ -68,6 +68,9 @@ importers:
       capnweb:
         specifier: 0.13.1
         version: 0.13.1
+      jose:
+        specifier: 6.2.18
+        version: 6.2.18
       openid-client:
         specifier: 6.9.1
         version: 6.9.1
@@ -78,9 +81,6 @@ importers:
       '@types/ws':
         specifier: 8.18.2
         version: 8.18.2
-      jose:
-        specifier: 6.2.18
-        version: 6.2.18
 
   packages/protocol: {}
 

@@ -173,13 +173,12 @@ test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket
       }
     });
   }
-  await t.test("sign-in 401 for wrong state, replay, or a different browser", async () => {
+  await t.test("sign-in 401 for wrong state or a different browser", async () => {
     const { callback, attempt } = await app.begin("member@example.test");
     assert.equal((await app.request(callback.href)).status, 401);
     const wrong = new URL(callback);
     wrong.searchParams.set("state", "wrong");
     assert.equal((await app.request(wrong.href, { headers: { cookie: attempt } })).status, 401);
-    assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 401);
   });
   const events = await adminObject.listAudit();
   assert.deepEqual(
@@ -199,17 +198,20 @@ test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket
   }
 });
 
-test("sign-in capacity rejects new requests without cancelling an in-flight callback", {
+test("abandoned sign-ins do not block new sign-ins; tampered cookies and replay fail", {
   timeout: 25_000,
 }, async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);
   const app = await kernel(t, issuer.issuer);
   const { callback, attempt } = await app.begin("member@example.test");
-  for (let i = 1; i < 256; i++) assert.equal((await app.request("/auth/login")).status, 303);
-  assert.equal((await app.request("/auth/login")).status, 503);
+  for (let i = 0; i < 270; i++) assert.equal((await app.request("/auth/login")).status, 303);
+  assert.ok(await app.signIn("new@example.test"));
+  const tampered = attempt.replace(/\.[^.]+$/, ".AAAAAAAAAAAAAAAAAAAAAA");
+  assert.notEqual(tampered, attempt);
+  assert.equal((await app.request(callback.href, { headers: { cookie: tampered } })).status, 401);
   assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 200);
-  assert.equal((await app.request("/auth/login")).status, 303);
+  assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 401);
 });
 
 test("CLI bearer tokens are named, hashed, expiring and revocable; sessions expire on open sockets", {
