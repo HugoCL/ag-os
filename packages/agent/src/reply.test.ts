@@ -7,6 +7,16 @@ function configure(endpoint: string) {
   return modelConfig({ AGOS_MODEL_ENDPOINT: endpoint, AGOS_MODEL_NAME: "test-model" });
 }
 
+test("model tools are opt-in and only recognized tools can be enabled", () => {
+  const env = { AGOS_MODEL_ENDPOINT: "https://models.example.test/v1", AGOS_MODEL_NAME: "test-model" };
+  assert.equal(modelConfig(env)?.appDraft, false);
+  assert.equal(modelConfig({ ...env, AGOS_MODEL_TOOLS: "display-ui" })?.appDraft, false);
+  const both = modelConfig({ ...env, AGOS_MODEL_TOOLS: "display-ui, app-draft" });
+  assert.equal(both?.displayUi, true);
+  assert.equal(both?.appDraft, true);
+  assert.throws(() => modelConfig({ ...env, AGOS_MODEL_TOOLS: "app-draft,other" }), /AGOS_MODEL_TOOLS/);
+});
+
 test("requires HTTPS for remote model endpoints and permits loopback HTTP", () => {
   for (const endpoint of [
     "https://models.example.test/v1",

@@ -32,6 +32,17 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     const prompt = body.messages.at(-1)?.content;
     const slow = prompt === "Respuesta lenta";
     const surface = surfaceFor(prompt);
+    const spec =
+      prompt === "Crea una app de lista para la mudanza" &&
+      body.tools?.some((tool: { function: { name: string } }) => tool.function.name === "proposeApp")
+        ? {
+            version: 1,
+            kind: "checklist",
+            title: "Lista de mudanza",
+            items: ["Reserva el transporte", "Consigue cajas"],
+          }
+        : undefined;
+    const payload = spec ?? surface;
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.flushHeaders();
     function emit(delta: object, finish_reason: "stop" | "tool_calls" | null = null) {
@@ -41,11 +52,16 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     }
     let next: NodeJS.Timeout;
     const firstChunk = setTimeout(() => {
-      if (surface) {
+      if (payload) {
         emit({ content: "Aquí tienes la propuesta." });
         emit({
           tool_calls: [
-            { index: 0, id: "call_surface", type: "function", function: { name: "displayUi", arguments: "" } },
+            {
+              index: 0,
+              id: spec ? "call_app" : "call_surface",
+              type: "function",
+              function: { name: spec ? "proposeApp" : "displayUi", arguments: "" },
+            },
           ],
         });
       } else {
@@ -53,8 +69,8 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
       }
       next = setTimeout(
         () => {
-          if (surface) {
-            emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(surface) } }] });
+          if (payload) {
+            emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(payload) } }] });
             emit({}, "tool_calls");
           } else {
             emit({ content: "el modelo local." });

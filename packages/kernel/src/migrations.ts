@@ -301,6 +301,26 @@ const migrations = [
     CREATE UNIQUE INDEX chat_turn_in_flight ON chat_turn (org_id, chat_id) WHERE state = 'streaming';
     CREATE INDEX chat_turn_recovery ON chat_turn (state) WHERE state = 'streaming';
   `,
+  `
+    CREATE TABLE app_draft (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      spec TEXT NOT NULL CHECK (json_valid(spec)),
+      state TEXT NOT NULL CHECK (state IN ('previewed', 'cancelled', 'confirmed')),
+      app_id TEXT CHECK ((state = 'confirmed') = (app_id IS NOT NULL)),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, app_id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, owner_id) REFERENCES user(org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+    CREATE INDEX app_draft_by_chat ON app_draft (org_id, owner_id, chat_id, created_at);
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

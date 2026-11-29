@@ -63,12 +63,16 @@ try {
   store.appAccess.publish(org, routes);
   const run = appRunner(kernel);
   const config = { routes, port: 7081, sessionTtl: 3600 };
-  const gateway = createAppGateway({ access: store.appAccess, config, controlOrigin: "https://agos.localhost", run });
+  const gateway = createAppGateway({
+    access: store.appAccess,
+    config,
+    controlOrigin: "https://agos.localhost",
+    run: ({ identity, publication }, method, args) => run(identity, publication.appId, method, args),
+  });
   await listen((request, response) => void gateway.handle(request, response), 7081);
   // The fixture route: the same runner and process, no publication, session or ownership checks.
-  const grant = { publication: store.appAccess.route(NOTES), identity: owner };
-  await listen(async (request, response) => {
-    const body = JSON.stringify(await run(grant, "list", []));
+  await listen(async (_request, response) => {
+    const body = JSON.stringify(await run(owner, app.id, "list", []));
     response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(body);
   }, 7082);
   const code = store.appAccess.issueHandoff(owner, NOTES, "bench", 60_000);

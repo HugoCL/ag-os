@@ -12,7 +12,7 @@ import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { modelConfig } from "@ag-os/agent";
-import type { IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { identityConfig } from "./oidc.ts";
@@ -32,10 +32,29 @@ const driver: RuntimeDriver = {
   runtime: "container",
   async spawn(spec, calls) {
     const { promise, resolve } = Promise.withResolvers<"stopped">();
+    let checklist: Record<string, (...args: JsonValue[]) => Promise<JsonValue>> | undefined;
+    if (spec.bundle.entry === "checklist-app.js") {
+      const bytes = spec.bundle.files.get(spec.bundle.entry);
+      assert.ok(bytes);
+      const { default: App } = await import(`data:text/javascript;base64,${Buffer.from(bytes).toString("base64")}`);
+      const call = async (method: string, args: JsonValue[]) => {
+        const result = await calls.call("ITEMS", method, args);
+        if (result.status !== "done") throw new Error("Unexpected guest refusal");
+        return result.value;
+      };
+      checklist = new App({
+        ITEMS: { get: (...args: JsonValue[]) => call("get", args), put: (...args: JsonValue[]) => call("put", args) },
+      });
+    }
     return {
       exited: promise,
       async invoke(method, args) {
         if (method === "bindings") return spec.bindings.length;
+        if (checklist) {
+          const invoke = checklist[method];
+          assert.ok(invoke);
+          return invoke.apply(checklist, args);
+        }
         const result = await calls.call("NOTES", method, args);
         if (result.status === "error") throw new Error(result.message);
         return result.status === "pending" ? { pending: result.actionId } : result.value;
@@ -73,7 +92,7 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
           AGOS_MODEL_ENDPOINT: modelEndpoint,
           AGOS_MODEL_NAME: "test-model",
           AGOS_MODEL_API_KEY: undefined,
-          AGOS_MODEL_TOOLS: "display-ui",
+          AGOS_MODEL_TOOLS: "display-ui,app-draft",
         }
       : {}),
   };
@@ -271,6 +290,109 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.match(refused, /"type":"tool-(input|output)-error"/);
   assert.doesNotMatch(refused, /"type":"tool-output-available"/);
   assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
+});
+
+test("a chat brief previews privately, cancels terminally, and confirms one persistent checklist", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const prompt = "Crea una app de lista para la mudanza";
+  const get = (path: string, user = cookie) => app.request(`/shell/api/${path}`, { headers: { cookie: user } });
+  const post = (path: string, body: unknown = {}, user = cookie, origin = app.origin) =>
+    app.request(`/shell/api/${path}`, {
+      method: "POST",
+      headers: { cookie: user, origin, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const { chat } = (await (await post("chats")).json()) as { chat: { id: string } };
+  const chatPath = `chats/${chat.id}`;
+  const draftsOfChat = async () =>
+    (await (await get(chatPath)).json()) as { drafts: { id: string; state: string; spec: unknown }[] };
+  assert.deepEqual((await draftsOfChat()).drafts, []);
+  async function propose(requestId: string) {
+    const stream = await post(`${chatPath}/messages`, { prompt, requestId });
+    assert.match(await stream.text(), /"toolCallId":"call_app","output":\{"draftId":/);
+    const { drafts } = await draftsOfChat();
+    const draft = drafts.find((value) => value.state === "previewed");
+    assert.ok(draft);
+    assert.deepEqual(draft.spec, {
+      version: 1,
+      kind: "checklist",
+      title: "Lista de mudanza",
+      items: ["Reserva el transporte", "Consigue cajas"],
+    });
+    return `drafts/${draft.id}`;
+  }
+
+  const cancelled = await propose("cancel");
+  assert.deepEqual(await (await get("apps")).json(), { apps: [] });
+  {
+    using db = new DatabaseSync(app.db);
+    for (const table of ["bundle", "app", "process"]) {
+      assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count, 0);
+    }
+  }
+  assert.equal((await get(chatPath, foreign)).status, 404);
+  assert.equal((await post(`${cancelled}/cancel`, {}, foreign)).status, 404);
+  assert.equal((await post(`${cancelled}/confirm`, {}, foreign)).status, 404);
+  assert.equal((await post(`${cancelled}/cancel`)).status, 204);
+  assert.equal((await post(`${cancelled}/confirm`)).status, 409);
+
+  const preview = await propose("confirm");
+  assert.equal((await post(`${preview}/confirm`, {}, cookie, "https://other.test")).status, 403);
+  assert.equal((await post(`${preview}/confirm`, { grant: "NOTES" })).status, 400);
+  const decide = () =>
+    post(`${preview}/confirm`).then(async (response) => {
+      assert.equal(response.status, 200);
+      return (await response.json()) as { appId: string };
+    });
+  const [first, second] = await Promise.all([decide(), decide()]);
+  assert.deepEqual(first, second);
+  const { appId } = first;
+  assert.equal((await post(`${preview}/cancel`)).status, 409);
+  assert.deepEqual(await (await get("apps")).json(), { apps: [{ id: appId, name: "Lista de mudanza" }] });
+  assert.deepEqual(await (await get("apps", foreign)).json(), { apps: [] });
+  {
+    using db = new DatabaseSync(app.db);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM app").get()?.count, 1);
+    const files = db
+      .prepare("SELECT path, bytes FROM bundle_file JOIN blob USING (org_id) WHERE blob_hash = hash")
+      .all();
+    assert.equal(files.length, 1);
+    assert.equal(files[0]?.path, "checklist-app.js");
+    const source = Buffer.from(files[0]?.bytes as Uint8Array).toString();
+    assert.ok(!source.includes(prompt) && !source.includes(chat.id));
+    assert.deepEqual(
+      db
+        .prepare("SELECT binding, methods FROM capability_grant")
+        .all()
+        .map((row) => ({ ...row })),
+      [{ binding: "ITEMS", methods: '["get","put"]' }],
+    );
+  }
+  const appPath = `apps/${appId}`;
+  assert.equal((await get(appPath, foreign)).status, 404);
+  assert.equal((await post(`${appPath}/toggle`, { index: 0, done: true }, foreign)).status, 404);
+  assert.equal((await post(`${appPath}/add`, { text: " " })).status, 400);
+  type View = { items: { text: string; done: boolean }[] };
+  const initial = (await (await get(appPath)).json()) as View;
+  assert.deepEqual(
+    initial.items.map(({ done }: { done: boolean }) => done),
+    [false, false],
+  );
+  const toggled = (await (await post(`${appPath}/toggle`, { index: 0, done: true })).json()) as View;
+  assert.equal(toggled.items[0]?.done, true);
+  const added = (await (await post(`${appPath}/add`, { text: " Etiquetas " })).json()) as View;
+  assert.deepEqual(added.items.at(-1), { text: "Etiquetas", done: false });
+  if (!live) {
+    await app.restart();
+    assert.deepEqual(await (await get(appPath)).json(), added);
+    assert.deepEqual(await decide(), first);
+  }
 });
 
 test("private chat history reconstructs context, deduplicates requests, recovers on restart, and isolates owners and orgs", {

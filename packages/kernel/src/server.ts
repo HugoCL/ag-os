@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createReply, type modelConfig } from "@ag-os/agent";
 import type {
   AdminApi,
+  AppId,
   Identity,
   IdentityApi,
   JsonValue,
@@ -33,7 +34,6 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
-import type { AppGrant } from "./app-access.ts";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
@@ -277,26 +277,28 @@ function connect(socket: WebSocket, api: ControlApi) {
   });
 }
 
-/** Keeps one process per publication, started as the user who owns the App now; an owner change starts a fresh one. */
 export function appRunner(kernel: Kernel) {
   const processes = new Map<string, { scope: Identity; id: Promise<ProcessId> }>();
   const drop = (key: string, current: { scope: Identity; id: Promise<ProcessId> }) => {
     if (processes.get(key) === current) processes.delete(key);
     void current.id.then((id) => kernel.stopProcess(current.scope, id)).catch(() => {});
   };
-  return async (grant: AppGrant, method: string, args: JsonValue[]) => {
-    const key = grant.publication.id;
+  return async (identity: Identity, appId: AppId, method: string, args: JsonValue[]) => {
+    const key = `${identity.orgId}:${appId}`;
     let current = processes.get(key);
-    if (current && current.scope.id !== grant.identity.id) drop(key, current);
-    if (!current || current.scope.id !== grant.identity.id) {
+    if (current && current.scope.id !== identity.id) {
+      drop(key, current);
+      current = undefined;
+    }
+    if (!current) {
       current = {
-        scope: grant.identity,
-        id: kernel.startApp(grant.identity, grant.publication.appId).then((process) => process.id),
+        scope: identity,
+        id: kernel.startApp(identity, appId).then((process) => process.id),
       };
       processes.set(key, current);
     }
     try {
-      return await kernel.invoke(grant.identity, await current.id, method, args);
+      return await kernel.invoke(identity, await current.id, method, args);
     } catch (error) {
       drop(key, current);
       throw error;
@@ -312,7 +314,8 @@ export async function startOrganization(
   },
 ) {
   const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
-  const shell = createShell(options.identity.redirect.origin, store.chats, options.model && createReply(options.model));
+  const run = appRunner(kernel);
+  const shell = createShell(options.identity.redirect.origin, store, run, options.model && createReply(options.model));
   const appServer = createServer();
   async function close() {
     if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));
@@ -330,7 +333,12 @@ export async function startOrganization(
     store.appAccess.publish(org, options.apps?.routes ?? new Map());
     const gateway =
       options.apps &&
-      createAppGateway({ access: store.appAccess, config: options.apps, controlOrigin, run: appRunner(kernel) });
+      createAppGateway({
+        access: store.appAccess,
+        config: options.apps,
+        controlOrigin,
+        run: ({ identity, publication }, method, args) => run(identity, publication.appId, method, args),
+      });
     const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
     store.appAccess.trustIssuer(org, oidc.issuer);
     server.on("request", (request, response) => {
