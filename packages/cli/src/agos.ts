@@ -1,0 +1,192 @@
+#!/usr/bin/env node
+import { randomBytes } from "node:crypto";
+import type { Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { get } from "node:http";
+import { join } from "node:path";
+import type { BundleFile, StoreApi } from "@ag-os/protocol";
+import {
+  bundlePath,
+  LOCAL_AUTH_HEX,
+  LOCAL_AUTH_NONCE,
+  LOCAL_AUTH_PROOF,
+  LOCAL_AUTH_SERVER_NONCE,
+  LOCAL_CHALLENGE_PATH,
+  LOCAL_HOST,
+  LOCAL_RPC_PATH,
+  localOwnerConfig,
+  localOwnerProof,
+  MAX_BUNDLE_BYTES,
+  MAX_BUNDLE_FILES,
+  MAX_FILE_BYTES,
+  matchesLocalOwnerProof,
+  OWNER_TOKEN_FILE,
+  parseJsonValue,
+} from "@ag-os/protocol";
+import { newWebSocketRpcSession } from "capnweb";
+import WebSocket from "ws";
+
+const usage = `Uso:
+  agos workspace create <nombre>
+  agos workspace list
+  agos bundle upload <entrada> [otros archivos...]
+  agos app create <nombre> <workspace-id> <bundle-id> <container|isolate>
+  agos app list
+  agos audit list`;
+
+function bundleFiles(paths: string[]): BundleFile[] {
+  if (paths.length > MAX_BUNDLE_FILES) throw new Error("El bundle tiene demasiados archivos.");
+  let total = 0;
+  return paths.map((rawPath) => {
+    const path = bundlePath(rawPath);
+    const file = statSync(path);
+    if (file.size > MAX_FILE_BYTES || !file.isFile()) throw new Error(`Archivo no válido: ${path}`);
+    total += file.size;
+    if (total > MAX_BUNDLE_BYTES) throw new Error("Bundle demasiado grande.");
+    return { path, bytes: new Uint8Array(readFileSync(path)) };
+  });
+}
+
+type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<StoreApi>>) => PromiseLike<unknown>;
+
+function command([group, action, ...args]: string[]): Invoke {
+  const [first, second, third, fourth] = args;
+  switch (`${group} ${action}`) {
+    case "workspace create":
+      if (first !== undefined && args.length === 1) return (api) => api.createWorkspace(first);
+      break;
+    case "workspace list":
+      if (args.length === 0) return (api) => api.listWorkspaces();
+      break;
+    case "bundle upload":
+      if (first !== undefined) {
+        const files = bundleFiles(args);
+        return (api) => api.uploadBundle(first, files);
+      }
+      break;
+    case "app create":
+      if (
+        first !== undefined &&
+        second !== undefined &&
+        third !== undefined &&
+        fourth !== undefined &&
+        args.length === 4
+      ) {
+        return (api) => api.createApp(first, second, third, fourth);
+      }
+      break;
+    case "app list":
+      if (args.length === 0) return (api) => api.listApps();
+      break;
+    case "audit list":
+      if (args.length === 0) return (api) => api.listAudit();
+      break;
+  }
+  throw new Error(usage);
+}
+
+function readOwnerToken(dir: string): string {
+  const unsafeState = "El directorio de estado y el token local deben ser privados y pertenecer al usuario actual.";
+  const uid = process.getuid?.();
+  const isPrivate = (entry: Stats) => entry.uid === uid && (entry.mode & 0o077) === 0;
+  const directory = lstatSync(dir);
+  if (!directory.isDirectory() || !isPrivate(directory)) throw new Error(unsafeState);
+
+  const path = join(dir, OWNER_TOKEN_FILE);
+  const token = lstatSync(path);
+  if (!token.isFile() || !isPrivate(token)) throw new Error(unsafeState);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || !isPrivate(file)) throw new Error(unsafeState);
+    return readFileSync(fd, "utf8").trim();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function run(args: string[]) {
+  if (args.length === 1 && args[0] === "--help") {
+    console.log(usage);
+    return;
+  }
+  const invoke = command(args);
+  const { dir, port } = localOwnerConfig();
+  const token = readOwnerToken(dir);
+  if (!LOCAL_AUTH_HEX.test(token)) throw new Error("El token local no es válido.");
+  const clientNonce = randomBytes(32).toString("hex");
+  const host = `${LOCAL_HOST}:${port}`;
+  const origin = `http://${host}`;
+  const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    get(
+      `${origin}${LOCAL_CHALLENGE_PATH}`,
+      {
+        agent: false,
+        headers: { origin, [LOCAL_AUTH_NONCE]: clientNonce },
+        signal: AbortSignal.timeout(5000),
+      },
+      (incoming) => {
+        incoming.resume();
+        resolve(incoming);
+      },
+    ).once("error", reject);
+  }).catch(() => {
+    throw new Error("No se pudo autenticar el kernel.");
+  });
+  const serverNonce = response.headers[LOCAL_AUTH_SERVER_NONCE];
+  if (response.statusCode !== 204 || typeof serverNonce !== "string" || !LOCAL_AUTH_HEX.test(serverNonce)) {
+    throw new Error("No se pudo autenticar el kernel.");
+  }
+  const challenge = { origin, clientNonce, serverNonce };
+  if (!matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, challenge, "server"))) {
+    throw new Error("No se pudo autenticar el kernel.");
+  }
+  const socket = new WebSocket(`ws://${host}${LOCAL_RPC_PATH}`, {
+    origin,
+    headers: {
+      [LOCAL_AUTH_NONCE]: clientNonce,
+      [LOCAL_AUTH_SERVER_NONCE]: serverNonce,
+      [LOCAL_AUTH_PROOF]: localOwnerProof(token, challenge, "client"),
+    },
+    handshakeTimeout: 5000,
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("upgrade", (response) => {
+        if (matchesLocalOwnerProof(response.headers[LOCAL_AUTH_PROOF], localOwnerProof(token, challenge, "upgrade"))) {
+          resolve();
+        } else {
+          reject(new Error("No se pudo autenticar el kernel."));
+          socket.terminate();
+        }
+      });
+    });
+    const api = newWebSocketRpcSession<StoreApi>(socket as unknown as globalThis.WebSocket);
+    const payload = await invoke(api);
+    if (typeof payload !== "object" || payload === null) throw new Error("La respuesta del kernel no es válida.");
+    const rpcPayload = payload as Partial<Disposable>;
+    const dispose = rpcPayload[Symbol.dispose];
+    delete rpcPayload[Symbol.dispose];
+    try {
+      const result = parseJsonValue(payload);
+      if (!result.ok) throw new Error("La respuesta del kernel no es válida.");
+      console.log(JSON.stringify(result.value));
+    } finally {
+      dispose?.();
+    }
+  } finally {
+    socket.close();
+  }
+}
+
+try {
+  await run(process.argv.slice(2));
+} catch (error) {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  console.error(
+    code ? "No se pudo leer un archivo local." : error instanceof Error ? error.message : "La solicitud falló.",
+  );
+  process.exitCode = 1;
+}

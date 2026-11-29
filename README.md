@@ -6,7 +6,7 @@ Every app and every agent starts with no network, no host disk, and no credentia
 
 ## Status
 
-ag-os is at the design stage. Nothing here is usable yet.
+The kernel stores workspaces, bundles, apps, and audit events. It does not run apps yet.
 
 - `docs/architecture.md` has the design of the kernel and its two runtime drivers, isolates on workerd and containers.
 - `spikes/runtime/` has a throwaway prototype that ran the same app in both runtimes and tested that it could not escape. Its README has the results and the limits.
@@ -20,6 +20,12 @@ Agents and people start with [`AGENTS.md`](AGENTS.md).
 pnpm install        # Node 26 or later, pnpm 11 or later
 pnpm skills:check
 ```
+
+## Try the local store
+
+Run `node scripts/audited-store.mjs` after installing dependencies. The script starts a local kernel, drives `agos`, and prints the audit events. It removes its state when it exits.
+
+To use your own state, run `pnpm --filter @ag-os/kernel start --dev-local-owner` in one terminal and `pnpm agos --help` in another. Both commands use `AGOS_STATE_DIR` (default `~/.agos`) and `AGOS_PORT` (default `8740`). A relative `AGOS_STATE_DIR` starts at the repository root, regardless of where you run either command. With `pnpm agos bundle upload`, pass paths relative to the repository root, with the entry file first. To upload from a different directory, run `/path/to/ag-os/packages/cli/src/agos.ts bundle upload <entry> [other files...]` from that directory.
 
 ## License
 
