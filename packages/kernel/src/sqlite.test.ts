@@ -21,7 +21,8 @@ test("one app cannot prevent another app using an idle SQL worker", { timeout: 1
     rmSync(dir, { recursive: true, force: true });
   });
   const alpha = join(dir, "alpha.sqlite");
-  const slow = "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<100000000) SELECT max(n) FROM seq";
+  const slow =
+    "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<100000000) SELECT max(n) FROM seq";
   const flood = Array.from({ length: 66 }, () => pool.run({ path: alpha, mode: "query", args: [slow] }));
   const capped = await Promise.race(flood);
   assert.equal(capped.status === "error" && capped.code, "sql_busy");
@@ -43,6 +44,30 @@ function fixture(t: TestContext) {
   const { process } = store.startProcess(org, app.id);
   return { dir, path, store, org, app, process };
 }
+
+test("SQL bindings require exactly one value per positional placeholder", async (t) => {
+  const { store, org, process } = fixture(t);
+  t.after(() => store.close());
+  const call = (mode: string, sql: string, params: (string | null)[] = []) =>
+    store.dispatch(org, process.id, "DB", mode, [sql, params]);
+  assert.deepEqual(await call("exec", "CREATE TABLE binds (value)"), { status: "done", value: null });
+  for (const [mode, sql, params] of [
+    ["exec", "INSERT INTO binds VALUES (?)", []],
+    ["query", "SELECT ?", []],
+    ["query", "SELECT ?", ["extra", "extra"]],
+    ["query", "SELECT :named", []],
+    ["query", "SELECT ?2", []],
+  ] as const) {
+    const result = await call(mode, sql, [...params]);
+    assert.equal(result.status === "error" && result.code, "invalid_arguments");
+  }
+  assert.deepEqual(await call("query", "SELECT value FROM binds"), { status: "done", value: [] });
+  assert.deepEqual(await call("exec", "INSERT INTO binds VALUES (?)", [null]), { status: "done", value: null });
+  assert.deepEqual(await call("query", "SELECT '? :' AS [lit?], ? AS a$b /* ?20 */ -- ?\n", ["bound"]), {
+    status: "done",
+    value: [{ "lit?": "? :", a$b: "bound" }],
+  });
+});
 
 test("an audit start failure prevents an app SQL effect", async (t) => {
   const { dir, path, store, org, process } = fixture(t);

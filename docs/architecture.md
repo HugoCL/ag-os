@@ -224,7 +224,7 @@ The authorizer allows these SQLite operations and denies every other one. Ticket
 
 This list denies `ATTACH` and `DETACH`, every other pragma, virtual tables, triggers, and temporary tables.
 
-A `sqlite` grant addresses the calling app's database, even when two apps have grants to the same resource. Both methods take one statement and an optional array of positional parameters. A call uses a fresh connection, so explicit transactions do not span calls. `exec` returns JSON `null`; `query` returns an array of row objects by column name. Use distinct aliases for columns with the same name.
+A `sqlite` grant addresses the calling app's database, even when two apps have grants to the same resource. Both methods take one statement and an optional array with one value per `?` placeholder. Named and numbered placeholders are not supported. A call uses a fresh connection, so explicit transactions do not span calls. `exec` returns JSON `null`; `query` returns an array of row objects by column name. Use distinct aliases for columns with the same name.
 
 Use `{"blob":"AP8="}` for a blob (padded base64) and `{"integer":"9223372036854775807"}` for a signed 64-bit integer (decimal text). Results use JSON numbers for integers that fit in the safe integer range and the tagged object for larger integers. Bind a tagged integer to preserve its SQLite integer type. JSON booleans bind as 0 or 1, and nonfinite SQLite real results become JSON `null`.
 

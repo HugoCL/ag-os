@@ -31,6 +31,17 @@ const PRAGMAS = new Set([
 ]);
 const PAGE_SIZE = 4096;
 const WAL_OVERHEAD = 1024 * 1024;
+const SQL_TOKENS =
+  /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'|"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60|\[[^\]]*\]|[a-z_\u0080-\uFFFF][\w$\u0080-\uFFFF]*|\?\d*|[:@$]/gi;
+
+function bindsExactly(sql, count) {
+  for (const [token] of sql.matchAll(SQL_TOKENS)) {
+    if (token === "?") count -= 1;
+    else if ("?:@$".includes(token[0])) return false;
+  }
+  return count === 0;
+}
+
 function bind(value) {
   if (value === null || typeof value === "string" || typeof value === "number") return value;
   if (typeof value === "boolean") return value ? 1n : 0n;
@@ -97,7 +108,9 @@ function run({ path, mode, args }) {
     });
     const sql = args[0];
     const statement = db.prepare(sql);
-    if (sql.slice(statement.sourceSQL.length).trim()) return { error: "invalid_arguments" };
+    if (sql.slice(statement.sourceSQL.length).trim() || !bindsExactly(statement.sourceSQL, params.length)) {
+      return { error: "invalid_arguments" };
+    }
     if (!readOnly) {
       statement.run(...params);
       return { value: null };
