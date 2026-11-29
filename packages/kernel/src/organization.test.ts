@@ -1,0 +1,421 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { createServer } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { type TestContext, test } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { promisify } from "node:util";
+import type { IdentityApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import { newWebSocketRpcSession } from "capnweb";
+import WebSocket from "ws";
+import { identityConfig } from "./oidc.ts";
+import { startOrganization } from "./server.ts";
+import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
+
+const live = process.env.AGOS_OIDC_LIVE === "1";
+const exec = promisify(execFile);
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+type OrganizationApi = StoreApi & ProcessApi & IdentityApi;
+type Api = ReturnType<typeof newWebSocketRpcSession<OrganizationApi>>;
+
+const driver: RuntimeDriver = {
+  runtime: "container",
+  async spawn(spec) {
+    const { promise, resolve } = Promise.withResolvers<"stopped">();
+    return { exited: promise, invoke: async () => spec.bindings.length, stop: async () => resolve("stopped") };
+  },
+  async shutdown() {},
+};
+
+async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?: string) {
+  const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as AddressInfo;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const env = {
+    ...process.env,
+    AGOS_DEV_OIDC_HTTP: "1",
+    AGOS_PORT: String(port),
+    AGOS_STATE_DIR: dir,
+    AGOS_OIDC_ISSUER: issuer,
+    AGOS_OIDC_CLIENT_ID: clientId,
+    AGOS_OIDC_CLIENT_SECRET: clientSecret,
+    AGOS_OIDC_REDIRECT_URI: `${publicOrigin ?? origin}/auth/callback`,
+    AGOS_FIRST_ADMINS: adminEmail.toUpperCase(),
+    AGOS_ALLOWED_ORIGINS: publicOrigin ?? origin,
+    AGOS_SESSION_TTL_SECONDS: String(ttl),
+  };
+  let close: (() => Promise<void>) | undefined;
+  const sockets: WebSocket[] = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.terminate();
+    try {
+      await close?.();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  if (live) {
+    const child = spawn(process.execPath, [new URL("./main.ts", import.meta.url).pathname], {
+      env,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const exited = once(child, "exit");
+    close = async () => {
+      child.kill("SIGTERM");
+      await exited;
+    };
+    const first = await Promise.race([once(child.stdout, "data"), exited.then(() => [])]);
+    assert.match(String(first[0]), /Kernel en ws:/);
+  } else {
+    close = (
+      await startOrganization({ dir, port, identity: identityConfig(env), drivers: { container: () => driver } })
+    ).close;
+  }
+  const request = (path: string, init?: RequestInit) => fetch(new URL(path, origin), { ...init, redirect: "manual" });
+  async function begin(email: string) {
+    const login = await request("/auth/login");
+    assert.equal(login.status, 303);
+    const authorization = new URL(login.headers.get("location") ?? "");
+    assert.equal(authorization.origin, issuer);
+    authorization.searchParams.set("test_email", email);
+    const authorized = await fetch(authorization, { redirect: "manual" });
+    assert.equal(authorized.status, 303);
+    return {
+      callback: new URL(authorized.headers.get("location") ?? ""),
+      attempt: login.headers.getSetCookie()[0]?.split(";")[0] ?? "",
+    };
+  }
+  async function signIn(email: string) {
+    const { callback, attempt } = await begin(email);
+    const result = await request(callback.href, { headers: { cookie: attempt } });
+    assert.equal(result.status, 200);
+    assert.equal(await result.text(), "Sesión iniciada.");
+    const header = result.headers.getSetCookie().find((value) => value.startsWith("agos_session=")) ?? "";
+    assert.ok(header.includes("; HttpOnly;") && header.includes("; SameSite=Lax;"));
+    assert.ok(header.includes(`; Max-Age=${ttl}`));
+    return header.split(";")[0] ?? "";
+  }
+  async function rpc(credential: { cookie: string; origin?: string } | { token: string }): Promise<Api> {
+    const headers =
+      "cookie" in credential
+        ? { cookie: credential.cookie, origin: credential.origin ?? origin }
+        : { authorization: `Bearer ${credential.token}` };
+    const socket = new WebSocket(`${origin.replace("http:", "ws:")}/rpc`, { headers });
+    sockets.push(socket);
+    await once(socket, "open");
+    return newWebSocketRpcSession<OrganizationApi>(socket as unknown as globalThis.WebSocket);
+  }
+  return { request, begin, signIn, rpc, origin, db: join(dir, "control.sqlite") };
+}
+
+test("OIDC signs in an admin and a member, and checks cookie Origin on WebSocket and logout", {
+  timeout: 25_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const adminCookie = await app.signIn(adminEmail);
+  const memberCookie = await app.signIn("member@example.test");
+  const adminApi = await app.rpc({ cookie: adminCookie });
+  const memberApi = await app.rpc({ cookie: memberCookie });
+  const admin = await adminApi.whoAmI();
+  const member = await memberApi.whoAmI();
+  assert.equal(admin.role, "admin");
+  assert.equal(member.role, "member");
+  assert.notEqual(member.id, admin.id);
+  assert.equal(member.orgId, admin.orgId);
+  const adminObject = await adminApi.admin();
+  assert.ok(adminObject);
+  assert.equal(await memberApi.admin(), null);
+  await assert.rejects(async () => memberApi.listAudit(), /no está disponible/);
+
+  await t.test("valid session: WebSocket 403 for another Origin, accepted for the allowed Origin", async () => {
+    await assert.rejects(app.rpc({ cookie: memberCookie, origin: "https://other.example.test" }), /403/);
+    assert.equal((await memberApi.whoAmI()).id, member.id);
+  });
+  await t.test("valid session: logout 403 for missing or foreign Origin, 204 for allowed Origin", async () => {
+    for (const extra of [{}, { origin: "https://other.example.test" }]) {
+      assert.equal(
+        (await app.request("/auth/logout", { method: "POST", headers: { cookie: memberCookie, ...extra } })).status,
+        403,
+      );
+      assert.equal((await memberApi.whoAmI()).id, member.id);
+    }
+    assert.equal(
+      (await app.request("/auth/logout", { method: "POST", headers: { cookie: memberCookie, origin: app.origin } }))
+        .status,
+      204,
+    );
+    await assert.rejects(app.rpc({ cookie: memberCookie }), /401/);
+    await assert.rejects(async () => memberApi.whoAmI(), /ya no es válido/);
+  });
+
+  const faults: BadClaim[] = ["issuer", "audience", "expiration", "signature", "nonce", "email"];
+  for (const fault of faults) {
+    await t.test(`sign-in 401 for invalid ${fault}`, async () => {
+      const { callback, attempt } = await app.begin("member@example.test");
+      issuer.fault(fault);
+      try {
+        const denied = await app.request(callback.href, { headers: { cookie: attempt } });
+        assert.equal(denied.status, 401);
+        assert.ok(denied.headers.getSetCookie().every((value) => !value.startsWith("agos_session=")));
+      } finally {
+        issuer.fault(undefined);
+      }
+    });
+  }
+  await t.test("sign-in 401 for wrong state or browser; anonymous refusals don't hide known users", async () => {
+    const old = await app.begin("member@example.test");
+    const { callback, attempt } = await app.begin("member@example.test");
+    assert.equal((await app.request(callback.href)).status, 401);
+    assert.equal((await app.request(old.callback.href, { headers: { cookie: attempt } })).status, 401);
+    assert.equal((await app.request(old.callback.href, { headers: { cookie: attempt } })).status, 401);
+    issuer.fault("email");
+    try {
+      assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 401);
+    } finally {
+      issuer.fault(undefined);
+    }
+    const refusals = (await adminObject.listAudit()).filter((event) => event.kind === "auth.refused").slice(-2);
+    assert.deepEqual(
+      refusals.map((event) => event.actorId),
+      ["anonymous", member.id],
+    );
+    assert.equal(refusals[0]?.subjectId, refusals[1]?.subjectId);
+  });
+  const events = await adminObject.listAudit();
+  assert.deepEqual(
+    events.filter((event) => event.kind === "auth.sign_in").map((event) => event.actorId),
+    [admin.id, member.id],
+  );
+  assert.deepEqual(
+    events.filter((event) => event.kind === "auth.sign_out").map((event) => event.actorId),
+    [member.id],
+  );
+  assert.deepEqual(
+    events.filter((event) => event.kind === "auth.refused").map((event) => event.actorId),
+    ["anonymous", "anonymous", "anonymous", "anonymous", "anonymous", member.id, "anonymous", member.id],
+  );
+  for (const { hash: digest, ...event } of events.map((event) => JSON.parse(JSON.stringify(event)))) {
+    assert.equal(digest, hash(JSON.stringify(event)));
+  }
+});
+
+test("abandoned sign-ins do not block new sign-ins; tampered cookies and replay fail", {
+  timeout: 25_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const { callback, attempt } = await app.begin("member@example.test");
+  for (let i = 0; i < 270; i++) assert.equal((await app.request("/auth/login")).status, 303);
+  assert.ok(await app.signIn("new@example.test"));
+  const tampered = attempt.replace(/\.[^.]+$/, ".AAAAAAAAAAAAAAAAAAAAAA");
+  assert.notEqual(tampered, attempt);
+  assert.equal((await app.request(callback.href, { headers: { cookie: tampered } })).status, 401);
+  assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 200);
+  assert.equal((await app.request(callback.href, { headers: { cookie: attempt } })).status, 401);
+});
+
+test("CLI bearer tokens are named, hashed, expiring and revocable; sessions expire on open sockets", {
+  timeout: 25_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer, 3);
+  const cookie = await app.signIn(adminEmail);
+  const api = await app.rpc({ cookie });
+  const user = await api.whoAmI();
+  const admin = await api.admin();
+  assert.ok(admin);
+  const token = await api.createApiToken("terminal", 60);
+  const cli = (...args: string[]) =>
+    exec(process.execPath, [new URL("../../cli/src/agos.ts", import.meta.url).pathname, ...args], {
+      env: { ...process.env, AGOS_URL: app.origin, AGOS_API_TOKEN: token.token, AGOS_DEV_OIDC_HTTP: "1" },
+    });
+  const { stdout } = await cli("identity", "show");
+  assert.deepEqual(JSON.parse(stdout), JSON.parse(JSON.stringify(user)));
+  const bearer = await app.rpc({ token: token.token });
+  await assert.rejects(async () => bearer.createApiToken("second token", 60), /navegador/);
+  assert.deepEqual(
+    (await bearer.listApiTokens()).map((item) => item.name),
+    ["terminal"],
+  );
+  const short = await api.createApiToken("short", 1);
+  const shortSocket = await app.rpc({ token: short.token });
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  const stored = db.prepare("SELECT hash FROM api_token WHERE id = ?").get(token.id);
+  assert.ok(stored?.hash === hash(token.token));
+  const secret = cookie.slice(cookie.indexOf("=") + 1);
+  assert.ok(db.prepare("SELECT hash FROM session WHERE user_id = ?").get(user.id)?.hash === hash(secret));
+  const { stdout: revoked } = await cli("token", "revoke", token.id);
+  assert.equal(JSON.parse(revoked).name, "terminal");
+  await assert.rejects(app.rpc({ token: token.token }), /401/);
+  await assert.rejects(async () => bearer.whoAmI(), /ya no es válido/);
+  await setTimeout(3100);
+  await assert.rejects(app.rpc({ token: short.token }), /401/);
+  await assert.rejects(async () => shortSocket.whoAmI(), /ya no es válido/);
+  await assert.rejects(app.rpc({ cookie }), /401/);
+  await assert.rejects(async () => api.whoAmI(), /ya no es válido/);
+  await assert.rejects(async () => admin.listAudit(), /ya no es válido/);
+  const audit = await (await app.rpc({ cookie: await app.signIn(adminEmail) })).listAudit();
+  assert.ok(
+    audit.some(
+      (event) => event.kind === "api_token.create" && event.subjectId === token.id && event.actorId === user.id,
+    ),
+  );
+  assert.ok(
+    audit.some(
+      (event) => event.kind === "api_token.revoke" && event.subjectId === token.id && event.actorId === user.id,
+    ),
+  );
+});
+
+test("HTTPS deployments emit host-only Secure HttpOnly browser cookies", { timeout: 25_000 }, async (t) => {
+  const issuer = await startIssuer("client_secret_post");
+  t.after(issuer.close);
+  const origin = "https://agos.example.test";
+  const app = await kernel(t, issuer.issuer, 3600, origin);
+  const { callback, attempt } = await app.begin(adminEmail);
+  assert.equal(callback.origin, origin);
+  const result = await app.request(`${callback.pathname}${callback.search}`, { headers: { cookie: attempt } });
+  assert.equal(result.status, 200);
+  const cookies = result.headers.getSetCookie();
+  assert.ok(cookies.some((cookie) => cookie.startsWith("__Host-agos_session=")));
+  assert.ok(
+    cookies.length === 2 &&
+      cookies.every(
+        (cookie) =>
+          cookie.includes("; Secure") &&
+          cookie.includes("; HttpOnly;") &&
+          cookie.includes("; Path=/;") &&
+          !cookie.includes("Domain="),
+      ),
+  );
+});
+
+async function workspace(api: Api, label: string) {
+  const place = await api.createWorkspace(label);
+  const bundle = await api.uploadBundle("main.js", [
+    {
+      path: "main.js",
+      bytes: new TextEncoder().encode(
+        `export default class App { constructor(env) { this.env = env; } bindings() { return Object.keys(this.env).length; } } // ${label}`,
+      ),
+    },
+  ]);
+  const app = await api.createApp(label, place.id, bundle.id, "container");
+  const resource = await api.createResource(place.id, "kv");
+  const grant = await api.createGrant(app.id, resource.id, "NOTES", ["get"]);
+  const process = await api.startApp(app.id);
+  const token = await api.createApiToken(label, 60);
+  return { place, bundle, app, resource, grant, process, token };
+}
+
+test("members are scoped to their own IDs in every workspace, bundle, app, resource, grant and process call", {
+  timeout: 90_000,
+}, async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const otherOrg = await kernel(t, issuer.issuer);
+  const caller = await app.rpc({ cookie: await app.signIn("caller@example.test") });
+  const neighbor = await app.rpc({ cookie: await app.signIn("neighbor@example.test") });
+  const otherCookie = await otherOrg.signIn("caller@example.test");
+  const tenant = await otherOrg.rpc({ cookie: otherCookie });
+  await assert.rejects(app.rpc({ cookie: otherCookie }), /401/);
+  const mine = await workspace(caller, "Mío");
+  const callerId = await caller.whoAmI();
+  assert.equal((await neighbor.whoAmI()).orgId, callerId.orgId);
+  assert.notEqual((await tenant.whoAmI()).orgId, callerId.orgId);
+  for (const [label, owner] of [
+    ["another member", neighbor],
+    ["another org", tenant],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const theirs = await workspace(owner, label);
+      await t.test("workspace and app lists show the owner's rows only", async () => {
+        assert.deepEqual(
+          (await caller.listWorkspaces()).map((item) => item.id),
+          [mine.place.id],
+        );
+        assert.deepEqual(
+          (await caller.listApps()).map((item) => item.id),
+          [mine.app.id],
+        );
+        assert.deepEqual(
+          (await owner.listWorkspaces()).map((item) => item.id),
+          [theirs.place.id],
+        );
+        assert.deepEqual(
+          (await owner.listApps()).map((item) => item.id),
+          [theirs.app.id],
+        );
+      });
+      await t.test("foreign workspace refused for createApp and createResource; owner succeeds", async () => {
+        await assert.rejects(
+          async () => caller.createApp("test", theirs.place.id, mine.bundle.id, "container"),
+          /Workspace no disponible/,
+        );
+        await assert.rejects(async () => caller.createResource(theirs.place.id, "kv"), /Workspace no disponible/);
+        assert.equal(
+          (await owner.createApp("test", theirs.place.id, theirs.bundle.id, "container")).workspaceId,
+          theirs.place.id,
+        );
+        assert.equal((await owner.createResource(theirs.place.id, "kv")).workspaceId, theirs.place.id);
+      });
+      await t.test("foreign bundle refused in own workspace; owner succeeds", async () => {
+        await assert.rejects(
+          async () => caller.createApp("test", mine.place.id, theirs.bundle.id, "container"),
+          /Bundle no disponible/,
+        );
+        assert.equal(
+          (await owner.createApp("test", theirs.place.id, theirs.bundle.id, "container")).bundleId,
+          theirs.bundle.id,
+        );
+      });
+      await t.test("foreign app or resource refused for createGrant; owner succeeds", async () => {
+        await assert.rejects(
+          async () => caller.createGrant(theirs.app.id, mine.resource.id, "EXTRA", ["get"]),
+          /App no disponible/,
+        );
+        await assert.rejects(
+          async () => caller.createGrant(mine.app.id, theirs.resource.id, "EXTRA", ["get"]),
+          /Recurso no disponible/,
+        );
+        assert.equal(
+          (await owner.createGrant(theirs.app.id, theirs.resource.id, "EXTRA", ["get"])).resourceId,
+          theirs.resource.id,
+        );
+      });
+      await t.test("foreign app refused for startApp; owner succeeds", async () => {
+        await assert.rejects(async () => caller.startApp(theirs.app.id), /App no disponible/);
+        const extra = await owner.startApp(theirs.app.id);
+        assert.equal(extra.appId, theirs.app.id);
+        await owner.stopProcess(extra.id);
+      });
+      await t.test("foreign process refused for invoke and stop; owner succeeds", async () => {
+        await assert.rejects(async () => caller.invoke(theirs.process.id, "bindings", []), /Proceso no disponible/);
+        await assert.rejects(async () => caller.stopProcess(theirs.process.id), /Proceso no disponible/);
+        assert.equal(await owner.invoke(theirs.process.id, "bindings", []), 1);
+        assert.equal((await owner.stopProcess(theirs.process.id)).id, theirs.process.id);
+      });
+      await t.test("foreign grant and token refused for revoke; owner succeeds", async () => {
+        await assert.rejects(async () => caller.revokeGrant(theirs.grant.id), /Grant no disponible/);
+        await assert.rejects(async () => caller.revokeApiToken(theirs.token.id), /Token no disponible/);
+        assert.equal((await owner.revokeGrant(theirs.grant.id)).id, theirs.grant.id);
+        assert.equal((await owner.revokeApiToken(theirs.token.id)).id, theirs.token.id);
+      });
+    });
+  }
+  await caller.stopProcess(mine.process.id);
+});
