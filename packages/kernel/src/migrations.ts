@@ -346,6 +346,10 @@ const migrations = [
   `);
   },
   `
+    ALTER TABLE chat_source_result ADD COLUMN rows TEXT CHECK (json_valid(rows));
+    ALTER TABLE app_draft ADD COLUMN source_seed TEXT CHECK (json_valid(source_seed));
+  `,
+  `
     CREATE TABLE app_access_policy (
       org_id TEXT NOT NULL,
       app_id TEXT NOT NULL,

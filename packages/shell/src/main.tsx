@@ -385,7 +385,19 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
                     {message.role === "assistant" &&
                       message.parts.map((part) => {
                         if (part.type === "tool-displayUi") return <UiSurfacePart key={part.toolCallId} part={part} />;
-                        if (part.type === "data-sources") return <SourceCitations key="sources" {...part.data} />;
+                        if (part.type === "data-sources") {
+                          return (
+                            <SourceCitations
+                              key="sources"
+                              {...part.data}
+                              chatId={chatId}
+                              onDraft={(draft) => {
+                                setAppDrafts((current) => [...current, draft]);
+                                setDraftOpen(true);
+                              }}
+                            />
+                          );
+                        }
                         return null;
                       })}
                   </Message>

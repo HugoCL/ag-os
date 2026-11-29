@@ -4,6 +4,7 @@ import type { SourceRead } from "@ag-os/agent";
 import type { Identity } from "@ag-os/protocol";
 import type { ChatStore, ChatSummary } from "./chat-store.ts";
 import { type ReadConnector, readConnector } from "./mcp-read.ts";
+import type { SourceSelection } from "./source-rows.ts";
 
 const maxPolicyBytes = 131_072;
 const sourceId = /^[A-Za-z0-9_-]{1,64}$/;
@@ -127,19 +128,32 @@ export function createChatSources(
 
   const enabled = (source: Source) => !source.disabled && policy?.credential(source);
 
+  function authorizeReferences(user: Identity, workspaceId: string) {
+    const keys = new Map(
+      granted(user, workspaceId)
+        .filter(enabled)
+        .map((source) => [source.id, key(source)]),
+    );
+    return (record: { sourceId: string; sourceKey: string }) => keys.get(record.sourceId) === record.sourceKey;
+  }
+
   return {
     list(user: Identity, workspaceId: string) {
       return granted(user, workspaceId)
         .filter(enabled)
         .map(({ id, label }) => ({ id, label }));
     },
-    authorizeReferences(user: Identity, workspaceId: string) {
-      const keys = new Map(
-        granted(user, workspaceId)
-          .filter(enabled)
-          .map((source) => [source.id, key(source)]),
-      );
-      return (record: { sourceId: string; sourceKey: string }) => keys.get(record.sourceId) === record.sourceKey;
+    authorizeReferences,
+    resolveSelection(user: Identity, chatId: string, selection: SourceSelection) {
+      const record = chats.sourceExcerpt(user, selection.resultId);
+      if (!record || record.chatId !== chatId || !record.rows) return;
+      const { rows, sourceId, sourceKey, turnId } = record;
+      if (!selection.rowIds.every((id) => id < rows.length) || !authorizeReferences(user, record.workspaceId)(record))
+        return;
+      return {
+        provenance: { ...selection, sourceId, sourceKey, turnId },
+        rows: selection.rowIds.map((id) => rows[id] as string),
+      };
     },
     async readTurn(
       user: Identity,
@@ -167,7 +181,7 @@ export function createChatSources(
           };
           if (!allowed()) return { failure };
           try {
-            const excerpt = await read({
+            const result = await read({
               endpoint: source.endpoint,
               credential,
               method: source.method,
@@ -175,14 +189,18 @@ export function createChatSources(
               signal,
               allowed,
             });
-            return { failure, allowed, sourceId: id, sourceKey, label: source.label, excerpt };
+            return {
+              failure,
+              completed: { allowed, result: { sourceId: id, sourceKey, label: source.label, ...result } },
+            };
           } catch {
             return { failure };
           }
         }),
       );
-      return reads.map(({ failure, allowed, ...result }) => {
-        if (!allowed?.() || result.excerpt === undefined) return failure;
+      return reads.map(({ completed, failure }) => {
+        if (!completed?.allowed()) return failure;
+        const { result } = completed;
         const reference = chats.recordSource(user, chat.id, turnId, result);
         return reference ? { reference, excerpt: result.excerpt } : failure;
       });

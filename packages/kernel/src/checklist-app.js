@@ -23,7 +23,12 @@ export default class App {
 
   add(text) {
     return this.#update((items) => {
-      if (typeof text !== "string" || !text.trim() || text.trim().length > 120 || items.length >= 20) {
+      if (
+        typeof text !== "string" ||
+        !text.trim() ||
+        text.trim().length > 120 ||
+        items.length >= (spec.maxItems ?? 20)
+      ) {
         throw new Error("No se puede añadir la tarea.");
       }
       items.push({ text: text.trim(), done: false });

@@ -3,15 +3,16 @@ import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { UiSurface } from "./ui-surface";
 
-export type AppSummary = { id: string; name: string };
+export type AppSummary = { id: string; name: string; private?: true };
 export type AppDraft = {
   id: string;
   state: "previewed" | "cancelled" | "confirmed";
   spec: AppSpec;
   appId: string | null;
+  sourced?: true;
 };
 
-type Checklist = { title: string; items: { text: string; done: boolean }[] };
+type Checklist = { title: string; items: { text: string; done: boolean }[]; private?: true };
 type AppAccess = {
   origin: string;
   alternate: boolean;
@@ -45,7 +46,7 @@ export function AppDraftPanel({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmationRefused, setConfirmationRefused] = useState(false);
-  const blocked = externallySourced || confirmationRefused;
+  const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
     setPending(true);
@@ -54,7 +55,7 @@ export function AppDraftPanel({
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
       if (action === "confirm" && response.status === 409) {
         const refusal = (await response.json()) as { code?: string };
-        if (refusal.code === "source_restricted") {
+        if (refusal.code === "source_restricted" || refusal.code === "source_unavailable") {
           setConfirmationRefused(true);
           return;
         }
@@ -78,11 +79,20 @@ export function AppDraftPanel({
         App en borrador
       </h2>
       <p className="muted" role="status">
-        {blocked
-          ? "Este chat usó fuentes externas; no se puede crear la app."
-          : "Revisa la lista antes de crear la app."}
+        {draft.sourced
+          ? blocked
+            ? "La selección de la fuente ya no está disponible."
+            : "Solo estas filas se copiarán a tu app privada."
+          : blocked
+            ? "Este chat usó fuentes externas; no se puede crear la app."
+            : "Revisa la lista antes de crear la app."}
       </p>
-      <UiSurface surface={checklist(draft.spec.title, draft.spec.items)} />
+      {!(draft.sourced && blocked) && (
+        <UiSurface
+          surface={checklist(draft.spec.title, draft.spec.items)}
+          checklistItem={(text) => (draft.sourced ? <span className="source-excerpt">{text}</span> : text)}
+        />
+      )}
       <div className="app-actions">
         {!blocked && (
           <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
@@ -109,6 +119,7 @@ export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() 
           {apps.map((app) => (
             <li key={app.id}>
               <a href={`/shell/apps/${app.id}`}>{app.name}</a>
+              {app.private && <span className="muted"> · Privada</span>}
             </li>
           ))}
         </ul>
@@ -129,6 +140,7 @@ export function RunningApp({ id }: { id: string }) {
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
   const path = `/shell/api/apps/${id}`;
+  const limit = view?.private ? 100 : 20;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -171,6 +183,7 @@ export function RunningApp({ id }: { id: string }) {
     <section className="app-view" aria-labelledby="app-heading">
       <a href="/shell/apps">Volver a tus apps</a>
       <h1 id="app-heading">{view?.title ?? "App"}</h1>
+      {view?.private && <p className="muted">App privada</p>}
       {error && <p role="alert">{error}</p>}
       {!view && !access && !error && <p role="status">Cargando app…</p>}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
@@ -189,11 +202,11 @@ export function RunningApp({ id }: { id: string }) {
                   disabled={pending}
                   onChange={(event) => void mutate("toggle", { index, done: event.target.checked })}
                 />
-                {label}
+                {view.private ? <span className="source-excerpt">{label}</span> : label}
               </label>
             )}
           />
-          {view.items.length < 20 ? (
+          {view.items.length < limit ? (
             <form
               className="app-actions"
               onSubmit={(event) => {
@@ -213,7 +226,7 @@ export function RunningApp({ id }: { id: string }) {
               </button>
             </form>
           ) : (
-            <p className="muted">La lista llegó al límite de 20 tareas.</p>
+            <p className="muted">La lista llegó al límite de {limit} tareas.</p>
           )}
         </>
       )}

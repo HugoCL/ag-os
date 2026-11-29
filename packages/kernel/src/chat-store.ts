@@ -212,16 +212,25 @@ export class ChatStore {
     return !!turn?.sourceIds && (JSON.parse(turn.sourceIds as string) as string[]).includes(sourceId);
   }
 
-  recordSource(user: Identity, chatId: string, turnId: string, result: Omit<SourceRecord, "id">) {
+  recordSource(user: Identity, chatId: string, turnId: string, result: Omit<SourceRecord, "id"> & { rows?: string[] }) {
     return transaction(this.#db, () => {
       if (!this.canReadSource(user, chatId, turnId, result.sourceId)) return undefined;
       const id = randomUUID();
       this.#db
         .prepare(
-          `INSERT INTO chat_source_result (org_id, id, turn_id, source_id, source_key, label, excerpt)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO chat_source_result (org_id, id, turn_id, source_id, source_key, label, excerpt, rows)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(user.orgId, id, turnId, result.sourceId, result.sourceKey, result.label, result.excerpt);
+        .run(
+          user.orgId,
+          id,
+          turnId,
+          result.sourceId,
+          result.sourceKey,
+          result.label,
+          result.excerpt,
+          result.rows ? JSON.stringify(result.rows) : null,
+        );
       this.#db.prepare("UPDATE chat SET externally_sourced = 1 WHERE org_id = ? AND id = ?").run(user.orgId, chatId);
       return { id, label: result.label };
     });
@@ -239,17 +248,29 @@ export class ChatStore {
       .all(user.orgId, user.id, chatId) as (Omit<SourceRecord, "excerpt"> & { turnId: string })[];
   }
 
-  sourceExcerpt(user: Identity, id: string): (SourceRecord & { workspaceId: string }) | undefined {
-    return this.#db
+  sourceExcerpt(user: Identity, id: string) {
+    const row = this.#db
       .prepare(
         `SELECT source.id, source.source_id AS sourceId, source.source_key AS sourceKey, source.label,
-              source.excerpt, chat.workspace_id AS workspaceId
+              source.excerpt, source.rows, chat.workspace_id AS workspaceId, chat.id AS chatId,
+              turn.id AS turnId, turn.state
        FROM chat_source_result source
        JOIN chat_turn turn ON turn.org_id = source.org_id AND turn.id = source.turn_id
        JOIN chat ON chat.org_id = turn.org_id AND chat.id = turn.chat_id
-       WHERE chat.org_id = ? AND chat.owner_id = ? AND source.id = ?`,
+         JOIN workspace w ON w.org_id = chat.org_id AND w.id = chat.workspace_id AND w.owner_id = chat.owner_id
+         WHERE chat.org_id = ? AND chat.owner_id = ? AND source.id = ?`,
       )
-      .get(user.orgId, user.id, id) as (SourceRecord & { workspaceId: string }) | undefined;
+      .get(user.orgId, user.id, id) as
+      | (SourceRecord & {
+          workspaceId: string;
+          chatId: string;
+          turnId: string;
+          state: TurnState;
+          rows: string | null;
+        })
+      | undefined;
+    if (!row) return;
+    return { ...row, rows: row.state === "completed" && row.rows ? (JSON.parse(row.rows) as string[]) : undefined };
   }
 
   renameChat(user: Identity, chatId: string, rawTitle: string): ChatSummary | undefined {
