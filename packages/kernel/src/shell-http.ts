@@ -149,6 +149,7 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
       if (request.method === "POST" && path === "/shell/api/chats") {
         const body = await readJsonObject(request);
         if (typeof body === "number") return response.writeHead(body).end();
+        if (!oidc.sessionActive(session)) return response.writeHead(401).end();
         const parsed = parseCreateChatBody(body);
         if (!parsed) return response.writeHead(400).end();
         const chat = chats.createChat(user, parsed);
@@ -167,6 +168,7 @@ export function createShell(origin: string, chats: ChatStore, reply: ReturnType<
         if (request.method === "PATCH") {
           const body = await readJsonObject(request);
           if (typeof body === "number") return response.writeHead(body).end();
+          if (!oidc.sessionActive(session)) return response.writeHead(401).end();
           const title = parseRenameBody(body);
           if (!title) return response.writeHead(400).end();
           const chat = chats.renameChat(user, chatId, title);
