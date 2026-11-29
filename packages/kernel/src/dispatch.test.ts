@@ -4,9 +4,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { CallResult, OrgId, ProcessId } from "../../protocol/src/index.ts";
+import type { CallResult, JsonValue, OrgId, ProcessId } from "../../protocol/src/index.ts";
 import { sha256 } from "../../protocol/src/index.ts";
-import { KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
+import { KV_LIST_PAGE_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
 import { Store } from "./store.ts";
 
 function fixture(t: { after(fn: () => void): void }) {
@@ -156,14 +156,25 @@ test("kv refuses a value over its limit and a new key past its key limit", (t) =
   t.after(() => db.close());
   const insert = db.prepare("INSERT INTO kv_entry (org_id, resource_id, key, value) VALUES (?, ?, ?, '1')");
   db.exec("BEGIN");
-  for (let key = 1; key < KV_MAX_KEYS; key++) insert.run(org, resource.id, `k${key}`);
+  for (let key = 1; key < KV_MAX_KEYS; key++) insert.run(org, resource.id, `k${key}${"\u0001".repeat(80)}`);
   db.exec("COMMIT");
   assert.deepEqual(call("put", ["one-too-many", 1]), error("limit_exceeded"));
-  assert.deepEqual(call("put", ["k1", 2]), { status: "done", value: null });
-  assert.deepEqual(call("delete", ["k1"]), { status: "done", value: true });
+  assert.deepEqual(call("put", [`k1${"\u0001".repeat(80)}`, 2]), { status: "done", value: null });
+  assert.deepEqual(call("delete", [`k1${"\u0001".repeat(80)}`]), { status: "done", value: true });
   assert.deepEqual(call("put", ["one-too-many", 1]), { status: "done", value: null });
   assert.deepEqual(call("get", ["big"]), { status: "done", value: null });
-  assert.equal((call("list", []) as { value: string[] }).value.length, KV_MAX_KEYS);
+  const listed: string[] = [];
+  let page: JsonValue[] = [];
+  for (;;) {
+    const result = call("list", page);
+    assert.equal(result.status, "done");
+    const { keys, next } = (result as unknown as { value: { keys: string[]; next: string | null } }).value;
+    assert.ok(Buffer.byteLength(JSON.stringify(keys)) < KV_LIST_PAGE_BYTES + 2);
+    listed.push(...keys);
+    if (next === null) break;
+    page = [next];
+  }
+  assert.equal(new Set(listed).size, KV_MAX_KEYS);
   const otherOrg = store.createOrg() as OrgId;
   assert.deepEqual(pick(store.dispatch(otherOrg, process.id, "NOTES", "get", ["fits"])), error("unknown_process"));
 });

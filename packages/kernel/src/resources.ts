@@ -5,6 +5,8 @@ import { GuestError } from "@ag-os/protocol";
 export const KV_MAX_VALUE_BYTES = 1024 * 1024;
 export const KV_MAX_KEYS = 10_000;
 const KV_MAX_KEY_BYTES = 1024;
+/** Keeps one page of `list` well under the 1 MiB frame, whatever the keys. */
+export const KV_LIST_PAGE_BYTES = 256 * 1024;
 
 export type ResourceRef = { org: OrgId; id: string };
 
@@ -65,14 +67,32 @@ const kv: ResourceType = {
         );
       },
     },
+    /** `list()` or `list(after)` returns `{ keys, next }`; pass `next` back for the following page until it is null. */
     list: {
-      args: (args) => args.length === 0,
-      result: (value) => Array.isArray(value) && value.every((key) => typeof key === "string"),
-      run(db, resource) {
-        return db
-          .prepare("SELECT key FROM kv_entry WHERE org_id = ? AND resource_id = ? ORDER BY key")
-          .all(resource.org, resource.id)
-          .map((row) => row.key as string);
+      args: (args) => args.length === 0 || (args.length === 1 && isKey(args[0])),
+      result: (value) =>
+        typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value) &&
+        Array.isArray(value.keys) &&
+        value.keys.every((key) => typeof key === "string") &&
+        (value.next === null || typeof value.next === "string"),
+      run(db, resource, [after]) {
+        const rows = db
+          .prepare("SELECT key FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key > ? ORDER BY key")
+          .iterate(resource.org, resource.id, (after as string | undefined) ?? "");
+        const keys: string[] = [];
+        let bytes = 0;
+        for (const row of rows) {
+          const key = row.key as string;
+          bytes += Buffer.byteLength(JSON.stringify(key)) + 1;
+          if (bytes > KV_LIST_PAGE_BYTES) {
+            rows.return?.();
+            return { keys, next: keys.at(-1) ?? null };
+          }
+          keys.push(key);
+        }
+        return { keys, next: null };
       },
     },
   },
