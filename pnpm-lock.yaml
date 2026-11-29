@@ -37,8 +37,31 @@ importers:
         specifier: 8.18.2
         version: 8.18.2
 
+  packages/conformance:
+    dependencies:
+      '@ag-os/driver-container':
+        specifier: workspace:*
+        version: link:../driver-container
+      '@ag-os/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@ag-os/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/driver-container:
+    dependencies:
+      '@ag-os/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/guest: {}
+
   packages/kernel:
     dependencies:
+      '@ag-os/driver-container':
+        specifier: workspace:*
+        version: link:../driver-container
       '@ag-os/protocol':
         specifier: workspace:*
         version: link:../protocol

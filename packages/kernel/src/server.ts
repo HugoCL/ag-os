@@ -4,7 +4,7 @@ import { createServer, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { OrgId, StoreApi } from "@ag-os/protocol";
+import type { JsonValue, OrgId, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
@@ -20,6 +20,7 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { WebSocketServer } from "ws";
+import { Kernel } from "./kernel.ts";
 import { Store } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
@@ -40,13 +41,15 @@ function lockState(dir: string): DatabaseSync {
   }
 }
 
-class OwnerApi extends RpcTarget implements StoreApi {
+class OwnerApi extends RpcTarget implements StoreApi, ProcessApi {
   #store: Store;
+  #kernel: Kernel;
   #org: OrgId;
 
-  constructor(store: Store, org: OrgId) {
+  constructor(store: Store, kernel: Kernel, org: OrgId) {
     super();
     this.#store = store;
+    this.#kernel = kernel;
     this.#org = org;
   }
 
@@ -65,12 +68,35 @@ class OwnerApi extends RpcTarget implements StoreApi {
   listApps() {
     return this.#store.listApps(this.#org);
   }
+  createResource(workspaceId: unknown, type: unknown) {
+    return this.#store.createResource(this.#org, workspaceId, type);
+  }
+  createGrant(appId: unknown, resourceId: unknown, binding: unknown, methods: unknown) {
+    return this.#store.createGrant(this.#org, appId, resourceId, binding, methods);
+  }
+  revokeGrant(grantId: unknown) {
+    return this.#store.revokeGrant(this.#org, grantId);
+  }
+  startApp(appId: unknown) {
+    return this.#kernel.startApp(this.#org, appId);
+  }
+  invoke(processId: unknown, method: unknown, args: unknown): Promise<JsonValue> {
+    return this.#kernel.invoke(this.#org, processId, method, args);
+  }
+  stopProcess(processId: unknown) {
+    return this.#kernel.stopProcess(this.#org, processId);
+  }
   listAudit() {
     return this.#store.listAudit(this.#org);
   }
 }
 
-export async function startLocalOwner(options: { devLocalOwner: boolean; dir: string; port: number }) {
+export async function startLocalOwner(options: {
+  devLocalOwner: boolean;
+  dir: string;
+  port: number;
+  drivers?: { container?: () => RuntimeDriver };
+}) {
   if (!options.devLocalOwner) throw new Error("El modo local requiere --dev-local-owner.");
   mkdirSync(options.dir, { mode: 0o700, recursive: true });
   const directory = lstatSync(options.dir);
@@ -94,10 +120,12 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
   const lock = lockState(options.dir);
   let store: Store | undefined;
+  let kernel: Kernel | undefined;
   async function close() {
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
     try {
+      await kernel?.shutdown();
       if (server.listening)
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
@@ -118,7 +146,8 @@ export async function startLocalOwner(options: { devLocalOwner: boolean; dir: st
 
   try {
     store = new Store(join(options.dir, "control.sqlite"));
-    const api = new OwnerApi(store, store.localOrg());
+    kernel = new Kernel(store, options.drivers ?? {});
+    const api = new OwnerApi(store, kernel, store.localOrg());
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(options.port, LOCAL_HOST, () => {

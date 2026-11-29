@@ -1,0 +1,105 @@
+import type {
+  GuestCalls,
+  JsonValue,
+  OrgId,
+  ProcessHandle,
+  ProcessId,
+  ProcessInfo,
+  Runtime,
+  RuntimeDriver,
+} from "@ag-os/protocol";
+import { DEFAULT_LIMITS, GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import type { Store } from "./store.ts";
+
+// C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
+const CONTROL_CHARS = /\p{Cc}/gu;
+
+type Running = { org: OrgId; info: ProcessInfo; handle: ProcessHandle };
+
+/** Starts, invokes, and stops processes. Drivers carry the calls; every capability call goes to Store.dispatch. */
+export class Kernel {
+  #store: Store;
+  #drivers: Partial<Record<Runtime, () => RuntimeDriver>>;
+  #started = new Map<Runtime, RuntimeDriver>();
+  #running = new Map<ProcessId, Running>();
+
+  constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>) {
+    this.#store = store;
+    this.#drivers = drivers;
+  }
+
+  #driver(runtime: Runtime): RuntimeDriver {
+    let driver = this.#started.get(runtime);
+    if (!driver) {
+      const create = this.#drivers[runtime];
+      if (!create) throw new StoreInputError("Runtime no disponible.");
+      driver = create();
+      this.#started.set(runtime, driver);
+    }
+    return driver;
+  }
+
+  async startApp(org: OrgId, appId: unknown): Promise<ProcessInfo> {
+    const { process, runtime, bundle, bindings } = this.#store.startProcess(org, appId);
+    const calls: GuestCalls = {
+      call: async (binding, method, args) => this.#store.dispatch(org, process.id, binding, method, args),
+    };
+    let handle: ProcessHandle;
+    try {
+      handle = await this.#driver(runtime).spawn(
+        { processId: process.id, appId: process.appId, runtime, bundle, bindings, limits: DEFAULT_LIMITS },
+        calls,
+      );
+    } catch {
+      this.#store.endProcess(org, process.id, "start_failed");
+      throw new StoreInputError("La app no pudo iniciar.");
+    }
+    this.#running.set(process.id, { org, info: process, handle });
+    void handle.exited.then((reason) => {
+      if (this.#running.get(process.id)?.handle !== handle) return;
+      this.#running.delete(process.id);
+      this.#store.endProcess(org, process.id, reason);
+    });
+    return process;
+  }
+
+  #find(org: OrgId, processId: unknown): Running {
+    const running = typeof processId === "string" ? this.#running.get(processId as ProcessId) : undefined;
+    if (!running || running.org !== org) throw new StoreInputError("Proceso no disponible.");
+    return running;
+  }
+
+  async invoke(org: OrgId, processId: unknown, method: unknown, args: unknown): Promise<JsonValue> {
+    const { handle } = this.#find(org, processId);
+    const parsed = parseJsonValue(args);
+    if (typeof method !== "string" || !parsed.ok || !Array.isArray(parsed.value)) {
+      throw new StoreInputError("Argumentos no válidos.");
+    }
+    try {
+      const result = parseJsonValue(await handle.invoke(method, parsed.value));
+      if (!result.ok) throw new GuestError("invalid_result", "La app devolvió un valor no válido.");
+      return result.value;
+    } catch (error) {
+      throw new StoreInputError(
+        error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.",
+      );
+    }
+  }
+
+  async stopProcess(org: OrgId, processId: unknown): Promise<ProcessInfo> {
+    const running = this.#find(org, processId);
+    this.#running.delete(running.info.id);
+    try {
+      await running.handle.stop();
+    } finally {
+      this.#store.endProcess(org, running.info.id, "stopped");
+    }
+    return running.info;
+  }
+
+  async shutdown(): Promise<void> {
+    for (const running of [...this.#running.values()]) await this.stopProcess(running.org, running.info.id);
+    for (const driver of this.#started.values()) await driver.shutdown();
+    this.#started.clear();
+  }
+}

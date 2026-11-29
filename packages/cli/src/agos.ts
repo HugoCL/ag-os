@@ -5,7 +5,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, sta
 import type { IncomingMessage } from "node:http";
 import { get } from "node:http";
 import { join } from "node:path";
-import type { BundleFile, StoreApi } from "@ag-os/protocol";
+import type { BundleFile, JsonValue, ProcessApi, StoreApi } from "@ag-os/protocol";
 import {
   bundlePath,
   LOCAL_AUTH_HEX,
@@ -33,7 +33,26 @@ const usage = `Uso:
   agos bundle upload <entrada> [otros archivos...]
   agos app create <nombre> <workspace-id> <bundle-id> <container|isolate>
   agos app list
+  agos app start <app-id>
+  agos app invoke <process-id> <método> [argumentos JSON]
+  agos app stop <process-id>
+  agos resource create <workspace-id> kv
+  agos grant create <app-id> <resource-id> <binding> <método,método...>
+  agos grant revoke <grant-id>
   agos audit list`;
+
+function jsonArgs(text: string | undefined): JsonValue[] {
+  if (text === undefined) return [];
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error("Los argumentos deben ser un arreglo JSON.");
+  }
+  const parsed = parseJsonValue(value);
+  if (!parsed.ok || !Array.isArray(parsed.value)) throw new Error("Los argumentos deben ser un arreglo JSON.");
+  return parsed.value;
+}
 
 function bundleFiles(paths: string[]): BundleFile[] {
   if (paths.length > MAX_BUNDLE_FILES) throw new Error("El bundle tiene demasiados archivos.");
@@ -48,7 +67,8 @@ function bundleFiles(paths: string[]): BundleFile[] {
   });
 }
 
-type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<StoreApi>>) => PromiseLike<unknown>;
+type Api = StoreApi & ProcessApi;
+type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<Api>>) => PromiseLike<unknown>;
 
 function command([group, action, ...args]: string[]): Invoke {
   const [first, second, third, fourth] = args;
@@ -78,6 +98,38 @@ function command([group, action, ...args]: string[]): Invoke {
       break;
     case "app list":
       if (args.length === 0) return (api) => api.listApps();
+      break;
+    case "app start":
+      if (first !== undefined && args.length === 1) return (api) => api.startApp(first);
+      break;
+    case "app invoke":
+      if (first !== undefined && second !== undefined && args.length <= 3) {
+        const values = jsonArgs(third);
+        return (api) => api.invoke(first, second, values);
+      }
+      break;
+    case "app stop":
+      if (first !== undefined && args.length === 1) return (api) => api.stopProcess(first);
+      break;
+    case "resource create":
+      if (first !== undefined && second !== undefined && args.length === 2) {
+        return (api) => api.createResource(first, second);
+      }
+      break;
+    case "grant create":
+      if (
+        first !== undefined &&
+        second !== undefined &&
+        third !== undefined &&
+        fourth !== undefined &&
+        args.length === 4
+      ) {
+        const methods = fourth.split(",");
+        return (api) => api.createGrant(first, second, third, methods);
+      }
+      break;
+    case "grant revoke":
+      if (first !== undefined && args.length === 1) return (api) => api.revokeGrant(first);
       break;
     case "audit list":
       if (args.length === 0) return (api) => api.listAudit();
@@ -163,16 +215,20 @@ async function run(args: string[]) {
         }
       });
     });
-    const api = newWebSocketRpcSession<StoreApi>(socket as unknown as globalThis.WebSocket);
+    const api = newWebSocketRpcSession<Api>(socket as unknown as globalThis.WebSocket);
     const payload = await invoke(api);
-    if (typeof payload !== "object" || payload === null) throw new Error("La respuesta del kernel no es válida.");
-    const rpcPayload = payload as Partial<Disposable>;
+    const rpcPayload = (typeof payload === "object" && payload !== null ? payload : {}) as Partial<Disposable>;
     const dispose = rpcPayload[Symbol.dispose];
     delete rpcPayload[Symbol.dispose];
     try {
       const result = parseJsonValue(payload);
       if (!result.ok) throw new Error("La respuesta del kernel no es válida.");
-      console.log(JSON.stringify(result.value));
+      console.log(
+        JSON.stringify(result.value).replace(
+          /[\u007f-\u009f]/g,
+          (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+        ),
+      );
     } finally {
       dispose?.();
     }

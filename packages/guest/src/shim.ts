@@ -1,0 +1,102 @@
+// Runs inside the sandbox. It imports only the guest codec by relative path, so the image needs no node_modules.
+import { join } from "node:path";
+import { exit, stdin, stdout } from "node:process";
+import { pathToFileURL } from "node:url";
+import type { CallResult, Frame } from "../../protocol/src/guest.ts";
+import { encodeFrame, FrameReader } from "../../protocol/src/guest.ts";
+import type { JsonValue } from "../../protocol/src/json.ts";
+
+const APP_DIR = process.env.AGOS_APP_DIR ?? "/app";
+const MAX_MESSAGE = 1000;
+
+type Pending = { resolve(value: unknown): void; reject(error: Error): void };
+type GuestApp = Record<string, unknown>;
+
+const pending = new Map<number, Pending>();
+let nextCall = 0;
+let app: GuestApp | undefined;
+
+function send(frame: Frame) {
+  stdout.write(encodeFrame(frame));
+}
+
+function settle(result: CallResult): unknown {
+  if (result.status === "done") return result.value;
+  if (result.status === "pending") return { pending: result.actionId };
+  throw Object.assign(new Error(result.message), { code: result.code });
+}
+
+function binding(name: string) {
+  return new Proxy(Object.create(null), {
+    get(_, method) {
+      if (typeof method !== "string" || method === "then") return undefined;
+      return (...args: JsonValue[]) =>
+        new Promise((resolve, reject) => {
+          const id = nextCall++;
+          try {
+            send({ type: "call", id, binding: name, method, args });
+            pending.set(id, { resolve, reject });
+          } catch {
+            reject(Object.assign(new Error("Argumentos no válidos."), { code: "invalid_arguments" }));
+          }
+        });
+    },
+  });
+}
+
+function callable(target: GuestApp, method: string): ((...args: JsonValue[]) => unknown) | undefined {
+  if (method === "constructor" || method in Object.prototype) return undefined;
+  const value = target[method];
+  return typeof value === "function" ? (value as (...args: JsonValue[]) => unknown) : undefined;
+}
+
+async function invoke(id: number, method: string, args: JsonValue[]) {
+  const target = app;
+  const run = target && callable(target, method);
+  let result: CallResult;
+  try {
+    if (!target || !run) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
+    result = { status: "done", value: ((await run.apply(target, args)) ?? null) as JsonValue };
+  } catch (error) {
+    const code =
+      typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "app_error";
+    const message = error instanceof Error ? error.message.slice(0, MAX_MESSAGE) : "La app falló.";
+    result = { status: "error", code, message };
+  }
+  try {
+    send({ type: "result", id, result });
+  } catch {
+    send({ type: "result", id, result: { status: "error", code: "invalid_result", message: "Resultado no válido." } });
+  }
+}
+
+async function receive(frame: Frame) {
+  if (frame.type === "hello" && !app) {
+    const module = await import(pathToFileURL(join(APP_DIR, frame.entry)).href);
+    const env = Object.freeze(Object.fromEntries(frame.bindings.map((name) => [name, binding(name)])));
+    app = new module.default(env) as GuestApp;
+    send({ type: "ready" });
+  } else if (frame.type === "invoke" && app) {
+    void invoke(frame.id, frame.method, frame.args);
+  } else if (frame.type === "result" && pending.has(frame.id)) {
+    const call = pending.get(frame.id) as Pending;
+    pending.delete(frame.id);
+    try {
+      call.resolve(settle(frame.result));
+    } catch (error) {
+      call.reject(error as Error);
+    }
+  } else {
+    exit(2);
+  }
+}
+
+const reader = new FrameReader();
+stdin.on("data", (chunk: Buffer) => {
+  try {
+    for (const frame of reader.push(chunk)) receive(frame).catch(() => exit(3));
+  } catch {
+    exit(2);
+  }
+});
+stdin.on("end", () => exit(0));

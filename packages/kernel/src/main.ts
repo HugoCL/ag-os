@@ -1,10 +1,24 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { createContainerDriver } from "@ag-os/driver-container";
 import { LOCAL_HOST, LOCAL_RPC_PATH, localOwnerConfig } from "@ag-os/protocol";
 import { startLocalOwner } from "./server.ts";
 
 try {
   const args = process.argv.slice(2);
   if (args.length !== 1 || args[0] !== "--dev-local-owner") throw new Error("Uso: kernel --dev-local-owner");
-  const kernel = await startLocalOwner({ ...localOwnerConfig(), devLocalOwner: true });
+  const config = localOwnerConfig();
+  const kernel = await startLocalOwner({
+    ...config,
+    devLocalOwner: true,
+    drivers: {
+      container: () => {
+        const workDir = join(config.dir, "runtime");
+        mkdirSync(workDir, { mode: 0o700, recursive: true });
+        return createContainerDriver({ runtime: config.containerRuntime, workDir });
+      },
+    },
+  });
   console.log(`Kernel en ws://${LOCAL_HOST}:${kernel.address.port}${LOCAL_RPC_PATH}`);
   const stop = () => {
     process.off("SIGINT", stop);

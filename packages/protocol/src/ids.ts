@@ -10,3 +10,5 @@ export type BundleId = Id<"bundle">;
 export type AppId = Id<"app">;
 export type ProcessId = Id<"process">;
 export type ActionId = Id<"action">;
+export type ResourceId = Id<"resource">;
+export type GrantId = Id<"grant">;

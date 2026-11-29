@@ -54,6 +54,47 @@ const migrations = [
       PRIMARY KEY (org_id, sequence)
     ) STRICT;
   `,
+  `
+    ALTER TABLE audit_event ADD COLUMN detail TEXT;
+    CREATE TABLE resource (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('kv')),
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id)
+    ) STRICT;
+    CREATE TABLE capability_grant (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      resource_id TEXT NOT NULL,
+      binding TEXT NOT NULL,
+      methods TEXT NOT NULL,
+      revoked_at TEXT,
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id),
+      FOREIGN KEY (org_id, resource_id) REFERENCES resource(org_id, id)
+    ) STRICT;
+    CREATE UNIQUE INDEX capability_grant_live_binding
+      ON capability_grant (org_id, app_id, binding) WHERE revoked_at IS NULL;
+    CREATE TABLE process (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('running', 'stopped')),
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+    CREATE TABLE kv_entry (
+      org_id TEXT NOT NULL,
+      resource_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      PRIMARY KEY (org_id, resource_id, key),
+      FOREIGN KEY (org_id, resource_id) REFERENCES resource(org_id, id)
+    ) STRICT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

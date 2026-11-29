@@ -1,0 +1,105 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { JsonValue, OrgId } from "@ag-os/protocol";
+import { GuestError } from "@ag-os/protocol";
+
+export const KV_MAX_VALUE_BYTES = 1024 * 1024;
+export const KV_MAX_KEYS = 10_000;
+const KV_MAX_KEY_BYTES = 1024;
+/** Keeps one page of `list` well under the 1 MiB frame, whatever the keys. */
+export const KV_LIST_PAGE_BYTES = 256 * 1024;
+
+export type ResourceRef = { org: OrgId; id: string };
+
+export type ResourceMethod = {
+  args(args: JsonValue[]): boolean;
+  result(value: JsonValue): boolean;
+  run(db: DatabaseSync, resource: ResourceRef, args: JsonValue[]): JsonValue;
+};
+
+export type ResourceType = { methods: Readonly<Record<string, ResourceMethod>> };
+
+const isKey = (value: JsonValue | undefined): value is string =>
+  typeof value === "string" && value.length > 0 && value.isWellFormed() && Buffer.byteLength(value) <= KV_MAX_KEY_BYTES;
+
+const kv: ResourceType = {
+  methods: {
+    get: {
+      args: (args) => args.length === 1 && isKey(args[0]),
+      result: () => true,
+      run(db, resource, [key]) {
+        const row = db
+          .prepare("SELECT value FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key = ?")
+          .get(resource.org, resource.id, key as string);
+        return row ? (JSON.parse(row.value as string) as JsonValue) : null;
+      },
+    },
+    put: {
+      args: (args) => args.length === 2 && isKey(args[0]) && args[1] !== undefined,
+      result: (value) => value === null,
+      run(db, resource, [key, value]) {
+        const text = JSON.stringify(value);
+        if (Buffer.byteLength(text) > KV_MAX_VALUE_BYTES)
+          throw new GuestError("limit_exceeded", "Valor demasiado grande.");
+        const exists = db
+          .prepare("SELECT 1 FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key = ?")
+          .get(resource.org, resource.id, key as string);
+        if (!exists) {
+          const count = db
+            .prepare("SELECT count(*) AS count FROM kv_entry WHERE org_id = ? AND resource_id = ?")
+            .get(resource.org, resource.id)?.count as number;
+          if (count >= KV_MAX_KEYS) throw new GuestError("limit_exceeded", "Límite de claves alcanzado.");
+        }
+        db.prepare(
+          `INSERT INTO kv_entry (org_id, resource_id, key, value) VALUES (?, ?, ?, ?)
+          ON CONFLICT (org_id, resource_id, key) DO UPDATE SET value = excluded.value`,
+        ).run(resource.org, resource.id, key as string, text);
+        return null;
+      },
+    },
+    delete: {
+      args: (args) => args.length === 1 && isKey(args[0]),
+      result: (value) => typeof value === "boolean",
+      run(db, resource, [key]) {
+        return (
+          db
+            .prepare("DELETE FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key = ?")
+            .run(resource.org, resource.id, key as string).changes > 0
+        );
+      },
+    },
+    /** `list()` or `list(after)` returns `{ keys, next }`; pass `next` back for the following page until it is null. */
+    list: {
+      args: (args) => args.length === 0 || (args.length === 1 && isKey(args[0])),
+      result: (value) =>
+        typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value) &&
+        Array.isArray(value.keys) &&
+        value.keys.every((key) => typeof key === "string") &&
+        (value.next === null || typeof value.next === "string"),
+      run(db, resource, [after]) {
+        const rows = db
+          .prepare("SELECT key FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key > ? ORDER BY key")
+          .iterate(resource.org, resource.id, (after as string | undefined) ?? "");
+        const keys: string[] = [];
+        let bytes = 0;
+        for (const row of rows) {
+          const key = row.key as string;
+          bytes += Buffer.byteLength(JSON.stringify(key)) + 1;
+          if (bytes > KV_LIST_PAGE_BYTES) {
+            rows.return?.();
+            return { keys, next: keys.at(-1) ?? null };
+          }
+          keys.push(key);
+        }
+        return { keys, next: null };
+      },
+    },
+  },
+};
+
+export const RESOURCE_TYPES: Readonly<Record<string, ResourceType>> = { kv };
+
+export function resourceType(name: string): ResourceType | undefined {
+  return Object.hasOwn(RESOURCE_TYPES, name) ? RESOURCE_TYPES[name] : undefined;
+}

@@ -1,8 +1,43 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import type { App, AppId, AuditEvent, AuditKind, BundleId, OrgId, Workspace, WorkspaceId } from "@ag-os/protocol";
-import { canonicalBundle, StoreInputError, sha256 } from "@ag-os/protocol";
+import type {
+  App,
+  AppId,
+  AuditEvent,
+  AuditKind,
+  BundleId,
+  CallResult,
+  Grant,
+  GrantId,
+  JsonValue,
+  OrgId,
+  ProcessBundle,
+  ProcessId,
+  ProcessInfo,
+  Resource,
+  ResourceId,
+  Workspace,
+  WorkspaceId,
+} from "@ag-os/protocol";
+import { canonicalBundle, GuestError, parseJsonValue, StoreInputError, sha256 } from "@ag-os/protocol";
 import { migrate, transaction } from "./migrations.ts";
+import { resourceType } from "./resources.ts";
+
+const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+/** The refusals that a guest can see. Each one is a code and a short message. */
+const REFUSALS = {
+  unknown_process: "Proceso desconocido.",
+  process_stopped: "El proceso está detenido.",
+  no_grant: "No hay una grant para ese binding.",
+  grant_revoked: "La grant fue revocada.",
+  unknown_method: "El tipo de recurso no tiene ese método.",
+  method_not_granted: "La grant no permite ese método.",
+  invalid_arguments: "Argumentos no válidos.",
+  internal: "Error interno del kernel.",
+} as const;
+
+const refuse = (code: keyof typeof REFUSALS): CallResult => ({ status: "error", code, message: REFUSALS[code] });
 
 function nameFrom(value: unknown): string {
   if (
@@ -135,28 +170,234 @@ export class Store {
       .map((row) => ({ ...row }) as App);
   }
 
-  #appendAudit(orgId: OrgId, kind: AuditKind, subjectId: string): void {
+  createResource(org: OrgId, workspaceId: unknown, type: unknown): Resource {
+    if (typeof type !== "string" || !resourceType(type)) throw new StoreInputError("Tipo de recurso no válido.");
+    return transaction(this.#db, () => {
+      if (
+        typeof workspaceId !== "string" ||
+        !this.#db.prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ?").get(org, workspaceId)
+      ) {
+        throw new StoreInputError("Workspace no disponible.");
+      }
+      const resource: Resource = { id: randomUUID() as ResourceId, workspaceId: workspaceId as WorkspaceId, type };
+      this.#db
+        .prepare("INSERT INTO resource (org_id, id, workspace_id, type) VALUES (?, ?, ?, ?)")
+        .run(org, resource.id, workspaceId, type);
+      this.#appendAudit(org, "resource.create", resource.id, { type });
+      return resource;
+    });
+  }
+
+  createGrant(org: OrgId, appId: unknown, resourceId: unknown, binding: unknown, methods: unknown): Grant {
+    if (typeof binding !== "string" || !BINDING.test(binding)) throw new StoreInputError("Binding no válido.");
+    if (
+      !Array.isArray(methods) ||
+      methods.length === 0 ||
+      !methods.every((method) => typeof method === "string") ||
+      new Set(methods).size !== methods.length
+    ) {
+      throw new StoreInputError("Métodos no válidos.");
+    }
+    return transaction(this.#db, () => {
+      const app =
+        typeof appId === "string"
+          ? this.#db.prepare("SELECT workspace_id FROM app WHERE org_id = ? AND id = ?").get(org, appId)
+          : undefined;
+      if (!app) throw new StoreInputError("App no disponible.");
+      const resource =
+        typeof resourceId === "string"
+          ? this.#db.prepare("SELECT workspace_id, type FROM resource WHERE org_id = ? AND id = ?").get(org, resourceId)
+          : undefined;
+      if (!resource) throw new StoreInputError("Recurso no disponible.");
+      if (resource.workspace_id !== app.workspace_id) {
+        throw new StoreInputError("El recurso pertenece a otro workspace.");
+      }
+      const type = resourceType(resource.type as string);
+      if (!type || !methods.every((method) => Object.hasOwn(type.methods, method))) {
+        throw new StoreInputError("Métodos no válidos.");
+      }
+      const live = this.#db
+        .prepare(
+          "SELECT 1 FROM capability_grant WHERE org_id = ? AND app_id = ? AND binding = ? AND revoked_at IS NULL",
+        )
+        .get(org, appId as string, binding);
+      if (live) throw new StoreInputError("La app ya tiene ese binding.");
+      const grant: Grant = {
+        id: randomUUID() as GrantId,
+        appId: appId as AppId,
+        resourceId: resourceId as ResourceId,
+        binding,
+        methods: [...methods],
+      };
+      this.#db
+        .prepare(
+          "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(org, grant.id, grant.appId, grant.resourceId, binding, JSON.stringify(grant.methods));
+      this.#appendAudit(org, "grant.create", grant.id, { appId: grant.appId, resourceId: grant.resourceId, binding });
+      return grant;
+    });
+  }
+
+  revokeGrant(org: OrgId, grantId: unknown): Grant {
+    return transaction(this.#db, () => {
+      const row =
+        typeof grantId === "string"
+          ? this.#db
+              .prepare(
+                `SELECT id, app_id AS appId, resource_id AS resourceId, binding, methods FROM capability_grant
+                WHERE org_id = ? AND id = ? AND revoked_at IS NULL`,
+              )
+              .get(org, grantId)
+          : undefined;
+      if (!row) throw new StoreInputError("Grant no disponible.");
+      this.#db
+        .prepare("UPDATE capability_grant SET revoked_at = ? WHERE org_id = ? AND id = ?")
+        .run(new Date().toISOString(), org, grantId as string);
+      this.#appendAudit(org, "grant.revoke", grantId as string);
+      return { ...row, methods: JSON.parse(row.methods as string) } as Grant;
+    });
+  }
+
+  /** Records a new process and returns what a driver needs to start it: the code and the binding names. */
+  startProcess(
+    org: OrgId,
+    appId: unknown,
+  ): { process: ProcessInfo; runtime: App["runtime"]; bundle: ProcessBundle; bindings: string[] } {
+    return transaction(this.#db, () => {
+      const app =
+        typeof appId === "string"
+          ? this.#db.prepare("SELECT bundle_id, runtime FROM app WHERE org_id = ? AND id = ?").get(org, appId)
+          : undefined;
+      if (!app) throw new StoreInputError("App no disponible.");
+      const bundleId = app.bundle_id as BundleId;
+      const manifest = this.#db.prepare("SELECT manifest FROM bundle WHERE org_id = ? AND id = ?").get(org, bundleId);
+      const files = new Map(
+        this.#db
+          .prepare(
+            `SELECT f.path, b.bytes FROM bundle_file f JOIN blob b ON b.org_id = f.org_id AND b.hash = f.blob_hash
+            WHERE f.org_id = ? AND f.bundle_id = ?`,
+          )
+          .all(org, bundleId)
+          .map((row) => [row.path as string, row.bytes as Uint8Array]),
+      );
+      const bindings = this.#db
+        .prepare(
+          "SELECT binding FROM capability_grant WHERE org_id = ? AND app_id = ? AND revoked_at IS NULL ORDER BY binding",
+        )
+        .all(org, appId as string)
+        .map((row) => row.binding as string);
+      const process: ProcessInfo = { id: randomUUID() as ProcessId, appId: appId as AppId };
+      this.#db
+        .prepare("INSERT INTO process (org_id, id, app_id, state) VALUES (?, ?, ?, 'running')")
+        .run(org, process.id, process.appId);
+      this.#appendAudit(org, "process.start", process.id, { appId: process.appId, bindings });
+      const { entry } = JSON.parse(manifest?.manifest as string) as { entry: string };
+      return { process, runtime: app.runtime as App["runtime"], bundle: { id: bundleId, entry, files }, bindings };
+    });
+  }
+
+  endProcess(org: OrgId, processId: ProcessId, reason: string): void {
+    transaction(this.#db, () => {
+      const ended = this.#db
+        .prepare("UPDATE process SET state = 'stopped' WHERE org_id = ? AND id = ? AND state = 'running'")
+        .run(org, processId);
+      if (ended.changes > 0) this.#appendAudit(org, "process.stop", processId, { reason });
+    });
+  }
+
+  /**
+   * The only path from a guest to a resource. The effect and its audit event commit together; a refused
+   * call still writes its audit event.
+   */
+  dispatch(org: OrgId, processId: ProcessId, binding: string, method: string, args: unknown): CallResult {
+    try {
+      return transaction(this.#db, () => {
+        const result = this.#call(org, processId, binding, method, args);
+        const detail =
+          result.status === "error"
+            ? { binding, method, status: result.status, code: result.code }
+            : { binding, method, status: result.status };
+        this.#appendAudit(org, "capability.call", processId, detail);
+        return result;
+      });
+    } catch {
+      return refuse("internal");
+    }
+  }
+
+  #call(org: OrgId, processId: ProcessId, binding: string, method: string, rawArgs: unknown): CallResult {
+    const process = this.#db
+      .prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?")
+      .get(org, processId);
+    if (!process) return refuse("unknown_process");
+    if (process.state !== "running") return refuse("process_stopped");
+    const grant = this.#db
+      .prepare(
+        `SELECT g.methods, r.id AS resource_id, r.type FROM capability_grant g
+        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
+        WHERE g.org_id = ? AND g.app_id = ? AND g.binding = ? AND g.revoked_at IS NULL`,
+      )
+      .get(org, process.app_id as string, binding);
+    if (!grant) {
+      const revoked = this.#db
+        .prepare("SELECT 1 FROM capability_grant WHERE org_id = ? AND app_id = ? AND binding = ?")
+        .get(org, process.app_id as string, binding);
+      return refuse(revoked ? "grant_revoked" : "no_grant");
+    }
+    const type = resourceType(grant.type as string);
+    const resourceMethod = type && Object.hasOwn(type.methods, method) ? type.methods[method] : undefined;
+    if (!resourceMethod) return refuse("unknown_method");
+    if (!(JSON.parse(grant.methods as string) as string[]).includes(method)) return refuse("method_not_granted");
+    const args = parseJsonValue(rawArgs);
+    if (!args.ok || !Array.isArray(args.value) || !resourceMethod.args(args.value)) return refuse("invalid_arguments");
+    this.#db.exec("SAVEPOINT effect");
+    try {
+      const value = resourceMethod.run(this.#db, { org, id: grant.resource_id as string }, args.value);
+      if (!resourceMethod.result(value)) throw new Error("invalid result");
+      this.#db.exec("RELEASE effect");
+      return { status: "done", value };
+    } catch (error) {
+      this.#db.exec("ROLLBACK TO effect");
+      this.#db.exec("RELEASE effect");
+      if (error instanceof GuestError) return { status: "error", code: error.code, message: error.message };
+      return refuse("internal");
+    }
+  }
+
+  #appendAudit(orgId: OrgId, kind: AuditKind, subjectId: string, detail: JsonValue | null = null): void {
     const last = this.#db
       .prepare("SELECT sequence, hash FROM audit_event WHERE org_id = ? ORDER BY sequence DESC LIMIT 1")
       .get(orgId) as Pick<AuditEvent, "sequence" | "hash"> | undefined;
     const sequence = (last?.sequence ?? 0) + 1;
     const at = new Date().toISOString();
     const previousHash = last?.hash ?? null;
-    const hash = sha256(JSON.stringify({ orgId, sequence, at, kind, subjectId, previousHash }));
+    // An event without detail hashes as it did before the detail column existed.
+    const hashed =
+      detail === null
+        ? { orgId, sequence, at, kind, subjectId, previousHash }
+        : { orgId, sequence, at, kind, subjectId, detail, previousHash };
+    const hash = sha256(JSON.stringify(hashed));
     this.#db
       .prepare(
-        "INSERT INTO audit_event (org_id, sequence, at, kind, subject_id, previous_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        `INSERT INTO audit_event (org_id, sequence, at, kind, subject_id, detail, previous_hash, hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(orgId, sequence, at, kind, subjectId, previousHash, hash);
+      .run(orgId, sequence, at, kind, subjectId, detail === null ? null : JSON.stringify(detail), previousHash, hash);
   }
 
   listAudit(org: OrgId): AuditEvent[] {
     return this.#db
       .prepare(
-        `SELECT org_id AS orgId, sequence, at, kind, subject_id AS subjectId, previous_hash AS previousHash, hash
+        `SELECT org_id AS orgId, sequence, at, kind, subject_id AS subjectId, detail, previous_hash AS previousHash, hash
         FROM audit_event WHERE org_id = ? ORDER BY sequence`,
       )
       .all(org)
-      .map((row) => ({ ...row }) as AuditEvent);
+      .map((row) => {
+        const event: Record<string, unknown> = { ...row };
+        if (row.detail === null) delete event.detail;
+        else event.detail = JSON.parse(row.detail as string);
+        return event as AuditEvent;
+      });
   }
 }
