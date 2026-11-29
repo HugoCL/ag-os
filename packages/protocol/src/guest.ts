@@ -90,14 +90,14 @@ export function frameFrom(value: unknown): Frame {
   return frame as Frame;
 }
 
-export function encodeFrame(frame: Frame): string {
+export function encodeFrame(frame: Frame, maxBytes = MAX_FRAME_BYTES): string {
   const line = `${JSON.stringify(frameFrom(frame))}\n`;
-  if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new ProtocolViolation("Trama demasiado grande.");
+  if (Buffer.byteLength(line) > maxBytes) throw new ProtocolViolation("Trama demasiado grande.");
   return line;
 }
 
-export function decodeFrame(line: string): Frame {
-  if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new ProtocolViolation("Trama demasiado grande.");
+export function decodeFrame(line: string, maxBytes = MAX_FRAME_BYTES): Frame {
+  if (Buffer.byteLength(line) > maxBytes) throw new ProtocolViolation("Trama demasiado grande.");
   let value: unknown;
   try {
     value = JSON.parse(line);
@@ -112,8 +112,17 @@ export function decodeFrame(line: string): Frame {
  * grows past the limit, so a peer that never sends a newline cannot fill the memory of the reader.
  */
 export class FrameReader {
+  #maxBytes: number;
   #pending: Buffer[] = [];
   #pendingBytes = 0;
+
+  constructor(maxBytes = MAX_FRAME_BYTES) {
+    this.#maxBytes = maxBytes;
+  }
+
+  get pendingBytes(): number {
+    return this.#pendingBytes;
+  }
 
   push(chunk: Uint8Array): Frame[] {
     const frames: Frame[] = [];
@@ -123,7 +132,7 @@ export class FrameReader {
       const line = Buffer.concat(this.#pending).toString("utf8");
       this.#pending = [];
       this.#pendingBytes = 0;
-      frames.push(decodeFrame(line));
+      frames.push(decodeFrame(line, this.#maxBytes));
       start = at + 1;
     }
     this.#append(chunk.subarray(start));
@@ -131,8 +140,12 @@ export class FrameReader {
   }
 
   #append(part: Uint8Array) {
+    if (this.#pendingBytes + part.byteLength > this.#maxBytes) {
+      this.#pending = [];
+      this.#pendingBytes = 0;
+      throw new ProtocolViolation("Trama demasiado grande.");
+    }
     this.#pendingBytes += part.byteLength;
-    if (this.#pendingBytes > MAX_FRAME_BYTES) throw new ProtocolViolation("Trama demasiado grande.");
     if (part.byteLength > 0) this.#pending.push(Buffer.from(part));
   }
 }
