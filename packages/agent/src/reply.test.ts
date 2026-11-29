@@ -74,5 +74,6 @@ test("streams plain text from a model that rejects tool parameters when tools ar
   const { response } = createReply(config)([{ role: "user", content: "Hola" }], AbortSignal.timeout(5000));
   const events = await response.text();
   assert.equal(Object.hasOwn(JSON.parse(body), "tools"), false);
+  assert.deepEqual(JSON.parse(body).messages[0], { role: "system", content: "Responde en español." });
   assert.match(events, /"type":"text-delta".*"delta":"Hola"/);
 });

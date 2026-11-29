@@ -95,16 +95,19 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
       settled = true;
       onComplete?.({ outcome, text: finalText });
     };
+    const draftPort = config.appDraft ? createDraft : undefined;
     const result = streamText({
       model,
-      system: "Responde en español.",
+      system: draftPort
+        ? "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador."
+        : "Responde en español.",
       messages: messages.map((message) => ({ role: message.role, content: message.content })),
       abortSignal,
       maxRetries: 0,
       maxOutputTokens: 1024,
       tools: {
         ...(config.displayUi ? { displayUi } : {}),
-        ...(config.appDraft && createDraft
+        ...(draftPort
           ? {
               proposeApp: tool({
                 description:
@@ -112,7 +115,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
                 inputSchema: appSpecSchema,
                 execute: async (spec) => {
                   abortSignal.throwIfAborted();
-                  return { ...createDraft(spec), spec };
+                  return { ...draftPort(spec), spec };
                 },
               }),
             }

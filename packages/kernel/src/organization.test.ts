@@ -229,7 +229,11 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.match(events, /"delta":"Hola desde ".*\n[\s\S]*"delta":"el modelo local\."/);
   assert.match(events, /data: \[DONE\]/);
   assert.deepEqual(model.calls[0]?.messages, [
-    { role: "system", content: "Responde en español." },
+    {
+      role: "system",
+      content:
+        "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+    },
     { role: "user", content: "Hola" },
   ]);
   assert.equal(model.calls[0]?.model, "test-model");
