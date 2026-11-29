@@ -105,7 +105,3 @@ test("never runs a getter of the input", () => {
   parseJsonValue(input);
   assert.equal(ran, false);
 });
-
-test("fails on purpose, to show that CI turns red", () => {
-  assert.ok(parseJsonValue(1n).ok);
-});
