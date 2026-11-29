@@ -230,8 +230,15 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   assert.equal((await get(chat, recipient)).status, 404);
   assert.equal((await get(share.replace(id, "a".repeat(36)), recipient)).status, 404);
   assert.deepEqual(await (await get("/shell/api/share-grants", uninvited)).json(), { grants: [] });
-  assert.deepEqual(await (await get("/shell/api/share-grants", owner)).json(), {
-    grants: [{ id, title: current.snapshot.title, recipientEmail: "recipient@example.test", revokedAt: null }],
+  const ownerGrants = (await (await get("/shell/api/share-grants", owner)).json()) as {
+    grants: { createdAt: number }[];
+  };
+  const createdAt = ownerGrants.grants[0]?.createdAt;
+  assert.equal(typeof createdAt, "number");
+  assert.deepEqual(ownerGrants, {
+    grants: [
+      { id, title: current.snapshot.title, recipientEmail: "recipient@example.test", createdAt, revokedAt: null },
+    ],
   });
   const allowed = await get(share, recipient);
   assert.equal(allowed.status, 200);

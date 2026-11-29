@@ -3,10 +3,11 @@ import { Message, MessageContent } from "./message";
 
 type Snapshot = { title: string; messages: { role: "user" | "assistant"; text: string }[] };
 type Preview = { snapshot: Snapshot; version: string };
-type Grant = { id: string; title: string; recipientEmail: string; revokedAt: number | null };
+type Grant = { id: string; title: string; recipientEmail: string; createdAt: number; revokedAt: number | null };
 
 const pagePath = (id: string) => `/shell/shared-chats/${id}`;
 const apiPath = (id: string) => `/shell/api/shared-chats/${id}`;
+const grantDate = new Intl.DateTimeFormat("es", { dateStyle: "short", timeStyle: "medium" });
 
 function SnapshotTranscript({ snapshot }: { snapshot: Snapshot }) {
   return (
@@ -165,6 +166,12 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
               <li key={grant.id}>
                 <strong>{grant.title}</strong>
                 <span>{grant.recipientEmail}</span>
+                <small className="muted">
+                  Creado el{" "}
+                  <time dateTime={new Date(grant.createdAt).toISOString()}>{grantDate.format(grant.createdAt)}</time>
+                  {" · Ref. "}
+                  {grant.id.slice(0, 8)}
+                </small>
                 {grant.revokedAt ? (
                   <span className="muted">Acceso revocado</span>
                 ) : (

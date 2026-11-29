@@ -93,7 +93,7 @@ export class ChatShares {
   list(user: Identity) {
     return this.#db
       .prepare(
-        `SELECT id, title, recipient_email AS recipientEmail, revoked_at AS revokedAt
+        `SELECT id, title, recipient_email AS recipientEmail, created_at AS createdAt, revoked_at AS revokedAt
          FROM chat_share WHERE org_id = ? AND owner_id = ? ORDER BY created_at DESC, id DESC`,
       )
       .all(user.orgId, user.id);
