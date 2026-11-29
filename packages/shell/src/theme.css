@@ -111,6 +111,10 @@ h2,
 }
 
 .rail {
+  position: sticky;
+  top: 0;
+  height: calc(100dvh - 4.25rem);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: var(--space);
@@ -134,7 +138,10 @@ h2,
 }
 
 .rail-chats {
-  display: grid;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   gap: 0.5rem;
   overflow-y: auto;
 }
@@ -301,6 +308,9 @@ output {
     grid-template-columns: 1fr;
   }
   .rail {
+    position: static;
+    height: auto;
+    max-height: 50dvh;
     display: none;
     border-right: none;
     border-bottom: 1px solid var(--border);
