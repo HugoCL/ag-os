@@ -1,6 +1,6 @@
 # 0014. Protect app web access at the App Gateway
 
-Status. Proposed in the [Chat Shell milestone](../../.scratch/chat-shell/spec.md#protected-app-access).
+Status. Accepted. Ticket 09 of the [Chat Shell milestone](../../.scratch/chat-shell/spec.md#protected-app-access) builds the default-provider path; the alternative provider is not built yet.
 
 ## Decision
 

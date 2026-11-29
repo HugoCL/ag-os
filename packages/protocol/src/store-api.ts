@@ -43,7 +43,12 @@ export type AuditKind =
   | "process.start"
   | "process.stop"
   | "capability.effect.start"
-  | "capability.call";
+  | "capability.call"
+  | "app.publish"
+  | "app.unpublish"
+  | "app_session.create"
+  | "app_session.end"
+  | "app_access.refused";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;

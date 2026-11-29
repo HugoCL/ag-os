@@ -235,6 +235,39 @@ const migrations = [
     CREATE INDEX action_recovery ON action (state) WHERE state IN ('approved', 'applying');
   `,
   `
+    CREATE TABLE app_publication (
+      org_id TEXT NOT NULL REFERENCES org(org_id),
+      id TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+    CREATE UNIQUE INDEX app_publication_live_origin ON app_publication (origin) WHERE active = 1;
+    CREATE TABLE app_handoff (
+      org_id TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      publication_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      binding TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      PRIMARY KEY (org_id, hash),
+      FOREIGN KEY (org_id, publication_id) REFERENCES app_publication(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+    CREATE TABLE app_session (
+      org_id TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      publication_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      PRIMARY KEY (org_id, hash),
+      FOREIGN KEY (org_id, publication_id) REFERENCES app_publication(org_id, id),
+      FOREIGN KEY (org_id, user_id) REFERENCES user(org_id, id)
+    ) STRICT;
+  `,
+  `
     CREATE TABLE chat (
       org_id TEXT NOT NULL,
       id TEXT NOT NULL,

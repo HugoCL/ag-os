@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { OrgId } from "@ag-os/protocol";
+import type { Identity, OrgId } from "@ag-os/protocol";
 import { API_TOKEN } from "@ag-os/protocol";
 import { EncryptJWT, jwtDecrypt } from "jose";
 import * as oidc from "openid-client";
@@ -83,11 +83,19 @@ function readCookie(request: IncomingMessage, name: string) {
   if (matches?.length === 1) return matches[0]?.slice(name.length + 1);
 }
 
+/** Lets the control login send a signed-in user back to a published App with a single-use code, never with the control session. */
+export type AppHandoff = {
+  known(origin: string): boolean;
+  issue(identity: Identity, origin: string, binding: string): URL | undefined;
+};
+const BINDING = /^[0-9a-f]{64}$/;
+
 export async function createOidc(
   config: Config,
   store: IdentityStore,
   org: OrgId,
   onLogout: (session: string) => void,
+  handoff?: AppHandoff,
 ) {
   const secure = config.redirect.protocol === "https:";
   const sessionName = secure ? "__Host-agos_session" : "agos_session";
@@ -141,14 +149,22 @@ export async function createOidc(
         contentEncryptionAlgorithms: [ATTEMPT_HEADER.enc],
         requiredClaims: ["exp", "jti"],
       });
-      const { jti, state, nonce, verifier, shell } = payload;
+      const { jti, state, nonce, verifier, shell, app, binding } = payload;
       if (
         typeof jti === "string" &&
         typeof state === "string" &&
         typeof nonce === "string" &&
-        typeof verifier === "string"
+        typeof verifier === "string" &&
+        (app === undefined || (typeof app === "string" && typeof binding === "string"))
       ) {
-        return { id: jti, state, nonce, verifier, shell: shell === true };
+        return {
+          id: jti,
+          state,
+          nonce,
+          verifier,
+          shell: shell === true,
+          back: app === undefined ? undefined : { app, binding: binding as string },
+        };
       }
     } catch {
       return;
@@ -176,10 +192,22 @@ export async function createOidc(
     if (request.headers.origin !== undefined && !originAllowed(request)) return response.writeHead(403).end();
 
     if (request.method === "GET" && (url.pathname === "/auth/login" || url.pathname === "/auth/shell/login")) {
+      const app = url.searchParams.get("app");
+      const binding = url.searchParams.get("binding");
+      if (app !== null || binding !== null) {
+        if (!handoff || !app || !binding || !BINDING.test(binding) || !handoff.known(app)) {
+          return response.writeHead(404).end();
+        }
+        const value = session(request);
+        const user = value && authenticate({ kind: "session", value });
+        const back = user && handoff.issue(user, app, binding);
+        if (back) return response.writeHead(303, { location: back.href }).end();
+      }
       const attempt = {
         state: oidc.randomState(),
         nonce: oidc.randomNonce(),
         verifier: oidc.randomPKCECodeVerifier(),
+        ...(app && binding ? { app, binding } : {}),
       };
       const destination = oidc.buildAuthorizationUrl(client, {
         redirect_uri: config.redirect.href,
@@ -232,6 +260,16 @@ export async function createOidc(
       const role = config.admins.has(email.toLowerCase()) ? "admin" : "member";
       const token = store.signIn(org, claims.iss, claims.sub, email, role, Date.now() + config.sessionTtl * 1000);
       const cookies = [cookie(attemptName, "", 0), cookie(sessionName, token, config.sessionTtl)];
+      const user = attempt.back && authenticate({ kind: "session", value: token });
+      const back = user && attempt.back && handoff?.issue(user, attempt.back.app, attempt.back.binding);
+      if (back) {
+        return response
+          .writeHead(303, {
+            location: back.href,
+            "set-cookie": cookies,
+          })
+          .end();
+      }
       if (attempt.shell) return response.writeHead(303, { location: "/shell", "set-cookie": cookies }).end();
       return response
         .writeHead(200, {
@@ -265,5 +303,5 @@ export async function createOidc(
     return token ? { kind: "api_token", value: token } : 401;
   }
 
-  return { authenticate, browserSession, handle, originAllowed, sessionActive, upgrade };
+  return { authenticate, browserSession, handle, issuer, originAllowed, sessionActive, upgrade };
 }

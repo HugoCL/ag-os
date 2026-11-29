@@ -60,8 +60,22 @@ Run `pnpm --filter @ag-os/kernel start` behind a TLS reverse proxy that forwards
 | `AGOS_PORT` | Loopback listen port. Default: `8740`. Set `0` for an ephemeral port. |
 | `AGOS_CONTAINER_RUNTIME` | Docker OCI runtime for container apps and the workerd boundary. Default: `runc`. |
 | `AGOS_DEV_OIDC_HTTP` | Set `1` to allow HTTP on `127.0.0.1` for test OIDC only. Do not set it in a deployment. |
+| `AGOS_APP_ROUTES` | Optional. Comma-separated `https://<app origin>=<appId>` pairs, one exact origin per published App, never the control origin. Unset means no App Gateway listener. |
+| `AGOS_APP_GATEWAY_PORT` | Loopback port of the App Gateway listener. Default: `7071`. |
+| `AGOS_APP_SESSION_TTL_SECONDS` | Optional App session lifetime, from 1 to 43,200 seconds. Default: 3,600. |
 
 Visit `/auth/login` on the public kernel origin to sign in. Open `/rpc` over WebSocket from an allowed, same-site browser origin; the browser supplies the session cookie. Sign out with `POST /auth/logout` from that origin, including credentials. The API returns the caller through `whoAmI()`, and `admin()` returns the admin object or `null`.
+
+Publish an App at its own HTTPS origin with `AGOS_APP_ROUTES`, then route that host at the TLS proxy to the App Gateway port. The proxy is the only public ingress; the kernel, the gateway, and the runtime listen privately. Opening the App sends the browser through `/auth/login` on the control origin and back with a single-use handoff that creates an App session for that origin only. Only the owner of the App's workspace gets in, checked again on every request. With Caddy:
+
+```caddyfile
+agos.example.com {
+	reverse_proxy 127.0.0.1:8740
+}
+notes.apps.example.com {
+	reverse_proxy 127.0.0.1:7071
+}
+```
 
 Rate-limit `/auth/login`, `/auth/shell/login`, and `/auth/callback` at the reverse proxy by client IP. The two login routes start the same OIDC flow; Shell sign-in returns to `/shell`. Unfinished sign-ins use a short-lived encrypted cookie, not a shared server-side pool.
 
