@@ -165,6 +165,9 @@ export function createShell(
           const result =
             draftMatch[2] === "cancel" ? appDrafts.cancel(user, draftMatch[1]) : appDrafts.confirm(user, draftMatch[1]);
           if (result === "not_found") return sendJson(response, 404, { error: "Borrador no disponible." });
+          if (result === "source_restricted") {
+            return sendJson(response, 409, { error: "No se puede crear una app desde un chat que usó fuentes." });
+          }
           if (typeof result === "object") return sendJson(response, 200, result);
           if (draftMatch[2] === "cancel" && result === "cancelled") return response.writeHead(204).end();
           return sendJson(response, 409, { error: "El borrador ya no se puede cambiar." });
@@ -391,15 +394,17 @@ export function createShell(
                   oidc.sessionActive(session),
                 )
             : undefined,
-          (spec) => {
-            if (!oidc.sessionActive(session)) {
-              abort();
-              throw new Error("La sesión ya no es válida.");
-            }
-            const draft = appDrafts.create(user, chatId, spec);
-            if (!draft) throw new Error("Chat no disponible.");
-            return draft;
-          },
+          started.chat.externallySourced
+            ? undefined
+            : (spec) => {
+                if (!oidc.sessionActive(session)) {
+                  abort();
+                  throw new Error("La sesión ya no es válida.");
+                }
+                const draft = appDrafts.create(user, chatId, spec);
+                if (!draft) throw new Error("Chat no disponible.");
+                return draft;
+              },
         );
         partialText = stream.partialText;
         for (const [name, value] of stream.response.headers) {

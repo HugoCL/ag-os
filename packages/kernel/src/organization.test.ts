@@ -15,6 +15,8 @@ import { modelConfig } from "@ag-os/agent";
 import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
+import { AppDrafts } from "./app-drafts.ts";
+import { ChatStore } from "./chat-store.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
@@ -453,6 +455,70 @@ test("a chat brief previews privately, cancels terminally, and confirms one pers
     assert.deepEqual(await (await get(appPath)).json(), added);
     assert.deepEqual(await decide(), first);
   }
+});
+
+test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const owner = await (await app.rpc({ cookie })).whoAmI();
+  const headers = { cookie, origin: app.origin, "Content-Type": "application/json" };
+  const created = await app.request("/shell/api/chats", { method: "POST", headers, body: "{}" });
+  assert.equal(created.status, 201);
+  const { chat } = (await created.json()) as { chat: { id: string } };
+  const chatPath = `/shell/api/chats/${chat.id}`;
+  const brief = (requestId: string) =>
+    app.request(`${chatPath}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "Crea una app de lista para la mudanza", requestId }),
+    });
+  const detail = async () =>
+    (await (await app.request(chatPath, { headers })).json()) as {
+      chat: { externallySourced: boolean };
+      drafts: { id: string; state: string }[];
+    };
+  assert.match(await (await brief("before-source")).text(), /"toolCallId":"call_app","output":\{"draftId":/);
+  const [preview] = (await detail()).drafts;
+  assert.equal(preview?.state, "previewed");
+  assert.ok(preview);
+  {
+    using db = new DatabaseSync(app.db);
+    const chats = new ChatStore(db, () => assert.fail("The fixture already has a workspace"));
+    const started = chats.beginTurn(owner, chat.id, "source", "Consulta el inventario", ["inventory"]);
+    assert.equal(started.status, "started");
+    assert.ok(
+      chats.recordSource(owner, chat.id, started.turn.id, {
+        sourceId: "inventory",
+        sourceKey: "fixture",
+        label: "Inventario",
+        excerpt: "Inventario privado: 18 cajas",
+      }),
+    );
+    assert.ok(chats.finishTurn(owner.orgId, chat.id, started.turn.id, "completed", "Hay 18 cajas."));
+    const drafts = new AppDrafts(db, () => assert.fail("Provisioning must not run"));
+    assert.equal(
+      drafts.create(owner, chat.id, { version: 1, kind: "checklist", title: "Inventario", items: ["18 cajas"] }),
+      undefined,
+    );
+  }
+  if (!live) await app.restart();
+  const reply = await brief("after-source");
+  assert.equal(reply.status, 200);
+  assert.doesNotMatch(await reply.text(), /"toolCallId":"call_app"/);
+  assert.ok(!model.calls.at(-1)?.tools?.some((tool) => tool.function.name === "proposeApp"));
+  assert.deepEqual(await detail().then(({ chat, drafts }) => ({ sourced: chat.externallySourced, drafts })), {
+    sourced: true,
+    drafts: [preview],
+  });
+  const refused = await app.request(`/shell/api/drafts/${preview.id}/confirm`, { method: "POST", headers, body: "{}" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await (await app.request("/shell/api/apps", { headers })).json(), { apps: [] });
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) AS count FROM bundle").get()?.count, 0);
 });
 
 test("private chat history reconstructs context, deduplicates requests, recovers on restart, and isolates owners and orgs", {

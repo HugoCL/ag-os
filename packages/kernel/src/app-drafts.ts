@@ -48,7 +48,7 @@ export class AppDrafts {
         `INSERT INTO app_draft (org_id, id, workspace_id, owner_id, chat_id, spec, state, created_at, updated_at)
          SELECT c.org_id, ?, c.workspace_id, c.owner_id, c.id, ?, 'previewed', ?, ?
          FROM chat c JOIN workspace w ON w.org_id = c.org_id AND w.id = c.workspace_id AND w.owner_id = c.owner_id
-         WHERE c.org_id = ? AND c.owner_id = ? AND c.id = ?`,
+         WHERE c.org_id = ? AND c.owner_id = ? AND c.id = ? AND c.externally_sourced = 0`,
       )
       .run(id, JSON.stringify(spec), now, now, user.orgId, user.id, chatId);
     return inserted.changes === 1 ? { draftId: id } : undefined;
@@ -82,6 +82,7 @@ export class AppDrafts {
     return transaction(this.#db, () => {
       const row = this.#owned(user, id);
       if (!row) return "not_found";
+      if (row.externally_sourced === 1) return "source_restricted";
       const draft = toDraft(row);
       if (draft.state === "cancelled") return "cancelled";
       if (draft.appId) return { appId: draft.appId };
@@ -118,8 +119,9 @@ export class AppDrafts {
   #owned(user: Identity, id: string) {
     return this.#db
       .prepare(
-        `SELECT d.id, d.spec, d.state, d.app_id, d.workspace_id FROM app_draft d
+        `SELECT d.id, d.spec, d.state, d.app_id, d.workspace_id, c.externally_sourced FROM app_draft d
          JOIN workspace w ON w.org_id = d.org_id AND w.id = d.workspace_id AND w.owner_id = d.owner_id
+         LEFT JOIN chat c ON c.org_id = d.org_id AND c.id = d.chat_id AND c.owner_id = d.owner_id
          WHERE d.org_id = ? AND d.owner_id = ? AND d.id = ?`,
       )
       .get(user.orgId, user.id, id);
