@@ -95,8 +95,9 @@ main{max-width:36rem;margin:3rem auto;padding:1.5rem;background:#fff;border-radi
 header{display:flex;justify-content:space-between;align-items:center}form#add{display:flex;gap:.5rem}
 input{flex:1;padding:.5rem;font:inherit}button{padding:.5rem .9rem;font:inherit;cursor:pointer}li{padding:.35rem 0}`;
 
-const page = (title: string, text: string) =>
-  `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${title}</title></head><body><h1>${title}</h1><p>${text}</p></body></html>`;
+const page = (title: string, text: string, link = "") =>
+  `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${title}</title>` +
+  `<link rel="stylesheet" href="/.agos/renderer.css"></head><body><main><h1>${title}</h1><p>${text}</p>${link}</main></body></html>`;
 
 type Run = (grant: AppGrant, method: string, args: JsonValue[]) => Promise<JsonValue>;
 
@@ -157,10 +158,17 @@ export function createAppGateway(options: {
         .end();
     }
 
+    if (request.method === "GET" && url.pathname === "/.agos/renderer.css") {
+      return response.writeHead(200, { "content-type": "text/css; charset=utf-8" }).end(RENDERER_CSS);
+    }
+
     const value = readCookie(request, sessionName);
     if (request.method === "POST" && url.pathname === "/.agos/logout") {
       if (value) access.endSession(origin, value);
-      return response.writeHead(303, { location: "/", "set-cookie": cookie(sessionName, "", 0) }).end();
+      // A page, not a redirect: following `/` on to the control login would break the form's `form-action 'self'`.
+      return response
+        .writeHead(200, { "content-type": "text/html; charset=utf-8", "set-cookie": cookie(sessionName, "", 0) })
+        .end(page("Sesión cerrada", "Cerraste tu sesión en esta app.", '<a href="/">Volver a entrar</a>'));
     }
 
     const grant = access.authorize(origin, value);
@@ -176,9 +184,6 @@ export function createAppGateway(options: {
     }
     if (request.method === "GET" && url.pathname === "/.agos/renderer.js") {
       return response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(RENDERER_JS);
-    }
-    if (request.method === "GET" && url.pathname === "/.agos/renderer.css") {
-      return response.writeHead(200, { "content-type": "text/css; charset=utf-8" }).end(RENDERER_CSS);
     }
     const operation = OPERATIONS[url.pathname];
     if (!operation || operation.method !== request.method) return response.writeHead(404).end();

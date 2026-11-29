@@ -309,7 +309,8 @@ test("the App Gateway opens an App for its owner and refuses everything else bef
     const session = await g.open(NOTES, OWNER, owner.control);
     assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 200);
     const out = await g.app(NOTES, "/.agos/logout", session.cookie, { method: "POST", origin: NOTES });
-    assert.equal(out.status, 303);
+    assert.equal(out.status, 200);
+    assert.match(out.body, /Sesión cerrada/);
     const before = ran();
     assert.equal((await g.app(NOTES, "/.agos/api/list", session.cookie)).status, 401);
     assert.equal(ran(), before);

@@ -135,7 +135,7 @@ try {
     method: "POST",
     headers: { cookie: session.cookie, origin: NOTES },
   });
-  assert.equal(out.status, 303);
+  assert.equal(out.status, 200);
   before = runtimeActivity();
   assert.equal((await send(ca, `${NOTES}/.agos/api/list`, { headers: { cookie: session.cookie } })).status, 401);
   assert.equal(runtimeActivity(), before);
