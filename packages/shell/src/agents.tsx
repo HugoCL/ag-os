@@ -14,7 +14,7 @@ function unavailableLabel(count: number) {
   return count === 1 ? "1 fuente no disponible para ti" : `${count} fuentes no disponibles para ti`;
 }
 
-type Listing = { workspaceId: string | null } & ({ agents: AgentCard[] } | { failed: true });
+type Listing = { agents: AgentCard[] } | { failed: true };
 
 export function AgentList({ workspaceId }: { workspaceId: string | null }) {
   const [listing, setListing] = useState<Listing>();
@@ -26,22 +26,21 @@ export function AgentList({ workspaceId }: { workspaceId: string | null }) {
       .then(async (response) => {
         if (!response.ok) throw new Error();
         const { agents } = (await response.json()) as { agents: AgentCard[] };
-        setListing({ workspaceId, agents });
+        setListing({ agents });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setListing({ workspaceId, failed: true });
+        if (!controller.signal.aborted) setListing({ failed: true });
       });
     return () => controller.abort();
   }, [workspaceId]);
 
-  const current = listing?.workspaceId === workspaceId ? listing : undefined;
-  const agents = current && "agents" in current ? current.agents : undefined;
+  const agents = listing && "agents" in listing ? listing.agents : undefined;
 
   return (
     <section className="agents" aria-labelledby="agents-heading">
       <h1 id="agents-heading">Agentes</h1>
       <p className="muted">Cada agente está pensado para un propósito. Tu organización elige cuáles puedes usar.</p>
-      {current && "failed" in current ? (
+      {listing && "failed" in listing ? (
         <p role="alert">No se pudieron cargar los agentes.</p>
       ) : !agents ? (
         <p role="status">Cargando agentes…</p>

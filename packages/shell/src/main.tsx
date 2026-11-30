@@ -785,7 +785,7 @@ function Shell() {
               </div>
             )}
             {agentsView ? (
-              <AgentList workspaceId={workspaceId} />
+              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} />
             ) : activeApp === "list" ? (
               apps ? (
                 <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, "createApp") : undefined} />
