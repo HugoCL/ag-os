@@ -42,22 +42,23 @@ async function waitProcessStopped(
 
 // Two invocations of one App that overlap on purpose, for the row `concurrent-invocations-own-env`. `first` makes a call,
 // parks on a flag, and makes a second call only after `second` has made its first call and raised the flag. So the calls
-// of the two invocations alternate: first, second, then the rest of both. The App's own state holds the flag. Each side
-// polls with a timer, because workerd cancels a request that waits on a promise that only another request can settle.
+// of the two invocations alternate: first, second, then the rest of both. Each of the four calls uses its own method, which
+// the audit records, so the row can tell whose call each event is. The App's own state holds the flag. Each side polls
+// with a timer, because workerd cancels a request that waits on a promise that only another request can settle.
 const OVERLAP = `
   async first(key) {
-    await this.env.NOTES.put(key + "-first-1", "a");
+    await this.env.NOTES.put(key, "a");
     this.parked = true;
     while (!this.released) await new Promise((resolve) => setTimeout(resolve, 5));
-    await this.env.NOTES.put(key + "-first-2", "a");
+    await this.env.NOTES.list();
     return "first";
   }
 
   async second(key) {
     while (!this.parked) await new Promise((resolve) => setTimeout(resolve, 5));
-    await this.env.NOTES.put(key + "-second-1", "b");
+    await this.env.NOTES.get(key);
     this.released = true;
-    await this.env.NOTES.put(key + "-second-2", "b");
+    await this.env.NOTES.delete(key);
     return "second";
   }
 `;
@@ -570,7 +571,7 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
     // 14. A call that names an invocation that is not in flight stops the process and is audited. The control names
     // the live invocation.
     {
-      const probe = s.app("Sonda", ["get", "put"], {
+      const probe = s.app("Sonda", ["get", "put", "list", "delete"], {
         entry: "probe.js",
         files: [{ path: "probe.js", bytes: new TextEncoder().encode(runtime === "isolate" ? ISOLATE_PROBE : PROBE) }],
       });
@@ -608,8 +609,8 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
       // Calls through module state of the wrapper would give the calls of one invocation the id, and so the actor, of the
       // other.
       const both = await kernel.startApp(org, probe.app.id);
-      const ana: InvocationActor = { kind: "person", userId: "conformance-ana" as UserId, level: "owner" };
-      const luz: InvocationActor = { kind: "person", userId: "conformance-luz" as UserId, level: "user" };
+      const ana = { kind: "person", userId: "conformance-ana" as UserId, level: "owner" } satisfies InvocationActor;
+      const luz = { kind: "person", userId: "conformance-luz" as UserId, level: "user" } satisfies InvocationActor;
       const firstRun = settle(kernel.invoke(org, both.id, "first", ["k"], ana));
       const secondRun = settle(kernel.invoke(org, both.id, "second", ["k"], luz));
       const [first, second] = [await firstRun, await secondRun];
@@ -620,29 +621,35 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
             event.kind === "capability.call" &&
             event.subjectId === both.id &&
             (event.detail as { status?: string } | undefined)?.status === "done",
-        );
-      const actors = calls.map((event) => event.actorId);
-      const detailed = calls.every((event) => {
-        const actor = (event.detail as { actor?: InvocationActor }).actor;
-        return JSON.stringify(actor) === JSON.stringify(event.actorId === ana.userId ? ana : luz);
-      });
+        )
+        .map((event) => ({
+          method: (event.detail as { method?: string }).method,
+          actorId: event.actorId,
+          actor: (event.detail as { actor?: InvocationActor }).actor,
+        }));
       // A wrapper that mixed the invocations up gets the process stopped, and then there is nothing left to stop.
       await kernel.stopProcess(org, both.id).catch(() => {});
+      // The actor of each call, by the method that only that call uses.
+      const owner: Record<string, typeof ana | typeof luz> = { put: ana, list: ana, get: luz, delete: luz };
+      const ownedBy = (method: string) => {
+        const own = calls.filter((call) => call.method === method);
+        return (
+          own.length === 1 &&
+          own[0]?.actorId === owner[method]?.userId &&
+          JSON.stringify(own[0]?.actor) === JSON.stringify(owner[method])
+        );
+      };
       // `first` called, `second` called while `first` was parked, and the rest of both followed the latch.
       const alternated =
-        actors.length === 4 &&
-        actors[0] === ana.userId &&
-        actors[1] === luz.userId &&
-        JSON.stringify(actors.slice(2).toSorted()) === JSON.stringify([ana.userId, luz.userId].toSorted());
+        calls.length === 4 &&
+        calls[0]?.method === "put" &&
+        calls[1]?.method === "get" &&
+        Object.keys(owner).every(ownedBy);
+      const actors = calls.map((call) => `${call.method}:${call.actorId}`);
       check(
         "hostile concurrent-invocations-own-env",
-        !first.rejected &&
-          first.value === "first" &&
-          !second.rejected &&
-          second.value === "second" &&
-          alternated &&
-          detailed,
-        `first ${JSON.stringify(first.rejected ? first.message : first.value)} | second ${JSON.stringify(second.rejected ? second.message : second.value)} | actors ${JSON.stringify(actors)} | detail matches ${detailed}`,
+        !first.rejected && first.value === "first" && !second.rejected && second.value === "second" && alternated,
+        `first ${JSON.stringify(first.rejected ? first.message : first.value)} | second ${JSON.stringify(second.rejected ? second.message : second.value)} | calls ${JSON.stringify(actors)}`,
       );
     }
   } finally {
