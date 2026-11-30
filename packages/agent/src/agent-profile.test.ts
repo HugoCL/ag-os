@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -46,6 +47,19 @@ test("an Agent profile is strict and bounded", () => {
   assert.equal(agentProfileSchema.safeParse(missing).success, false);
 });
 
+test("profile text refuses control and format characters, and instructions keep only newlines", () => {
+  const unsafe = ["A\tB", "A\u0007B", "A\u200bB", "A\u202eB", "A\ufeffB"];
+  for (const value of unsafe) {
+    for (const changes of [{ name: value }, { summary: value }, { starters: [value] }, { instructions: value }]) {
+      assert.equal(agentProfileSchema.safeParse({ ...profile, ...changes }).success, false, JSON.stringify(changes));
+    }
+  }
+  for (const changes of [{ name: "A\nB" }, { summary: "A\nB" }, { starters: ["A\nB"] }, { instructions: "A\rB" }]) {
+    assert.equal(agentProfileSchema.safeParse({ ...profile, ...changes }).success, false, JSON.stringify(changes));
+  }
+  assert.equal(agentProfileSchema.safeParse({ ...profile, instructions: "Cita la fuente.\nNo inventes datos." }).success, true);
+});
+
 test("built-in profiles include the default asistente, which adds no guidance and keeps every tool", () => {
   const profiles = agentProfiles({});
   assert.deepEqual(
@@ -85,4 +99,23 @@ test("operator profiles load from AGOS_AGENT_PROFILES_DIR and a malformed file f
   }
   assert.throws(() => agentProfiles(env), rejected);
   assert.throws(() => agentProfiles({ AGOS_AGENT_PROFILES_DIR: join(dir, "missing") }), rejected);
+});
+
+test("the loader reads only regular files and refuses a symlink or a FIFO without blocking", (t) => {
+  const root = mkdtempSync(join(homedir(), ".agos-profiles-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "perfiles");
+  mkdirSync(dir);
+  const outside = join(root, "fuera.json");
+  writeFileSync(outside, JSON.stringify(profile));
+  const env = { AGOS_AGENT_PROFILES_DIR: dir };
+  const rejected = /^Error: AGOS_AGENT_PROFILES_DIR no contiene perfiles de agente válidos\.$/;
+  writeFileSync(join(dir, "inventario.json"), JSON.stringify(profile));
+  assert.deepEqual(agentProfiles(env).at(-1)?.id, "inventario");
+  rmSync(join(dir, "inventario.json"));
+  symlinkSync(outside, join(dir, "inventario.json"));
+  assert.throws(() => agentProfiles(env), rejected);
+  rmSync(join(dir, "inventario.json"));
+  execFileSync("mkfifo", [join(dir, "inventario.json")]);
+  assert.throws(() => agentProfiles(env), rejected);
 });

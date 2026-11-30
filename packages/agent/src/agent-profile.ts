@@ -1,4 +1,4 @@
-import { closeSync, openSync, readdirSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -11,31 +11,33 @@ const builtInDir = fileURLToPath(new URL("../profiles/", import.meta.url));
 export const defaultAgentProfileId = "asistente";
 
 const distinct = (items: readonly string[]) => new Set(items).size === items.length;
+const plainText = (max: number) => text(max).refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value));
 
 export const agentProfileSchema = z.strictObject({
   id: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/),
   version: z.int().min(1).max(1_000_000),
-  name: text(40),
-  summary: text(160),
+  name: plainText(40),
+  summary: plainText(160),
   instructions: z
     .string()
     .trim()
     .max(4_000)
-    .refine((value) => value.isWellFormed() && !value.includes("\0")),
+    .refine((value) => value.isWellFormed() && !/(?!\n)[\p{Cc}\p{Cf}]/u.test(value)),
   tools: z.array(z.enum(["displayUi", "proposeApp", "readApprovedSources"])).refine(distinct),
   sources: z
     .array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/))
     .max(4)
     .refine(distinct),
-  starters: z.array(text(200)).max(4),
+  starters: z.array(plainText(200)).max(4),
   appStarters: z.array(appSpecSchema).max(4),
 });
 
 export type AgentProfile = z.infer<typeof agentProfileSchema>;
 
 function readProfile(path: string): AgentProfile {
-  const fd = openSync(path, "r");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
+    if (!fstatSync(fd).isFile()) throw new Error();
     const bytes = Buffer.allocUnsafe(maxProfileBytes + 1);
     const count = readSync(fd, bytes);
     if (count > maxProfileBytes) throw new Error();
