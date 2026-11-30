@@ -101,13 +101,23 @@ type ThreadProps = {
   chatId: string | null;
   workspaceId: string | null;
   appBrief: boolean;
+  focusHeading: boolean;
   onChatCreated: (chat: ChatSummary) => void;
   onRefreshChats: () => void;
   onBackToChats: () => void;
 };
 
-function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshChats, onBackToChats }: ThreadProps) {
+function ChatThread({
+  chatId,
+  workspaceId,
+  appBrief,
+  focusHeading,
+  onChatCreated,
+  onRefreshChats,
+  onBackToChats,
+}: ThreadProps) {
   const conversation = useRef<HTMLDivElement>(null);
+  const headingFocusPending = useRef(focusHeading);
   const composer = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState("");
@@ -266,6 +276,12 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   }, [loadState]);
 
   useEffect(() => {
+    if (loadState !== "ready" || !headingFocusPending.current) return;
+    headingFocusPending.current = false;
+    document.getElementById("chat-heading")?.focus({ preventScroll: true });
+  }, [loadState]);
+
+  useEffect(() => {
     if (!draftOpen) return;
     document.getElementById("app-draft-heading")?.focus({ preventScroll: true });
     window.scrollTo(0, 0);
@@ -374,7 +390,9 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
           {messages.length === 0 ? (
             <section className="empty" aria-labelledby="chat-heading">
               <p className="eyebrow">{agent?.name ?? "Nuevo chat"}</p>
-              <h1 id="chat-heading">{appBrief ? "¿Qué app quieres crear?" : "¿En qué puedo ayudarte?"}</h1>
+              <h1 id="chat-heading" tabIndex={-1}>
+                {appBrief ? "¿Qué app quieres crear?" : "¿En qué puedo ayudarte?"}
+              </h1>
               <p className="muted">
                 {appBrief
                   ? "Describe la lista de tareas que necesitas."
@@ -581,6 +599,7 @@ function Shell() {
   const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
+  const [headingFocusChatId, setHeadingFocusChatId] = useState<string>();
 
   useEffect(() => {
     fetch("/shell/session")
@@ -636,6 +655,7 @@ function Shell() {
     const onPopState = () => {
       const id = chatIdFromPath(window.location.pathname);
       setActiveChatId(id);
+      setHeadingFocusChatId(undefined);
       setThreadKey(id ?? `new-${Date.now()}`);
       setActiveApp(appRoute());
       setAgentsView(isAgentsRoute());
@@ -649,6 +669,7 @@ function Shell() {
     const nextPath = chatId ? `/shell/chats/${chatId}` : view ? viewPaths[view] : "/shell";
     if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
+    setHeadingFocusChatId(undefined);
     setActiveApp(null);
     setAgentsView(view === "agents");
     setAppBrief(view === "createApp");
@@ -667,6 +688,7 @@ function Shell() {
       const { chat } = (await response.json()) as { chat: ChatSummary };
       setChats((prev) => [chat, ...prev]);
       navigateTo(chat.id);
+      setHeadingFocusChatId(chat.id);
       return true;
     } catch {
       return false;
@@ -844,6 +866,7 @@ function Shell() {
                 chatId={activeChatId}
                 workspaceId={workspaceId}
                 appBrief={appDraftEnabled && appBrief}
+                focusHeading={headingFocusChatId === activeChatId}
                 onChatCreated={(chat) => {
                   window.history.pushState(null, "", `/shell/chats/${chat.id}`);
                   setActiveChatId(chat.id);
