@@ -35,10 +35,18 @@ export function railSections(
 /** Width at which the rail hides behind the toggle. ui.css uses the same value. */
 export const narrowRail = "(max-width: 720px)";
 
-/** Where focus goes when the narrow rail opens or closes. Above 720px the rail is always shown and focus stays put. */
-export function railFocus(wasOpen: boolean, open: boolean, narrow: boolean): "rail" | "toggle" | null {
-  if (!narrow || wasOpen === open) return null;
-  return open ? "rail" : "toggle";
+/** `open`: the rail shows over the panel at 720px and below. */
+export type RailLayout = { narrow: boolean; open: boolean };
+
+/**
+ * Where focus goes when the narrow rail opens or closes. Above 720px the rail is always shown and focus stays put.
+ * Narrowing the window hides the rail, so focus inside it moves to the toggle instead of falling to the page.
+ */
+export function railFocus(before: RailLayout, after: RailLayout, focusInRail: boolean): "rail" | "toggle" | null {
+  if (!after.narrow) return null;
+  if (!before.narrow) return focusInRail && !after.open ? "toggle" : null;
+  if (before.open === after.open) return null;
+  return after.open ? "rail" : "toggle";
 }
 
 export type RailEvent =

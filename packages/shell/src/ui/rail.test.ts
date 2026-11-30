@@ -49,11 +49,23 @@ test("an empty list says so, and a list still loading says nothing", () => {
 });
 
 test("the narrow toggle moves focus into the rail on open and back to the toggle on close", () => {
-  assert.equal(railFocus(false, true, true), "rail");
-  assert.equal(railFocus(true, false, true), "toggle");
-  assert.equal(railFocus(true, true, true), null, "no move while it stays open");
-  assert.equal(railFocus(false, false, true), null);
-  assert.equal(railFocus(true, false, false), null, "widening past 720px closes it without moving focus");
+  const narrow = (open: boolean) => ({ narrow: true, open });
+  assert.equal(railFocus(narrow(false), narrow(true), false), "rail");
+  assert.equal(railFocus(narrow(true), narrow(false), true), "toggle");
+  assert.equal(railFocus(narrow(true), narrow(true), true), null, "no move while it stays open");
+  assert.equal(railFocus(narrow(false), narrow(false), false), null);
+  assert.equal(
+    railFocus(narrow(true), { narrow: false, open: false }, true),
+    null,
+    "widening past 720px closes it without moving focus",
+  );
+});
+
+test("narrowing the window moves focus out of the rail it hides, to the toggle", () => {
+  const wide = { narrow: false, open: false };
+  assert.equal(railFocus(wide, { narrow: true, open: false }, true), "toggle");
+  assert.equal(railFocus(wide, { narrow: true, open: false }, false), null, "focus elsewhere stays put");
+  assert.equal(railFocus(wide, wide, true), null, "no move while wide");
 });
 
 test("Escape and a press outside close the narrow rail", () => {

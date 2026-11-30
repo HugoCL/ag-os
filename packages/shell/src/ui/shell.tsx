@@ -189,16 +189,35 @@ export function ShellFrame({
   const box = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const close = useRef<HTMLButtonElement>(null);
-  const wasShown = useRef(shown);
+  const was = useRef({ narrow, open: shown });
+  // Chromium drops focus from a control the narrowing window hides before any resize or media event fires.
+  const droppedFromRail = useRef(false);
 
   useEffect(() => {
     if (!narrow && open) setOpen(false);
   }, [narrow, open, setOpen]);
 
+  const hasRail = Boolean(rail);
+  useEffect(() => {
+    const element = box.current;
+    if (!hasRail || !element) return;
+    const noteDrop = (event: FocusEvent) => {
+      const control = event.target instanceof HTMLElement ? event.target : null;
+      if (!event.relatedTarget && control && !control.checkVisibility()) droppedFromRail.current = true;
+    };
+    element.addEventListener("focusout", noteDrop);
+    return () => element.removeEventListener("focusout", noteDrop);
+  }, [hasRail]);
+
   // Runs after the commit that drops `inert` from the panel, so the toggle can take focus.
   useEffect(() => {
-    const target = railFocus(wasShown.current, shown, narrow);
-    wasShown.current = shown;
+    const now = { narrow, open: shown };
+    const focusInRail = droppedFromRail.current
+      ? document.activeElement === document.body
+      : Boolean(box.current?.contains(document.activeElement));
+    const target = railFocus(was.current, now, focusInRail);
+    was.current = now;
+    droppedFromRail.current = false;
     if (target === "rail") {
       const controls = box.current?.querySelectorAll<HTMLElement>(focusable) ?? [];
       [...controls].find((control) => control !== close.current)?.focus();
