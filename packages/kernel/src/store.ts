@@ -212,7 +212,7 @@ export class Store {
 
   agentProfiles(org: OrgId) {
     const disabled = this.#policy.disabledAgentProfiles(org);
-    return this.#agentProfiles.filter(({ id }) => !disabled.has(id));
+    return this.#agentProfiles.filter(({ id }) => id === defaultAgentProfileId || !disabled.has(id));
   }
 
   setAgentProfile(scope: Scope, id: unknown, enabled: unknown) {

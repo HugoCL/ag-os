@@ -154,3 +154,13 @@ test("the default profile cannot be turned off, and the refusal writes no policy
   store.setAgentProfile(org, "listas", false);
   assert.deepEqual(rows().policy, ["agent:listas"]);
 });
+
+test("a stored row that turns off the default profile still lists it", (t) => {
+  const { store, org, path } = fixture(t);
+  using db = new DatabaseSync(path);
+  db.prepare("INSERT INTO org_policy (org_id, key, value) VALUES (?, 'agent:asistente', 0)").run(org);
+  db.prepare("INSERT INTO org_policy (org_id, key, value) VALUES (?, 'agent:listas', 0)").run(org);
+  const ids = store.agentProfiles(org).map(({ id }) => id);
+  assert.ok(ids.includes("asistente"));
+  assert.ok(!ids.includes("listas"));
+});
