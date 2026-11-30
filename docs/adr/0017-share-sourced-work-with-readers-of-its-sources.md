@@ -40,7 +40,7 @@ ag-os does not copy `containsRestrictedData`, `ownerInvitesOnly`, share links, t
 
 	The amendment closes a gap. A sourced App B with a write-only grant to a resource R could copy source data into R. An App C that read R then looked source-free, because R had no rows of its own. Now C inherits B's requirements.
 
-	`effectiveRequirements` stays the one entry point for an App, and `resourceRequirements` is exported for resources. `verifyRequirements` for an App always takes the effective set, and every App decision must use that function. Tickets 03 to 05 enforce it in the Shell routes and the App Gateway, and ticket 02 enforces it in the action routes. Revoking a grant removes no row and changes no effective set.
+	`effectiveRequirements` stays the one entry point for an App, and `resourceRequirements` is exported for resources. `verifyRequirements` takes the set its caller passes. Every App decision path must pass `effectiveRequirements(...)`. Ticket 01 wires no caller. Ticket 02 wires the action routes, and tickets 04 and 05 wire the Shell route and the App Gateway. Ticket 03 checks chat snapshots against the snapshot's own set. Revoking a grant removes no row and changes no effective set.
 3. The identity of an `mcp_source` requirement is `(source_id, source_key, credential_ref)`.
 	- `source_id` and `source_key` are what `authorizeReferences` already matches. Two policy entries with the same endpoint and method but different ids stay distinct. An operator who changes the endpoint or method of an id changes its key.
 	- `credential_ref` is the `credentialEnv` name of the policy entry at read time. An operator who repoints the variable of an id changes the reference.
