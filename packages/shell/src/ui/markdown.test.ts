@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { type CodeRenderer, parseBlocks, parseInline, renderMarkdown, safeHref } from "./markdown.ts";
+import { type CodeRenderer, maxTableCells, parseBlocks, parseInline, renderMarkdown, safeHref } from "./markdown.ts";
 
 // Mirrors CodeBlock: the language and the code reach the page only as text children.
 const code: CodeRenderer = ({ key, code, language }) =>
@@ -200,6 +200,28 @@ test("an unclosed fence mid-stream renders as code, and unclosed inline Markdown
     { kind: "text", text: "**sin cerrar *tampoco `ni esto" },
   ]);
   assert.deepEqual(parseBlocks("| a | b |"), [{ kind: "paragraph", text: "| a | b |" }], "a table needs its rule");
+});
+
+test("a table needs a rule as wide as its header and renders at most maxTableCells cells", () => {
+  assert.deepEqual(parseBlocks("| a | b |\n|---|\n| 1 | 2 |"), [
+    { kind: "paragraph", text: "| a | b |\n|---|\n| 1 | 2 |" },
+  ]);
+  assert.deepEqual(parseBlocks("| a |\n|---|---|\n| 1 |"), [{ kind: "paragraph", text: "| a |\n|---|---|\n| 1 |" }]);
+
+  const table = (columns: number, rows: number) =>
+    [`|${" h |".repeat(columns)}`, `|${"-|".repeat(columns)}`, ...Array.from({ length: rows }, () => "|x|")].join("\n");
+  const columns = 40;
+  const fits = maxTableCells / columns - 1;
+  assert.equal(parseBlocks(table(columns, fits))[0]?.kind, "table", "a table at the budget renders");
+  assert.deepEqual(parseBlocks(table(columns, fits + 1)), [{ kind: "paragraph", text: table(columns, fits + 1) }]);
+
+  const cellsIn = (markup: string) => markup.match(/<t[hd][\s>]/gu)?.length ?? 0;
+  assert.equal(cellsIn(html(table(columns, fits))), maxTableCells);
+  for (const markdown of [table(1000, 1000), table(maxTableCells, 0)]) {
+    const markup = html(markdown);
+    assert.ok(cellsIn(markup) <= maxTableCells, `${cellsIn(markup)} cells from ${markdown.length} characters`);
+  }
+  assert.ok(parseBlocks("|-|\n".repeat(5000)).length <= 2, "an over-budget table is one block, not one per line");
 });
 
 test("long runs of unmatched delimiters parse in linear time", () => {

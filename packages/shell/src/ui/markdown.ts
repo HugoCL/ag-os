@@ -40,8 +40,19 @@ function isRow(line: string | undefined): line is string {
   return row.length > 1 && row.startsWith("|") && row.endsWith("|");
 }
 
-function isRule(line: string | undefined): boolean {
-  return isRow(line) && cells(line).every((cell) => /^:?-+:?$/u.test(cell));
+/**
+ * A table renders a cell for every column of every row, padding short rows, so its cost is columns × rows whatever
+ * the text's length. Past this many cells, header included, the table stays as written.
+ */
+export const maxTableCells = 2000;
+
+/** The header's cells when `line` and `next` open a table: a row, then a rule of the same width. */
+function tableHead(line: string, next: string | undefined): string[] | undefined {
+  if (!isRow(line) || !isRow(next)) return undefined;
+  const rule = cells(next);
+  if (!rule.every((cell) => /^:?-+:?$/u.test(cell))) return undefined;
+  const head = cells(line);
+  return head.length === rule.length ? head : undefined;
 }
 
 /** `## Title ##` is "Title"; the closing hashes are decoration. */
@@ -66,7 +77,7 @@ function startsBlock(line: string, next: string | undefined): boolean {
     headingLine.test(line) ||
     listItem.test(line) ||
     quoteLine.test(line) ||
-    (isRow(line) && isRule(next))
+    tableHead(line, next) !== undefined
   );
 }
 
@@ -118,15 +129,24 @@ export function parseBlocks(markdown: string): Block[] {
       blocks.push({ kind: "quote", text: quote.join(" ") });
       continue;
     }
-    if (isRow(line) && isRule(lines[i + 1])) {
-      const head = cells(line);
-      const rows: string[][] = [];
+    const head = tableHead(line, lines[i + 1]);
+    if (head) {
+      const start = i;
       i += 2;
-      while (isRow(lines[i])) {
-        const row = cells(lines[i++] ?? "");
-        rows.push(head.map((_, column) => row[column] ?? ""));
+      while (isRow(lines[i])) i++;
+      const rows = lines.slice(start + 2, i);
+      if (head.length * (rows.length + 1) > maxTableCells) {
+        blocks.push({ kind: "paragraph", text: lines.slice(start, i).join("\n") });
+        continue;
       }
-      blocks.push({ kind: "table", head, rows });
+      blocks.push({
+        kind: "table",
+        head,
+        rows: rows.map((raw) => {
+          const row = cells(raw);
+          return head.map((_, column) => row[column] ?? "");
+        }),
+      });
       continue;
     }
     if (!line.trim()) {
