@@ -1,0 +1,18 @@
+# 01: Browse the Agent marketplace
+
+**What to build:** A person opens **Agentes** in the rail and sees one card for each Agent profile their org can use. The operator ships profiles in the repo and in a directory. An org admin can turn a profile off.
+
+**Blocked by:** [ADR 0019](../../../docs/adr/0019-agent-marketplace.md) accepted
+
+**Status:** blocked
+
+- [ ] Confirm prerequisites are on `main`.
+- [ ] Limit edits to a profile schema in `packages/agent`, `packages/agent/profiles/*.json`, the profile loader, the org policy in `packages/kernel/src/policy.ts`, the route in `shell-http.ts`, and the **Agentes** view in the Shell. Do not change replies or chat creation.
+- [ ] The schema has the fields and limits of [ADR 0019](../../../docs/adr/0019-agent-marketplace.md). It is strict and rejects unknown fields and over-limit values.
+- [ ] Built-in profiles ship in `packages/agent/profiles/*.json`. One of them, `asistente`, reproduces today's behavior and is the default.
+- [ ] `AGOS_AGENT_PROFILES_DIR` names a directory of operator profiles. The loader applies the same bounds and fail-closed parsing as `AGOS_MCP_POLICY_FILE`.
+- [ ] An org admin can turn a profile off through org policy. The kernel audits the change. A profile that is off is not listed.
+- [ ] `GET /shell/api/agents` returns the profiles the caller's org can use. The Shell shows them in **Agentes** in the rail, one card for each, with its name and summary.
+- [ ] Unit. Cover the behavior above and run `pnpm check`. The schema rejects unknown fields and over-limit values. A malformed operator file fails closed. A profile that is turned off is not listed. Add a control in which a valid operator file lists its profiles.
+- [ ] Live. Open **Agentes** and see the built-in profiles and one operator profile. Turn one off and see it disappear. Record a screenshot or video for operator review.
+- [ ] Perf. Measure p95 of `GET /shell/api/agents` with 50 profiles. Fail above 20 ms.
