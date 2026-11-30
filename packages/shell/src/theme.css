@@ -1,3 +1,16 @@
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("../fonts/InstrumentSans-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light dark;
   --space: 0.75rem;
@@ -31,6 +44,14 @@ select {
   border-radius: var(--radius);
   background: var(--card);
   padding: 0.55rem var(--space);
+}
+/* Field edges use --input: in Precise, --border is a decorative hairline. */
+textarea,
+select {
+  border-color: var(--input);
+}
+a {
+  color: var(--signal);
 }
 
 button,
@@ -489,7 +510,7 @@ output {
 }
 .share-form input {
   width: 100%;
-  border: 1px solid var(--border);
+  border: 1px solid var(--input);
   border-radius: var(--radius);
   background: var(--background);
   color: var(--foreground);

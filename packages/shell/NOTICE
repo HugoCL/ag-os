@@ -2,3 +2,13 @@ The Message and MessageContent components are adapted from Vercel AI Elements.
 Copyright 2023 Vercel, Inc. Licensed under the Apache License, Version 2.0.
 The original Tailwind classes are replaced by Shell semantic styles.
 https://github.com/vercel/ai-elements/blob/main/packages/elements/src/message.tsx
+
+Instrument Sans (fonts/InstrumentSans-Variable.woff2), Latin subset.
+Copyright 2022 The Instrument Sans Project Authors. Licensed under the SIL Open Font License, Version 1.1.
+The licence text is in fonts/InstrumentSans-OFL.txt.
+https://github.com/Instrument/instrument-sans
+
+Geist Mono (fonts/GeistMono-Variable.woff2), Latin subset.
+Copyright 2024 The Geist Project Authors. Licensed under the SIL Open Font License, Version 1.1.
+The licence text is in fonts/GeistMono-OFL.txt.
+https://github.com/vercel/geist-font

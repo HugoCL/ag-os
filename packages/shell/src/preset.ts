@@ -2,7 +2,7 @@ import { z } from "zod";
 import { restoreTheme, themeStorageKey } from "./theme.ts";
 
 const hex = z.string().regex(/^#[0-9a-f]{6}$/i);
-const palette = z.strictObject({
+const roles = {
   background: hex,
   foreground: hex,
   card: hex,
@@ -12,33 +12,110 @@ const palette = z.strictObject({
   primary: hex,
   primaryForeground: hex,
   ring: hex,
-});
-type Palette = z.infer<typeof palette>;
-type Role = keyof Palette;
-const roles = palette.keyof().options;
+};
+// Version 2 roles. Each falls back to a default derived from the roles above.
+const optionalRoles = {
+  signal: hex,
+  signalForeground: hex,
+  signalSoft: hex,
+  muted: hex,
+  input: hex,
+  overlay: z.string().regex(/^#[0-9a-f]{8}$/i),
+  code: hex,
+  codeForeground: hex,
+  codeMuted: hex,
+  destructive: hex,
+  destructiveForeground: hex,
+  destructiveSoft: hex,
+  success: hex,
+  successForeground: hex,
+  successSoft: hex,
+  warning: hex,
+  warningForeground: hex,
+  warningSoft: hex,
+  chart3: hex,
+  chart4: hex,
+  chart5: hex,
+};
+type BaseRole = keyof typeof roles;
+type Role = BaseRole | keyof typeof optionalRoles;
+type Palette = Record<Role, string>;
+type Mode = "light" | "dark";
+const paletteV1 = z.strictObject(roles);
+const paletteV2 = z.strictObject({ ...roles, ...z.strictObject(optionalRoles).partial().shape });
 const fontStack = z
   .array(z.string().regex(/^[A-Za-z][A-Za-z0-9 -]{0,40}$/))
   .min(1)
   .max(8);
-const textPairs: [Role, Role][] = [
-  ["foreground", "background"],
-  ["foreground", "card"],
-  ["foreground", "secondary"],
-  ["mutedForeground", "background"],
-  ["mutedForeground", "card"],
-  ["primary", "background"],
-  ["primary", "card"],
-  ["primary", "secondary"],
-  ["primaryForeground", "primary"],
-];
-const focusPairs: [Role, Role][] = [
-  ["ring", "background"],
-  ["ring", "card"],
-];
+const common = {
+  name: z.string().trim().min(1).max(40),
+  scale: z.number().min(0.875).max(1.25),
+  radius: z.number().min(0).max(1.5),
+};
+const presetSchema = z.discriminatedUnion("version", [
+  z.strictObject({
+    ...common,
+    version: z.literal(1),
+    fonts: z.strictObject({ body: fontStack, heading: fontStack }),
+    colors: z.strictObject({ light: paletteV1, dark: paletteV1 }),
+  }),
+  z.strictObject({
+    ...common,
+    version: z.literal(2),
+    fonts: z.strictObject({ body: fontStack, heading: fontStack, mono: fontStack.optional() }),
+    colors: z.strictObject({ light: paletteV2, dark: paletteV2 }),
+  }),
+]);
+
+// Precise's status and chart colours. They read on any light or dark ground that passes the checks below.
+const fixed: Record<Mode, Partial<Palette>> = {
+  light: {
+    overlay: "#00000080",
+    destructive: "#b3261e",
+    destructiveForeground: "#ffffff",
+    destructiveSoft: "#f9e7e3",
+    success: "#0b6b73",
+    successForeground: "#ffffff",
+    successSoft: "#dcefee",
+    warning: "#8a5300",
+    warningForeground: "#ffffff",
+    warningSoft: "#f6e9cf",
+    chart3: "#b4541a",
+    chart4: "#0e7c86",
+  },
+  dark: {
+    overlay: "#00000080",
+    destructive: "#ff9c8f",
+    destructiveForeground: "#3b0a06",
+    destructiveSoft: "#3a1d1a",
+    success: "#6fd6cf",
+    successForeground: "#04282a",
+    successSoft: "#14302f",
+    warning: "#f2c264",
+    warningForeground: "#2e1c00",
+    warningSoft: "#352a12",
+    chart3: "#f0a070",
+    chart4: "#5ccfd6",
+  },
+};
+const defaultMono = ["Geist Mono", "ui-monospace", "Menlo", "Consolas", "monospace"];
+
+const channels = (color: string) => [1, 3, 5].map((i) => Number.parseInt(color.slice(i, i + 2), 16));
+/** `weight` of `a` over `b`, per sRGB channel. */
+export function mix(a: string, b: string, weight: number) {
+  const [x, y] = [channels(a), channels(b)];
+  return `#${x
+    .map((channel, i) =>
+      Math.round(channel * weight + (y[i] ?? 0) * (1 - weight))
+        .toString(16)
+        .padStart(2, "0"),
+    )
+    .join("")}`;
+}
 
 function luminance(color: string) {
-  const [r = 0, g = 0, b = 0] = [1, 3, 5].map((i) => {
-    const channel = Number.parseInt(color.slice(i, i + 2), 16) / 255;
+  const [r = 0, g = 0, b = 0] = channels(color).map((value) => {
+    const channel = value / 255;
     return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
   });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -49,31 +126,61 @@ export function contrast(a: string, b: string) {
   return (light + 0.05) / (dark + 0.05);
 }
 
-const presetSchema = z
-  .strictObject({
-    version: z.literal(1),
-    name: z.string().trim().min(1).max(40),
-    fonts: z.strictObject({ body: fontStack, heading: fontStack }),
-    scale: z.number().min(0.875).max(1.25),
-    radius: z.number().min(0).max(1.5),
-    colors: z.strictObject({ light: palette, dark: palette }),
-  })
-  .superRefine(({ colors }, context) => {
-    for (const mode of ["light", "dark"] as const) {
-      for (const [pairs, minimum] of [
-        [textPairs, 4.5],
-        [focusPairs, 3],
-      ] as const) {
-        for (const [fg, bg] of pairs) {
-          const ratio = contrast(colors[mode][fg], colors[mode][bg]);
-          if (ratio < minimum)
-            context.addIssue({ code: "custom", message: `${mode} ${fg}/${bg} ${ratio.toFixed(2)} < ${minimum}` });
-        }
-      }
-    }
-  });
+type Given = Record<BaseRole, string> & { [role in Role]?: string | undefined };
 
-export type ThemePreset = z.infer<typeof presetSchema> & { id: string };
+function derive(mode: Mode, given: Given, dark: Given): Palette {
+  const signal = given.signal ?? given.primary;
+  let input = given.border;
+  for (let step = 1; step <= 20 && Math.min(contrast(input, given.background), contrast(input, given.card)) < 3; step++)
+    input = mix(given.foreground, given.border, step / 20);
+  const defaults = {
+    ...(fixed[mode] as Record<keyof typeof fixed.light, string>),
+    signal,
+    signalForeground: given.primaryForeground,
+    signalSoft: mix(signal, given.card, mode === "light" ? 0.12 : 0.16),
+    muted: mix(given.background, given.secondary, 0.5),
+    input,
+    // Code is a dark block in both modes: the light ink, or a ground deeper than the dark page.
+    code: mode === "light" ? given.foreground : mix(dark.background, "#000000", 0.5),
+    codeForeground: dark.foreground,
+    codeMuted: dark.mutedForeground,
+    chart5: given.mutedForeground,
+  };
+  return { ...defaults, ...given } as Palette;
+}
+
+// [text or mark, grounds it must read on, minimum ratio], as in the prototype's build.mjs.
+const grounds: Role[] = ["background", "card", "secondary", "muted"];
+const pairs: [Role, Role[], number][] = [
+  ["foreground", [...grounds, "signalSoft"], 4.5],
+  ["mutedForeground", grounds, 4.5],
+  ["signal", grounds, 4.5],
+  ["primary", ["background", "card", "secondary"], 4.5],
+  ["primaryForeground", ["primary"], 4.5],
+  ["signalForeground", ["signal"], 4.5],
+  ["codeForeground", ["code"], 4.5],
+  ["codeMuted", ["code"], 4.5],
+  ...(["destructive", "success", "warning"] as const).flatMap((status): [Role, Role[], number][] => [
+    [status, ["background", "card", "muted", `${status}Soft`], 4.5],
+    [`${status}Foreground`, [status], 4.5],
+  ]),
+  ["input", ["background", "card"], 3],
+  ["ring", ["background", "card", "secondary"], 3],
+  ...(["chart3", "chart4", "chart5"] as const).map((chart): [Role, Role[], number] => [
+    chart,
+    ["background", "card"],
+    3,
+  ]),
+];
+
+export type ThemePreset = {
+  id: string;
+  name: string;
+  fonts: { body: string[]; heading: string[]; mono: string[] };
+  scale: number;
+  radius: number;
+  colors: Record<Mode, Palette>;
+};
 export type PresetFile = { id: string; json: string; logo: string | undefined };
 export type Installation = { defaultPreset: string; presets: [ThemePreset, ...ThemePreset[]] };
 
@@ -90,7 +197,25 @@ export function parsePreset({ id, json, logo }: PresetFile): ThemePreset | strin
     return "invalid JSON";
   }
   const result = presetSchema.safeParse(input);
-  return result.success ? { ...result.data, id } : result.error.issues.map((issue) => issue.message).join("; ");
+  if (!result.success) return result.error.issues.map((issue) => issue.message).join("; ");
+  const { name, fonts, scale, radius, colors } = result.data;
+  const preset: ThemePreset = {
+    id,
+    name,
+    fonts: { body: fonts.body, heading: fonts.heading, mono: ("mono" in fonts && fonts.mono) || defaultMono },
+    scale,
+    radius,
+    colors: { light: derive("light", colors.light, colors.dark), dark: derive("dark", colors.dark, colors.dark) },
+  };
+  const failures = (["light", "dark"] as const).flatMap((mode) =>
+    pairs.flatMap(([fg, backgrounds, minimum]) =>
+      backgrounds.flatMap((bg) => {
+        const ratio = contrast(preset.colors[mode][fg], preset.colors[mode][bg]);
+        return ratio < minimum ? [`${mode} ${fg}/${bg} ${ratio.toFixed(2)} < ${minimum}`] : [];
+      }),
+    ),
+  );
+  return failures.length ? failures.join("; ") : preset;
 }
 
 export function loadInstallation(files: PresetFile[], wanted: string | undefined, warn: (message: string) => void) {
@@ -122,17 +247,59 @@ const genericFonts = new Set([
   "monospace",
 ]);
 const fonts = (stack: string[]) => stack.map((font) => (genericFonts.has(font) ? font : `"${font}"`)).join(", ");
-const cssName = (role: Role) => `--${role.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+const cssName = (role: string) => `--${role.replace(/[A-Z]|\d+/g, (part) => `-${part.toLowerCase()}`)}`;
+const colorRoles = [...Object.keys(roles), ...Object.keys(optionalRoles)] as Role[];
+const aliases = {
+  "card-foreground": "foreground",
+  popover: "card",
+  "popover-foreground": "foreground",
+  "secondary-foreground": "foreground",
+  accent: "secondary",
+  "accent-foreground": "foreground",
+  sidebar: "background",
+  "sidebar-foreground": "foreground",
+  "sidebar-accent": "secondary",
+  "sidebar-border": "border",
+  "chart-1": "signal",
+  "chart-2": "foreground",
+};
+const space = { 1: 0.25, 2: 0.5, 3: 0.75, 4: 1, 5: 1.25, 6: 1.5, 8: 2 };
+// light-dark() takes colours only, so each shadow layer switches its colour and the other mode's layers go transparent.
+const shadow = (light: string[], dark: string[]) =>
+  [
+    ...light.map((layer) => layer.replace(/(rgb\(.*\))/, "light-dark($1, transparent)")),
+    ...dark.map((layer) => layer.replace(/(rgb\(.*\))/, "light-dark(transparent, $1)")),
+  ].join(", ");
+const shadows = {
+  float: shadow(
+    ["0 1px 2px rgb(20 20 15 / 0.06)", "0 10px 28px -8px rgb(20 20 15 / 0.16)"],
+    ["0 0 0 1px rgb(255 255 255 / 0.05)", "0 16px 40px -10px rgb(0 0 0 / 0.7)"],
+  ),
+  overlay: shadow(
+    ["0 2px 6px rgb(20 20 15 / 0.08)", "0 24px 56px -12px rgb(20 20 15 / 0.28)"],
+    ["0 0 0 1px rgb(255 255 255 / 0.06)", "0 24px 56px -12px rgb(0 0 0 / 0.8)"],
+  ),
+};
+const rem = (value: number) => `${Number(value.toFixed(4))}rem`;
 
 export function presetCss({ defaultPreset, presets }: Installation) {
   return presets
-    .map(({ id, colors, fonts: { body, heading }, scale, radius }) => {
+    .map(({ id, colors, fonts: { body, heading, mono }, scale, radius }) => {
       const declarations = [
-        ...roles.map((role) => `${cssName(role)}: light-dark(${colors.light[role]}, ${colors.dark[role]})`),
+        ...colorRoles.map((role) => `${cssName(role)}: light-dark(${colors.light[role]}, ${colors.dark[role]})`),
+        ...Object.entries(aliases).map(([alias, role]) => `--${alias}: var(${cssName(role)})`),
         `--font-sans: ${fonts(body)}`,
         `--font-heading: ${fonts(heading)}`,
+        `--font-mono: ${fonts(mono)}`,
         `--text-base: ${scale}rem`,
-        `--radius: ${radius}rem`,
+        ...Object.entries(space).map(([step, value]) => `--space-${step}: ${rem(value)}`),
+        `--radius-sm: ${rem((radius * 2) / 3)}`,
+        `--radius: ${rem(radius)}`,
+        `--radius-lg: ${rem((radius * 4) / 3)}`,
+        `--radius-xl: ${rem(radius * 2)}`,
+        "--radius-full: 999px",
+        `--shadow-float: ${shadows.float}`,
+        `--shadow-overlay: ${shadows.overlay}`,
       ];
       return `${id === defaultPreset ? ":root, " : ""}:root[data-theme="${id}"] {\n  ${declarations.join(";\n  ")};\n}\n`;
     })

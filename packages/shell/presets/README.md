@@ -2,4 +2,8 @@
 
 Each preset is `<id>.json` and a local `<id>.svg` logo. The build reads every pair here, checks the version, tokens, and WCAG AA contrast, and skips a preset that fails with a warning. A logo with scripts, event handlers, or external references is skipped too.
 
+A version 2 preset may also set `signal` and `signalForeground`, an optional `mono` font stack, and any derived colour from the token contract in [`.scratch/design-system/spec.md`](../../../.scratch/design-system/spec.md), such as `muted`, `input` or `code`. Each one it leaves out gets a default that the build computes from its other colours: `signal` falls back to `primary`, and `signalForeground` to `primaryForeground`. Version 1 files still load and get the same defaults. The check covers the derived colours too: text and `signal` at 4.5:1 on `background`, `card`, `secondary` and `muted`, each foreground on its fill, and `ring`, `input` and the charts at 3:1.
+
+Only Instrument Sans and Geist Mono ship as files, in `../fonts/`. Another family in a stack works only if the device has it installed.
+
 Set `AGOS_SHELL_THEME=<id>` when you run `pnpm --filter @ag-os/shell build` to change the installation default. Without it, or with an unknown id, the default is `ag-os`. People pick another installed preset and light, dark, or system mode in **Configuración**. Their choice is kept in the browser.
