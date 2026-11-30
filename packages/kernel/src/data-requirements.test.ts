@@ -14,6 +14,7 @@ import {
   type Recipient,
   type Requirement,
   requirementsOf,
+  resourceRequirements,
   unverifiable,
   verifyRequirements,
 } from "./data-requirements.ts";
@@ -288,6 +289,120 @@ test("only a grant with a read method brings a resource's requirements into an A
   const querier = f.store.createApp(f.owner, "Consultora", f.workspace.id, f.bundle.id, "container");
   f.store.createGrant(f.owner, querier.id, sql.id, "DB", ["query"]);
   assert.deepEqual(effectiveRequirements(f.db, f.org, querier.id), expected);
+});
+
+function plainApp(f: Fixture, name: string) {
+  return f.store.createApp(f.owner, name, f.workspace.id, f.bundle.id, "container");
+}
+
+const kvResource = (f: Fixture) => f.store.createResource(f.owner, f.workspace.id, "kv");
+
+test("a resource a sourced App writes carries that App's requirements to the Apps that read it", (t) => {
+  const f = fixture(t);
+  const { appId: b } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: b });
+  assert.equal(own.length, 1);
+  const shared = kvResource(f);
+  f.store.createGrant(f.owner, b, shared.id, "OUT", ["put"]);
+  assert.deepEqual(requirementsOf(f.db, f.org, { kind: "resource", id: shared.id }), [], "the resource has no rows");
+
+  const reader = plainApp(f, "Lectora");
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), [], "control: no grant, no requirements");
+  f.store.createGrant(f.owner, reader.id, shared.id, "IN", ["get"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), own);
+  assert.deepEqual(resourceRequirements(f.db, f.org, shared.id), own);
+
+  const writerOnly = plainApp(f, "Solo escribe");
+  f.store.createGrant(f.owner, writerOnly.id, shared.id, "OUT", ["put"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, writerOnly.id), [], "a write grant alone reads nothing");
+
+  const publishReader = () =>
+    f.store.appAccess.publish(f.org, new Map([["https://lectora.apps.localhost", reader.id]]));
+  assert.throws(publishReader, StoreInputError, "the reader of laundered data cannot be shared");
+});
+
+test("requirements flow along a chain of write and read grants", (t) => {
+  const f = fixture(t);
+  const { appId: b } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: b });
+  const first = kvResource(f);
+  const second = kvResource(f);
+  const c = plainApp(f, "Puente");
+  const d = plainApp(f, "Final");
+  f.store.createGrant(f.owner, b, first.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, c.id, first.id, "IN", ["get"]);
+  f.store.createGrant(f.owner, c.id, second.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, d.id, second.id, "IN", ["list"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, c.id), own);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, d.id), own);
+  assert.deepEqual(resourceRequirements(f.db, f.org, second.id), own);
+});
+
+test("a cycle of write and read grants terminates and still carries the requirements", (t) => {
+  const f = fixture(t);
+  const { appId: b } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: b });
+  const first = kvResource(f);
+  const second = kvResource(f);
+  const c = plainApp(f, "Anillo");
+  f.store.createGrant(f.owner, b, first.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, c.id, first.id, "IN", ["get"]);
+  f.store.createGrant(f.owner, c.id, second.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, b, second.id, "IN", ["get"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, c.id), own);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, b), own, "deduplicated by identity");
+  assert.deepEqual(resourceRequirements(f.db, f.org, first.id), own);
+  assert.deepEqual(resourceRequirements(f.db, f.org, second.id), own);
+
+  const selfLoop = plainApp(f, "Bucle");
+  const loop = kvResource(f);
+  f.store.createGrant(f.owner, selfLoop.id, loop.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, selfLoop.id, loop.id, "IN", ["get"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, selfLoop.id), [], "control: a clean loop stays clean");
+});
+
+test("control: a clean writer does not make its readers sourced", (t) => {
+  const f = fixture(t);
+  const shared = kvResource(f);
+  const writer = plainApp(f, "Limpia");
+  const reader = plainApp(f, "Lectora");
+  f.store.createGrant(f.owner, writer.id, shared.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, reader.id, shared.id, "IN", ["get"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), []);
+  assert.deepEqual(resourceRequirements(f.db, f.org, shared.id), []);
+  assert.doesNotThrow(() => f.store.appAccess.publish(f.org, new Map([["https://lectora.apps.localhost", reader.id]])));
+});
+
+test("a revoked write grant still carries the writer's requirements", (t) => {
+  const f = fixture(t);
+  const { appId: b } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: b });
+  const shared = kvResource(f);
+  const reader = plainApp(f, "Lectora");
+  const write = f.store.createGrant(f.owner, b, shared.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, reader.id, shared.id, "IN", ["get"]);
+  f.store.revokeGrant(f.owner, write.id);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), own);
+  assert.deepEqual(resourceRequirements(f.db, f.org, shared.id), own);
+});
+
+test("a method the registry does not know counts as both a read and a write", (t) => {
+  const f = fixture(t);
+  const { appId: b } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: b });
+  const shared = kvResource(f);
+  const reader = plainApp(f, "Lectora");
+  const writer = f.store.createGrant(f.owner, b, shared.id, "OUT", ["put"]);
+  const read = f.store.createGrant(f.owner, reader.id, shared.id, "IN", ["get"]);
+  const retype = f.db.prepare("UPDATE capability_grant SET methods = ? WHERE id = ?");
+  retype.run(JSON.stringify(["frobnicate"]), writer.id);
+  retype.run(JSON.stringify(["get"]), read.id);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), own, "an unknown writer method writes");
+  retype.run(JSON.stringify(["put"]), writer.id);
+  retype.run(JSON.stringify(["frobnicate"]), read.id);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), own, "an unknown reader method reads");
+  retype.run(JSON.stringify(["get"]), writer.id);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), [], "control: a known read method does not write");
 });
 
 test("a sourced chat, its App, and an App that holds its resource stay private to the owner", (t) => {

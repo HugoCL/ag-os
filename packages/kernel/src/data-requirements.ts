@@ -100,36 +100,59 @@ export function requirementsOf(db: DatabaseSync, orgId: string, subject: Subject
     .map((row) => ({ ...row }) as Requirement);
 }
 
-/** A method that is not a write counts as a read, and so does one the registry no longer knows. */
-function mayRead(type: string, methods: readonly string[]) {
+type Access = { read: boolean; write: boolean };
+
+/** A method the registry marks `write` writes. Every other method reads, and one the registry does not know does both. */
+function access(type: string, methods: readonly string[]): Access {
   const known = resourceType(type)?.methods;
-  return methods.some((name) => {
-    const method = known && Object.hasOwn(known, name) ? known[name] : undefined;
-    return !method?.write;
-  });
+  const found = methods.map((name) => (known && Object.hasOwn(known, name) ? known[name] : undefined));
+  return { read: found.some((method) => !method?.write), write: found.some((method) => !method || !!method.write) };
 }
 
-/** An App's own requirements plus those of every resource it holds or held a grant to with a read method. Revoked grants count. */
-export function effectiveRequirements(db: DatabaseSync, orgId: string, appId: string): Requirement[] {
-  const unique = new Map<string, Requirement>();
-  const add = (requirement: Requirement) => {
-    if (!unique.has(identity(requirement))) unique.set(identity(requirement), requirement);
-  };
-  for (const requirement of requirementsOf(db, orgId, { kind: "app", id: appId })) add(requirement);
-  const grants = db
+type Edge = { subject: Subject; access: Access };
+
+/** An App reaches the resources it holds or held a grant to. A resource reaches the Apps that hold or held one. Revoked grants count. */
+function grantEdges(db: DatabaseSync, orgId: string, from: Subject): Edge[] {
+  const byApp = from.kind === "app";
+  const rows = db
     .prepare(
-      `SELECT g.resource_id AS resourceId, g.methods, r.type FROM capability_grant g
+      `SELECT g.app_id AS appId, g.resource_id AS resourceId, g.methods, r.type FROM capability_grant g
        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
-       WHERE g.org_id = ? AND g.app_id = ?`,
+       WHERE g.org_id = ? AND ${byApp ? "g.app_id" : "g.resource_id"} = ?`,
     )
-    .all(orgId, appId);
-  const resources = new Set(
-    grants
-      .filter((grant) => mayRead(grant.type as string, JSON.parse(grant.methods as string) as string[]))
-      .map((grant) => grant.resourceId as string),
-  );
-  for (const id of resources) {
-    for (const requirement of requirementsOf(db, orgId, { kind: "resource", id })) add(requirement);
+    .all(orgId, from.id);
+  return rows.map((row) => ({
+    subject: byApp ? { kind: "resource", id: row.resourceId as string } : { kind: "app", id: row.appId as string },
+    access: access(row.type as string, JSON.parse(row.methods as string) as string[]),
+  }));
+}
+
+/**
+ * Own rows first, then everything reachable by reading from a resource and by writing into one.
+ * Data that an App copied into a resource carries the App's requirements, so a reader of the resource inherits them.
+ */
+function reachable(db: DatabaseSync, orgId: string, start: Subject): Requirement[] {
+  const unique = new Map<string, Requirement>();
+  const visited = new Set<string>();
+  const queue = [start];
+  for (let subject = queue.shift(); subject; subject = queue.shift()) {
+    const visit = JSON.stringify([subject.kind, subject.id]);
+    if (visited.has(visit)) continue;
+    visited.add(visit);
+    for (const requirement of requirementsOf(db, orgId, subject)) {
+      if (!unique.has(identity(requirement))) unique.set(identity(requirement), requirement);
+    }
+    for (const edge of grantEdges(db, orgId, subject)) {
+      if (edge.access[subject.kind === "app" ? "read" : "write"]) queue.push(edge.subject);
+    }
   }
   return [...unique.values()];
 }
+
+/** An App's own requirements, those of every resource it holds or held a read grant to, and so on back through the Apps that write them. */
+export const effectiveRequirements = (db: DatabaseSync, orgId: string, appId: string) =>
+  reachable(db, orgId, { kind: "app", id: appId });
+
+/** A resource's own requirements plus the effective requirements of every App that holds or held a write grant to it. */
+export const resourceRequirements = (db: DatabaseSync, orgId: string, resourceId: string) =>
+  reachable(db, orgId, { kind: "resource", id: resourceId });
