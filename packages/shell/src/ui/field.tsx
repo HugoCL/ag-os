@@ -8,15 +8,23 @@ import {
 } from "react";
 import { Icon } from "./icon";
 import { cx } from "./state.ts";
-import { fieldWiring } from "./wiring.ts";
 
-export type InputProps = InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean | undefined };
+/** What Field wires into its one control. Input, Textarea and Select take these props. */
+export type FieldControlProps = {
+  id?: string | undefined;
+  invalid?: boolean | undefined;
+  /** Native `required` on Input and Textarea, `aria-required` on Select. */
+  required?: boolean | undefined;
+  "aria-describedby"?: string | undefined;
+};
+
+export type InputProps = InputHTMLAttributes<HTMLInputElement> & FieldControlProps;
 
 export function Input({ invalid, className, ...props }: InputProps) {
   return <input className={cx("ag-input", className)} aria-invalid={invalid || undefined} {...props} />;
 }
 
-export type TextareaProps = TextareaHTMLAttributes<HTMLTextAreaElement> & { invalid?: boolean | undefined };
+export type TextareaProps = TextareaHTMLAttributes<HTMLTextAreaElement> & FieldControlProps;
 
 export function Textarea({ invalid, className, rows = 3, ...props }: TextareaProps) {
   return (
@@ -58,13 +66,6 @@ export const Checkbox = (props: CheckboxProps) => <Choice {...props} control="ch
 export type SwitchProps = ChoiceProps;
 export const Switch = (props: SwitchProps) => <Choice {...props} control="switch" />;
 
-/** What Field wires into its one control. Input, Textarea and Select take these props. */
-export type FieldControlProps = {
-  id?: string | undefined;
-  invalid?: boolean | undefined;
-  "aria-describedby"?: string | undefined;
-};
-
 export type FieldProps = {
   label: ReactNode;
   hint?: ReactNode;
@@ -75,24 +76,27 @@ export type FieldProps = {
   children: ReactElement<FieldControlProps>;
 };
 
-/** Label, hint and error around one control. Wires `id`, `aria-describedby` and `invalid` into its child. */
+/**
+ * Label, hint and error around one control. Wires `id`, `aria-describedby`, `invalid` and `required` into its
+ * child, keeping what the child already set. An error replaces the hint.
+ */
 export function Field({ label, hint, error, required, className, children }: FieldProps) {
   const base = useId();
-  const { controlId, messageId, invalid } = fieldWiring(base, {
-    ...(children.props.id ? { id: children.props.id } : {}),
-    hint: Boolean(hint),
-    error: Boolean(error),
-  });
+  const own = children.props;
+  const controlId = own.id ?? base;
+  const messageId = error ? `${base}-error` : hint ? `${base}-hint` : undefined;
+  const isRequired = Boolean(required || own.required);
   return (
     <div className={cx("ag-field", className)}>
       <label className="ag-field-label" htmlFor={controlId}>
         {label}
-        {required ? <span className="ag-hint"> (obligatorio)</span> : null}
+        {isRequired ? <span className="ag-hint"> (obligatorio)</span> : null}
       </label>
       {cloneElement(children, {
         id: controlId,
-        "aria-describedby": messageId,
-        invalid: invalid ?? children.props.invalid,
+        "aria-describedby": [own["aria-describedby"], messageId].filter(Boolean).join(" ") || undefined,
+        invalid: Boolean(error) || own.invalid,
+        required: isRequired || undefined,
       })}
       {error ? (
         <p className="ag-error" id={messageId}>

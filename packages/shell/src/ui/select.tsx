@@ -1,11 +1,12 @@
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { FieldControlProps } from "./field";
 import { Icon } from "./icon";
 import { closedListbox, type ListboxState, listboxKey, openListbox } from "./listbox.ts";
 import { cx, useControllable } from "./state.ts";
 
 export type SelectOption = { value: string; label: string; description?: string; disabled?: boolean };
 
-export type SelectProps = {
+export type SelectProps = FieldControlProps & {
   options: ReadonlyArray<string | SelectOption>;
   value?: string | undefined;
   defaultValue?: string | undefined;
@@ -14,16 +15,13 @@ export type SelectProps = {
   placeholder?: string;
   /** Adds a hidden input so the value posts with a form. */
   name?: string | undefined;
-  id?: string | undefined;
   disabled?: boolean;
-  invalid?: boolean | undefined;
   /** `field` looks like an Input; `ghost` is a word and a chevron for a toolbar. */
   variant?: "field" | "ghost";
   /** Documentation only: render with the list open. */
   defaultOpen?: boolean;
   className?: string;
   "aria-label"?: string | undefined;
-  "aria-describedby"?: string | undefined;
 };
 
 /** The nearest box that clips the list: a scrolling ancestor such as a Dialog, or the window. */
@@ -48,6 +46,7 @@ export function Select({
   id,
   disabled = false,
   invalid = false,
+  required = false,
   variant = "field",
   defaultOpen = false,
   className,
@@ -129,6 +128,7 @@ export function Select({
         aria-controls={`${base}-list`}
         aria-activedescendant={open && active >= 0 ? `${base}-option-${active}` : undefined}
         aria-invalid={invalid || undefined}
+        aria-required={required || undefined}
         aria-describedby={describedBy}
         aria-label={ariaLabel}
         disabled={disabled}
