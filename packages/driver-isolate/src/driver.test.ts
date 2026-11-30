@@ -319,6 +319,11 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, 
   };
 
   const lateAnswers: unknown[] = [];
+  /** `gated` invokes answer when the test calls `release`. */
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   /** The puts of method `delayed`, each with a body that stays open until the test ends it. */
   const delayed = new Map<string, ReturnType<typeof callRequest>>();
   const supervisor = http.createServer((request, response) => {
@@ -347,9 +352,19 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, 
         return reply("returned");
       }
       if (method === "noop") return reply("done");
+      if (method === "gated") {
+        await gate;
+        return reply("late");
+      }
       if (method === "call-with") {
         // This App names an id that its own invoke did not get.
         const put = callRequest(args[0], processId as string);
+        put.finish();
+        return reply(await put.answer);
+      }
+      if (method === "call-as") {
+        // This App names a process other than its own, and an id of that process.
+        const put = callRequest(args[1], args[0]);
         put.finish();
         return reply(await put.answer);
       }
@@ -410,6 +425,8 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, 
     otherCalls,
     lateAnswers,
     delayed,
+    release,
+    kernel,
     processId: "proc-relay" as ProcessId,
     otherId: "proc-other" as ProcessId,
   };
@@ -492,6 +509,50 @@ test("an id that the relay answered on one process does not affect another proce
     value: { status: "error", code: "no_invocation", message: "La llamada no pertenece a una invocación en curso." },
   });
   assert.deepEqual(kernelCalls, [], "control: the process that was answered is refused");
+});
+
+test("the relay forgets the answered ids of an unregistered process, and a late result does not bring them back (control: a live process refuses its id)", async (t) => {
+  const { channel, kernelCalls, kernel, release, processId, otherId } = await relayFixture(t);
+  const refused = {
+    status: "done",
+    value: { status: "error", code: "no_invocation", message: "La llamada no pertenece a una invocación en curso." },
+  };
+  await channel.invoke(processId, "inv-a1", "noop", [], 5000, none);
+  assert.deepEqual(
+    await channel.invoke(processId, "inv-a2", "call-with", ["inv-a1"], 5000, none),
+    refused,
+    "control: before the stop the answered id is refused",
+  );
+
+  // An invoke is still running at the supervisor when the process stops. Its result reaches the relay afterwards.
+  const running = channel.invoke(processId, "inv-gated", "gated", [], 5000, none);
+  const stopped = assert.rejects(running, (error) => error instanceof GuestError && error.code === "process_stopped");
+  await sleep(50);
+  channel.unregisterProcess(processId);
+  await stopped;
+
+  // Nobody is registered under the id now, so the driver refuses a call that names it. The relay does not decide.
+  assert.deepEqual(
+    await channel.invoke(otherId, "inv-c1", "call-as", [processId, "inv-a1"], 5000, none),
+    {
+      status: "done",
+      value: { status: "error", code: "unknown_process", message: "Proceso no disponible." },
+    },
+    "a call for the forgotten process reaches the driver, which refuses it",
+  );
+  release();
+  await sleep(150);
+
+  // The id is registered again, as a new kernel under the same name would be. Neither the id of the earlier invoke nor
+  // the id of the late result is remembered, so both calls reach it.
+  channel.registerProcess(processId, kernel);
+  for (const id of ["inv-a1", "inv-gated"]) {
+    assert.deepEqual(await channel.invoke(processId, `inv-b-${id}`, "call-with", [id], 5000, none), {
+      status: "done",
+      value: { status: "done", value: "stored" },
+    });
+  }
+  assert.deepEqual(kernelCalls, ['inv-a1 NOTES.put(["k","v"])', 'inv-gated NOTES.put(["k","v"])']);
 });
 
 /** A WorkspaceChannel over a node child that plays the relay, and answers each `invoke` with `frames` in one write. */

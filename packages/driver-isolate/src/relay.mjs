@@ -17,6 +17,12 @@ const BOUNDARY_DIR = process.env.AGOS_BOUNDARY_DIR ?? "/boundary";
 // records the number of the next call request, and stays while a request that started before the answer is still open.
 // Past MAX_ANSWERED ids for a process, the oldest ids go, except those that a request still open could belong to. A
 // request that stalls is closed by the HTTP server, which bounds how long an id stays.
+//
+// The map of a process starts with its first invoke and goes when the driver sends `forget`, which it does when the
+// process stops. A result that arrives after that does not make the map again. A call that names a forgotten process
+// finds no ids, so the relay forwards it, and the driver refuses it with `unknown_process` because nothing is registered
+// under that name any more. The relay does not decide in that case: the same driver check serves a process that never
+// existed.
 const MAX_ANSWERED = Number(process.env.AGOS_MAX_ANSWERED_PER_PROCESS ?? 4096);
 /** processId -> (invocation -> number of the next call request when the invoke was answered), oldest first. */
 const answered = new Map();
@@ -25,8 +31,8 @@ const openCalls = new Set();
 let nextCall = 0;
 
 function noteAnswered(processId, invocation) {
-  const ids = answered.get(processId) ?? new Map();
-  answered.set(processId, ids);
+  const ids = answered.get(processId);
+  if (!ids) return;
   ids.delete(invocation);
   ids.set(invocation, nextCall);
   while (ids.size > MAX_ANSWERED) {
@@ -230,7 +236,12 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     }
     return;
   }
+  if (message.type === "forget") {
+    answered.delete(message.processId);
+    return;
+  }
   if (message.type === "invoke") {
+    if (!answered.has(message.processId)) answered.set(message.processId, new Map());
     const res = await askSupervisor(
       "POST",
       `/invoke/${encodeURIComponent(message.processId)}`,

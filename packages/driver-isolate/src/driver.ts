@@ -343,6 +343,8 @@ export class WorkspaceChannel {
       this.#abandoned.add(id);
       pending.reject(NOT_RUNNING());
     }
+    // The relay keeps the invocation ids that it answered for the process. It can drop them now.
+    if (this.#alive) this.#writeRaw({ type: "forget", processId });
   }
 
   /** Process IDs that currently have (or had at close) an in-flight load or invoke on this channel. */
