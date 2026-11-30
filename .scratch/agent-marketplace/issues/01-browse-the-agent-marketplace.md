@@ -16,7 +16,7 @@
 - [x] An org admin can turn a profile off through org policy. The kernel audits the change. A profile that is off is not listed.
 - [x] `GET /shell/api/agents` returns the profiles the caller's org can use, as a projection for the caller. For `sources` it returns, per hint, only a label and `available: true` for a source the caller holds, plus a count of unavailable hints with no ids and no labels. The Shell shows the profiles in **Agentes** in the rail, one card for each, with its name and summary.
 - [ ] Unit. Cover the behavior above and run `pnpm check`. The schema rejects unknown fields and over-limit values. A malformed operator file fails closed. A profile that is turned off is not listed. A caller without a grant for a source hint gets no id and no label for it, only the count. Add a control in which a valid operator file lists its profiles.
-- [ ] Live. Open **Agentes** and see the built-in profiles and one operator profile. Turn one off and see it disappear. Record a screenshot or video for operator review.
+- [x] Live. Open **Agentes** and see the built-in profiles and one operator profile. Turn one off and see it disappear. Record a screenshot or video for operator review. Done in the browser by the orchestrator: built-ins and the operator profile listed, workspace switch keeps the view and updates source hints, `admin agent listas off` hides it, turning the default off is refused, narrow width stacks the cards.
 - [x] Perf. Measure p95 of `GET /shell/api/agents` with 50 profiles. Fail above 20 ms.
 
 Progress on 2026-11-29:
