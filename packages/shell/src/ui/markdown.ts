@@ -42,9 +42,9 @@ function closesFence(line: string, marker: string): boolean {
   return run !== undefined && run[0] === marker[0] && run.length >= marker.length;
 }
 
-function isRow(line: string | undefined): line is string {
-  const row = line?.trim() ?? "";
-  return row.length > 1 && row.startsWith("|") && row.endsWith("|");
+/** A line with an unescaped `|`. The outer pipes are optional, as in GFM: `a | b` is a row too. */
+function hasPipe(line: string | undefined): line is string {
+  return line !== undefined && /(?<!\\)\|/u.test(line);
 }
 
 /**
@@ -55,7 +55,7 @@ export const maxTableCells = 2000;
 
 /** The header's cells when `line` and `next` open a table: a row, then a rule of the same width. */
 function tableHead(line: string, next: string | undefined): string[] | undefined {
-  if (!isRow(line) || !isRow(next)) return undefined;
+  if (!hasPipe(line) || !hasPipe(next)) return undefined;
   const rule = cells(next);
   if (!rule.every((cell) => /^:?-+:?$/u.test(cell))) return undefined;
   const head = cells(line);
@@ -78,14 +78,13 @@ function cells(line: string): string[] {
     .map((cell) => cell.trim().replaceAll("\\|", "|"));
 }
 
+/** A line that opens a block other than a table, so it ends a table's body. */
+function startsOtherBlock(line: string): boolean {
+  return fenceOpen.test(line) || headingLine.test(line) || listItem.test(line) || quoteLine.test(line);
+}
+
 function startsBlock(line: string, next: string | undefined): boolean {
-  return (
-    fenceOpen.test(line) ||
-    headingLine.test(line) ||
-    listItem.test(line) ||
-    quoteLine.test(line) ||
-    tableHead(line, next) !== undefined
-  );
+  return startsOtherBlock(line) || tableHead(line, next) !== undefined;
 }
 
 export function parseBlocks(markdown: string): Block[] {
@@ -140,7 +139,8 @@ export function parseBlocks(markdown: string): Block[] {
     if (head) {
       const start = i;
       i += 2;
-      while (isRow(lines[i])) i++;
+      // As in GFM, the body runs to a blank line or another block, so a row may drop its outer pipes.
+      while (i < lines.length && (lines[i] ?? "").trim() && !startsOtherBlock(lines[i] ?? "")) i++;
       const rows = lines.slice(start + 2, i);
       if (head.length * (rows.length + 1) > maxTableCells) {
         blocks.push({ kind: "paragraph", text: lines.slice(start, i).join("\n") });

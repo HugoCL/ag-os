@@ -317,6 +317,23 @@ test("a table needs a rule as wide as its header and renders at most maxTableCel
   ]);
   assert.deepEqual(parseBlocks("| a |\n|---|---|\n| 1 |"), [{ kind: "paragraph", text: "| a |\n|---|---|\n| 1 |" }]);
 
+  assert.deepEqual(parseBlocks("| Tarea | Día |\n|---|---|\nCajas | Lunes\n| Banco | Martes |\nsolo\n\nfuera"), [
+    {
+      kind: "table",
+      head: ["Tarea", "Día"],
+      rows: [
+        ["Cajas", "Lunes"],
+        ["Banco", "Martes"],
+        ["solo", ""],
+      ],
+    },
+    { kind: "paragraph", text: "fuera" },
+  ]);
+  assert.deepEqual(parseBlocks("Tarea | Día\n--- | :---:\nCajas | Lunes\n- lista"), [
+    { kind: "table", head: ["Tarea", "Día"], rows: [["Cajas", "Lunes"]] },
+    { kind: "list", ordered: false, start: 1, items: ["lista"] },
+  ]);
+
   const table = (columns: number, rows: number) =>
     [`|${" h |".repeat(columns)}`, `|${"-|".repeat(columns)}`, ...Array.from({ length: rows }, () => "|x|")].join("\n");
   const columns = 40;
@@ -326,7 +343,8 @@ test("a table needs a rule as wide as its header and renders at most maxTableCel
 
   const cellsIn = (markup: string) => markup.match(/<t[hd][\s>]/gu)?.length ?? 0;
   assert.equal(cellsIn(html(table(columns, fits))), maxTableCells);
-  for (const markdown of [table(1000, 1000), table(maxTableCells, 0)]) {
+  const bare = [" h |".repeat(1000), "-|".repeat(1000), ...Array.from({ length: 1000 }, () => "x")].join("\n");
+  for (const markdown of [table(1000, 1000), table(maxTableCells, 0), bare]) {
     const markup = html(markdown);
     assert.ok(cellsIn(markup) <= maxTableCells, `${cellsIn(markup)} cells from ${markdown.length} characters`);
   }
