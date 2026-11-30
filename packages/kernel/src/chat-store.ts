@@ -231,11 +231,13 @@ export class ChatStore {
     return { chat, turns };
   }
 
-  pinnedProfile(user: Identity, chatId: string): PinnedProfile | undefined {
+  pinnedProfile(user: Identity, chatId: string): PinnedProfile | "invalid" | undefined {
     const row = this.#db
       .prepare("SELECT agent_profile AS profile FROM chat WHERE org_id = ? AND owner_id = ? AND id = ?")
       .get(user.orgId, user.id, chatId);
-    return typeof row?.profile === "string" ? pinnedProfileSchema.parse(JSON.parse(row.profile)) : undefined;
+    if (typeof row?.profile !== "string") return undefined;
+    const parsed = pinnedProfileSchema.safeParse(JSON.parse(row.profile));
+    return parsed.success ? parsed.data : "invalid";
   }
 
   pinsProfile(org: OrgId, profileId: string) {
@@ -373,7 +375,7 @@ export class ChatStore {
         .get(user.orgId, chatId, requestId);
       if (existing) return { status: "duplicate", chat, turn: toTurn(existing) };
       const profile = this.pinnedProfile(user, chatId);
-      if (profile && isProfileOff(profile.id)) return { status: "agent_disabled" };
+      if (profile === "invalid" || (profile && isProfileOff(profile.id))) return { status: "agent_disabled" };
       if (chat.externallySourced && !canSendSourceHistory) return { status: "source_history_denied" };
 
       const streaming = this.#db

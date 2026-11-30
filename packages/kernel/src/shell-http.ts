@@ -520,13 +520,16 @@ export function createShell(
           if (!detail) return sendJson(response, 404, { error: "Chat no disponible." });
           const drafts = appDrafts.list(user, chatId, sources.resolveSelection);
           const profile = chats.pinnedProfile(user, chatId);
-          const agent = profile
-            ? chatAgent(
-                profile,
-                sources.list(user, detail.chat.workspaceId),
-                !store.isAgentProfileOff(user.orgId, profile.id),
-              )
-            : null;
+          const agent =
+            profile === "invalid"
+              ? { name: "Asistente", starters: [], sources: [], unavailableSources: 0, enabled: false }
+              : profile
+                ? chatAgent(
+                    profile,
+                    sources.list(user, detail.chat.workspaceId),
+                    !store.isAgentProfileOff(user.orgId, profile.id),
+                  )
+                : null;
           if (!detail.chat.externallySourced) return sendJson(response, 200, { ...detail, drafts, agent });
           const authorized = sources.authorizeReferences(user, detail.chat.workspaceId);
           const references = Map.groupBy(

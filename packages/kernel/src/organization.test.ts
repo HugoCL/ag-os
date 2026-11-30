@@ -1130,6 +1130,21 @@ test("a chat started from a profile follows its guidance and tools, and a turned
   assert.equal((await turn(plain, "Sigue")).status, 200, "control");
   await admin.setAgentProfile("listas", true);
   assert.equal((await turn(listas, "Sigue")).status, 200);
+
+  const broken = await create({ agentProfileId: "listas" });
+  assert.equal((await turn(broken, "Primera")).status, 200);
+  {
+    using db = new DatabaseSync(app.db);
+    db.prepare("UPDATE chat SET agent_profile = '{}' WHERE id = ?").run(broken);
+  }
+  const unreadable = await detail(broken);
+  assert.equal(unreadable.turns.length, 1, "history stays readable");
+  assert.equal((unreadable.agent as { enabled: boolean }).enabled, false);
+  const before = model.calls.length;
+  const malformed = await turn(broken, "Segunda");
+  assert.deepEqual([malformed.status, JSON.parse(malformed.text)], [403, { error: "Este agente fue desactivado." }]);
+  assert.equal(model.calls.length, before);
+  assert.equal((await turn(plain, "Otra")).status, 200, "control");
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {

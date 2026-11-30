@@ -283,6 +283,26 @@ test("an admin turns off and back on a removed profile that a chat in the org st
   assert.deepEqual(removed.listAudit(other, { kind: "admin.agent_profile" }), []);
 });
 
+test("a pinned profile that no longer parses keeps history readable and refuses new turns", (t) => {
+  const { path, store, org, user } = fixture(t);
+  const owner = user("owner");
+  const off = (id: string) => store.isAgentProfileOff(org, id);
+  const chat = store.chats.createChat(owner, { agentProfile: inventario });
+  const plain = store.chats.createChat(owner, {});
+  assert.ok(chat && plain);
+  const first = store.chats.beginTurn(owner, chat.id, "r1", "Hola", [], true, off);
+  assert.ok(first.status === "started");
+  store.chats.finishTurn(org, chat.id, first.turn.id, "completed", "Quedan 18.");
+  using db = new DatabaseSync(path);
+  db.prepare("UPDATE chat SET agent_profile = '{}' WHERE id = ?").run(chat.id);
+
+  assert.equal(store.chats.pinnedProfile(owner, chat.id), "invalid");
+  assert.equal(store.chats.pinnedProfile(owner, plain.id), undefined);
+  assert.equal(store.chats.getChat(owner, chat.id)?.turns.length, 1);
+  assert.deepEqual(store.chats.beginTurn(owner, chat.id, "r2", "Sigue", [], true, off), { status: "agent_disabled" });
+  assert.equal(store.chats.beginTurn(owner, plain.id, "r1", "Hola", [], true, off).status, "started", "control");
+});
+
 test("the chat agent preselects at most two hints that the person holds in the chat's workspace", (t) => {
   const { dir, store, org, user } = fixture(t);
   const owner = user("owner");
