@@ -274,6 +274,8 @@ export class ContainerProcess implements ProcessHandle {
     if (frame.type === "call") {
       return void this.#answer(frame.id, frame.invocation, frame.binding, frame.method, frame.args);
     }
+    // A result frame and a later call frame can share one chunk, and both are handled before any continuation runs. So
+    // `resolve` and `reject` call `ended` in this tick, before the next frame.
     if (frame.type === "result" && frame.result.status !== "pending" && this.#invokes.has(frame.id)) {
       const invoke = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
@@ -308,22 +310,25 @@ export class ContainerProcess implements ProcessHandle {
     void this.#kill("protocol_violation");
   }
 
-  invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue> {
+  invoke(invocation: string, method: string, args: JsonValue[], ended: () => void): Promise<JsonValue> {
     if (!this.#alive || this.#reason) return Promise.reject(NOT_RUNNING());
     return new Promise((resolve, reject) => {
       const id = this.#nextInvoke++;
       const timer = setTimeout(() => {
         this.#invokes.delete(id);
+        ended();
         reject(new GuestError("timeout", "La app no respondió a tiempo."));
         void this.#kill("timeout");
       }, this.#invokeMs);
       this.#invokes.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
+          ended();
           resolve(value);
         },
         reject: (error) => {
           clearTimeout(timer);
+          ended();
           reject(error);
         },
       });

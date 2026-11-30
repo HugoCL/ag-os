@@ -489,22 +489,28 @@ export class WorkspaceChannel {
     method: string,
     args: JsonValue[],
     invokeMs: number,
+    ended: () => void,
   ): Promise<CallResult> {
     if (!this.#alive) return Promise.reject(NOT_RUNNING());
     return new Promise((resolve, reject) => {
       const id = this.#nextId++;
+      // `#receive` handles every frame of a chunk before a continuation runs, so `ended` runs in the tick of the
+      // `invoke_result` frame and the kernel closes admission before it sees a `call` frame that follows.
       const timer = setTimeout(() => {
         this.#invokes.delete(id);
+        ended();
         reject(new GuestError("timeout", "La app no respondió a tiempo."));
       }, invokeMs);
       this.#invokes.set(id, {
         processId,
         resolve: (result) => {
           clearTimeout(timer);
+          ended();
           resolve(result);
         },
         reject: (error) => {
           clearTimeout(timer);
+          ended();
           reject(error);
         },
       });
@@ -705,7 +711,7 @@ class WorkspaceBox {
     const box = this;
     return {
       exited,
-      async invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue> {
+      async invoke(invocation: string, method: string, args: JsonValue[], ended: () => void): Promise<JsonValue> {
         if (!entry.alive) throw NOT_RUNNING();
         let channel: WorkspaceChannel;
         try {
@@ -716,7 +722,7 @@ class WorkspaceBox {
         }
         let result: CallResult;
         try {
-          result = await channel.invoke(spec.processId, invocation, method, args, spec.limits.invokeMs);
+          result = await channel.invoke(spec.processId, invocation, method, args, spec.limits.invokeMs, ended);
         } catch (error) {
           if (error instanceof GuestError && error.code === "timeout") {
             // workerd cannot cancel a single dynamic worker; restart the workspace container to end a busy loop.

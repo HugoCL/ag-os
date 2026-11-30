@@ -64,8 +64,15 @@ export type ProcessSpec = {
 export type ExitReason = "stopped" | "exited" | "oom" | "timeout" | "protocol_violation";
 
 export interface ProcessHandle {
-  /** `invocation` is the random id that the kernel minted. Every capability call of this invoke names it. */
-  invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue>;
+  /**
+   * `invocation` is the random id that the kernel minted. Every capability call of this invoke names it.
+   *
+   * `ended` closes admission for `invocation`. The driver calls it synchronously, in the same tick in which it takes the
+   * `result` frame (or fires the timeout) of this invoke, before it handles any later frame and before it settles the
+   * promise. Resolving the promise is not enough: its continuation runs after the frames that share the chunk, and a
+   * `call` among them would still be admitted.
+   */
+  invoke(invocation: string, method: string, args: JsonValue[], ended: () => void): Promise<JsonValue>;
   stop(): Promise<void>;
   readonly exited: Promise<ExitReason>;
 }

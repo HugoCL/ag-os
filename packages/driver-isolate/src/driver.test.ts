@@ -148,7 +148,7 @@ test("supervisor channel accepts calls only for processes started on that channe
     await channelA.start("tok-s-a", "tok-k-a", false);
     await channelB.start("tok-s-b", "tok-k-b", false);
 
-    const first = await channelA.invoke(procWsA, "inv-1", "probe1", [], 5000);
+    const first = await channelA.invoke(procWsA, "inv-1", "probe1", [], 5000, () => {});
     assert.equal(first.status, "done");
     const results = first.value as Array<{ id: number; result: CallResult }>;
     const byId = new Map(results.map((r) => [r.id, r.result]));
@@ -164,7 +164,7 @@ test("supervisor channel accepts calls only for processes started on that channe
 
     // After unregistering (stop), a call naming procWsA is also refused.
     channelA.unregisterProcess(procWsA);
-    const second = await channelA.invoke(procWsA2, "inv-2", "probe2", [], 5000);
+    const second = await channelA.invoke(procWsA2, "inv-2", "probe2", [], 5000, () => {});
     assert.equal(second.status, "done");
     const afterStop = second.value as { id: number; result: CallResult };
     assert.equal(afterStop.result.status, "error");
@@ -385,14 +385,14 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) 
 
 test("the relay carries the invocation id of each call to the kernel (control: an awaited put succeeds)", async (t) => {
   const { channel, kernelCalls, processId } = await relayFixture(t);
-  const result = await channel.invoke(processId, "inv-awaited", "awaited", [], 5000);
+  const result = await channel.invoke(processId, "inv-awaited", "awaited", [], 5000, () => {});
   assert.deepEqual(result, { status: "done", value: { status: "done", value: "stored" } });
   assert.deepEqual(kernelCalls, ['inv-awaited NOTES.put(["k","v"])']);
 });
 
 test("the relay answers no_invocation to a put that ends after its invoke_result and never forwards it", async (t) => {
   const { channel, kernelCalls, lateAnswers, processId } = await relayFixture(t);
-  assert.deepEqual(await channel.invoke(processId, "inv-unawaited", "unawaited", [], 5000), {
+  assert.deepEqual(await channel.invoke(processId, "inv-unawaited", "unawaited", [], 5000, () => {}), {
     status: "done",
     value: "returned",
   });
@@ -405,9 +405,67 @@ test("the relay answers no_invocation to a put that ends after its invoke_result
 
 test("the relay forwards a call that names an id it never saw, so the kernel can stop the process", async (t) => {
   const { channel, kernelCalls, processId } = await relayFixture(t);
-  assert.deepEqual(await channel.invoke(processId, "inv-live", "forged", [], 5000), {
+  assert.deepEqual(await channel.invoke(processId, "inv-live", "forged", [], 5000, () => {}), {
     status: "done",
     value: { status: "done", value: "stored" },
   });
   assert.deepEqual(kernelCalls, ['never-invoked NOTES.put(["k","v"])']);
+});
+
+/** A WorkspaceChannel over a node child that plays the relay, and answers each `invoke` with `frames` in one write. */
+async function channelWith(t: { after(fn: () => void | Promise<void>): void }, order: "result-first" | "call-first") {
+  const script = `
+    process.stdin.on("data", (chunk) => {
+      for (const line of chunk.toString().split("\\n").filter(Boolean)) {
+        const frame = JSON.parse(line);
+        if (frame.type === "init") process.stdout.write('{"type":"ready"}\\n');
+        if (frame.type === "invoke") {
+          const result = JSON.stringify({ type: "invoke_result", id: frame.id, result: { status: "done", value: "result" } });
+          const call = JSON.stringify({ type: "call", id: 3, processId: frame.processId, invocation: frame.invocation, binding: "NOTES", method: "get", args: ["k"] });
+          process.stdout.write(${order === "result-first" ? "[result, call]" : "[call, result]"}.join("\\n") + "\\n");
+        }
+      }
+    });
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
+  const channel = new WorkspaceChannel(
+    child,
+    "",
+    { frameBytes: DEFAULT_LIMITS.frameBytes, stderrBytes: 1024 },
+    undefined,
+  );
+  t.after(() => channel.kill("stopped"));
+  await channel.start("supervisor-token", "kernel-token", false);
+  const events: string[] = [];
+  channel.registerProcess("proc-chunk" as ProcessId, {
+    call: async (invocation) => {
+      events.push(`call:${invocation}`);
+      return { status: "done", value: null };
+    },
+  });
+  return { channel, events };
+}
+
+test("the channel tells the kernel that an invoke ended before it handles a call frame that follows the result", async (t) => {
+  const { channel, events } = await channelWith(t, "result-first");
+  const result = await channel.invoke(
+    "proc-chunk" as ProcessId,
+    "inv-same",
+    "go",
+    [],
+    5000,
+    () => void events.push("ended"),
+  );
+  assert.deepEqual(result, { status: "done", value: "result" });
+  assert.deepEqual(
+    events,
+    ["ended", "call:inv-same"],
+    "admission closed before the later call frame reached the kernel",
+  );
+});
+
+test("a call frame that precedes the result in the same chunk reaches the kernel first (control)", async (t) => {
+  const { channel, events } = await channelWith(t, "call-first");
+  await channel.invoke("proc-chunk" as ProcessId, "inv-same", "go", [], 5000, () => void events.push("ended"));
+  assert.deepEqual(events, ["call:inv-same", "ended"]);
 });

@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { ExitReason, GuestCalls, ProcessSpec, RuntimeDriver, UserId } from "../../protocol/src/index.ts";
+import type {
+  CallResult,
+  ExitReason,
+  GuestCalls,
+  ProcessSpec,
+  RuntimeDriver,
+  UserId,
+} from "../../protocol/src/index.ts";
 import { GuestError } from "../../protocol/src/index.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
@@ -15,13 +22,17 @@ type Spawned = {
   invocations: string[];
   /** Invocations of the method `hold`, which stay in flight until released or until the process is stopped. */
   held: { invocation: string; release(): void; fail(): void }[];
+  /** The answers to the calls that `result-then-call` and `call-then-result` made in the same tick as their result. */
+  sameTick: Promise<CallResult>[];
   stops: number;
   exit(reason: ExitReason): void;
 };
 
 /**
  * A driver whose guest calls the capability `NOTES.<method>` for each invoke, under the invocation id that it got.
- * The method `hold` keeps its invocation in flight, so a test can make calls the way a guest does.
+ * The method `hold` keeps its invocation in flight, so a test can make calls the way a guest does. The methods
+ * `result-then-call` and `call-then-result` play a driver that takes a result frame and a call frame from one chunk:
+ * it tells the kernel that the invoke ended, and handles the next frame in the same tick, before any continuation runs.
  */
 function fakeDriver() {
   const spawned: Spawned[] = [];
@@ -32,13 +43,23 @@ function fakeDriver() {
       const exited = new Promise<ExitReason>((resolve) => {
         exit = resolve;
       });
-      const guest: Spawned = { spec, calls, invocations: [], held: [], stops: 0, exit };
+      const guest: Spawned = { spec, calls, invocations: [], held: [], sameTick: [], stops: 0, exit };
       spawned.push(guest);
       return {
         exited,
-        invoke: async (invocation, method, args) => {
+        invoke: async (invocation, method, args, ended) => {
           guest.invocations.push(invocation);
           if (method === "timeout") throw new GuestError("timeout", "La app no respondió a tiempo.");
+          if (method === "result-then-call") {
+            ended();
+            guest.sameTick.push(calls.call(invocation, "NOTES", "get", ["k"]));
+            return "result";
+          }
+          if (method === "call-then-result") {
+            guest.sameTick.push(calls.call(invocation, "NOTES", "get", ["k"]));
+            ended();
+            return "result";
+          }
           if (method === "hold") {
             await new Promise<void>((release, reject) =>
               guest.held.push({
@@ -489,6 +510,35 @@ test("the invoke waits for the calls that the kernel already accepted", async (t
     .some((event) => event.kind === "capability.call" && (event.detail as { method: string }).method === "put");
   assert.ok(done, "the call settled before the invoke resolved");
   assert.equal(store.getProcess(org, guest.id)?.state, "running");
+});
+
+test("a call that follows its invoke's result in the same tick is a protocol violation", async (t) => {
+  const { store, org, kernel, spawned, app } = fixture(t);
+  const guest = await kernel.startApp(org, app("Una").id);
+  assert.equal(await kernel.invoke(org, guest.id, "result-then-call", []), "result");
+  assert.deepEqual(await spawned[0]?.sameTick[0], VIOLATION);
+  assert.equal(store.getProcess(org, guest.id)?.exitReason, "protocol_violation");
+  assert.deepEqual(violations(store, org, guest.id).stops, [{ reason: "protocol_violation" }]);
+  const reached = store
+    .listAudit(org)
+    .filter((event) => event.kind === "capability.call" && (event.detail as { status?: string }).status === "done");
+  assert.deepEqual(reached, [], "the call never reached dispatch");
+});
+
+test("a call that precedes its invoke's result in the same tick settles before the invoke resolves", async (t) => {
+  const { store, org, kernel, spawned, app } = fixture(t);
+  const guest = await kernel.startApp(org, app("Una").id);
+  const dispatch = store.dispatch.bind(store);
+  store.dispatch = async (...args: Parameters<Store["dispatch"]>) => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return dispatch(...args);
+  };
+  assert.equal(await kernel.invoke(org, guest.id, "call-then-result", []), "result");
+  const settled = store.listAudit(org).filter((event) => event.kind === "capability.call");
+  assert.equal(settled.length, 1, "the call settled before the invoke resolved");
+  assert.deepEqual(await spawned[0]?.sameTick[0], { status: "done", value: null });
+  assert.equal(store.getProcess(org, guest.id)?.state, "running");
+  assert.deepEqual(violations(store, org, guest.id).stops, []);
 });
 
 test("a call that names no invocation while the process starts stops it before startApp returns", async (t) => {

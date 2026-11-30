@@ -179,7 +179,11 @@ export class Kernel {
     const live: Invocation = { actor: actor ?? actorOf(running.scope), open: true, accepted: new Set() };
     running.invocations.set(invocation, live);
     try {
-      const result = parseJsonValue(await running.handle.invoke(invocation, method, parsed.value));
+      const result = parseJsonValue(
+        await running.handle.invoke(invocation, method, parsed.value, () => {
+          live.open = false;
+        }),
+      );
       if (!result.ok) throw new GuestError("invalid_result", "La app devolvió un valor no válido.");
       return result.value;
     } catch (error) {
@@ -187,8 +191,9 @@ export class Kernel {
         error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.",
       );
     } finally {
-      // A result or a timeout ends the invocation. A later call that names it is a violation. The calls that the kernel
-      // already accepted settle before the invoke resolves.
+      // A result or a timeout ends the invocation. A later call that names it is a violation. The driver has already
+      // closed admission through `ended`, in the tick of the result frame; closing here covers a driver that fails
+      // before it takes one. The calls that the kernel already accepted settle before the invoke resolves.
       live.open = false;
       await Promise.allSettled([...live.accepted]);
       running.invocations.delete(invocation);

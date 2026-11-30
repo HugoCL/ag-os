@@ -140,7 +140,9 @@ interface RuntimeDriver {
 
 interface ProcessHandle {
   // `invocation` is the random id that the kernel minted. Every capability call of this invoke names it.
-  invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue>;
+  // The driver calls `ended` in the tick in which it takes the result frame or the timeout, before it handles any
+  // later frame, so the kernel closes admission for `invocation` before a `call` frame that follows can reach it.
+  invoke(invocation: string, method: string, args: JsonValue[], ended: () => void): Promise<JsonValue>;
   stop(): Promise<void>;
   readonly exited: Promise<ExitReason>;
 }
@@ -168,7 +170,7 @@ The channel between the kernel and a sandbox carries frames of JSON, one per lin
 
 A frame that is too large, is not JSON, or has an unknown shape is a protocol violation. The kernel stops the process and writes an audit event.
 
-This is the second version of the guest protocol. `invocation` is a string of 1 to 64 characters, and the kernel mints it with `randomUUID` for each `invoke`, so it is unique across processes and restarts. The `id` of a frame keeps its role of matching a `result` to its frame. `invoke` and `call` must carry exactly the keys above, so a `call` without `invocation` fails to parse. The kernel keeps the invocations in flight for each process and binds the actor, the person or the flow that caused the invocation, to each one. A `call` that names an invocation that is not in flight on that process is a protocol violation: the kernel stops the process and audits it. When a `result` or a timeout ends an invocation, the kernel closes admission for that id and waits for the calls that it already accepted. The audit event of each call records the actor of its invocation. A shim that predates this version sends a `call` frame without `invocation` and stops at its first call.
+This is the second version of the guest protocol. `invocation` is a string of 1 to 64 characters, and the kernel mints it with `randomUUID` for each `invoke`, so it is unique across processes and restarts. The `id` of a frame keeps its role of matching a `result` to its frame. `invoke` and `call` must carry exactly the keys above, so a `call` without `invocation` fails to parse. The kernel keeps the invocations in flight for each process and binds the actor, the person or the flow that caused the invocation, to each one. A `call` that names an invocation that is not in flight on that process is a protocol violation: the kernel stops the process and audits it. When a `result` or a timeout ends an invocation, the driver tells the kernel in the same tick, before it handles the next frame, and the kernel closes admission for that id and waits for the calls that it already accepted. The audit event of each call records the actor of its invocation. A shim that predates this version sends a `call` frame without `invocation` and stops at its first call.
 
 The spike ran Cap'n Web on the channel of its container driver and it worked. Its workerd driver did not use Cap'n Web. The design uses a smaller protocol here for three reasons. A guest in any language must be able to speak it. The kernel must bound every frame from a hostile peer. The channel needs none of the features that make Cap'n Web useful, such as passing object references. Cap'n Web stays on the API between the kernel and the browser or the CLI, where both sides are ours.
 
