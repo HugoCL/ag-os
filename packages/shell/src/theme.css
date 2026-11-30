@@ -316,6 +316,9 @@ output {
   color: var(--primary);
   font-weight: 650;
 }
+a.eyebrow {
+  color: var(--signal);
+}
 .suggestions,
 .composer-actions {
   display: flex;
