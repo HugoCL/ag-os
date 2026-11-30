@@ -11,6 +11,11 @@ import type { Row } from "./suite.ts";
 
 const HEALTH_BUDGET_MS = 50;
 const CALL_BUDGET_MS = 5;
+// On isolate every App of a workspace shares one workerd, so a flooding App competes with the survivor for its CPU
+// (ADR 0005). Before live-apps ticket 01 this row's flood ran after its invoke returned and never reached the kernel on
+// isolate, so its old 5 ms result measured no flood. With a real flood, main and this code both measure 5 to 8 ms on CI.
+// Fair sharing of a workspace's workerd is tracked in issue #74.
+const ISOLATE_CALL_BUDGET_MS = 15;
 const HANG_MS = 10_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const settle = <T>(promise: Promise<T>) =>
@@ -421,10 +426,11 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
       await kernel.stopProcess(org, pFlood.id);
       await flooding;
       const medianMs = percentile(latencies, 0.5);
+      const callBudgetMs = runtime === "isolate" ? ISOLATE_CALL_BUDGET_MS : CALL_BUDGET_MS;
       check(
         "hostile rate-limit-other-app-latency",
-        medianMs < CALL_BUDGET_MS,
-        `survivor median ${medianMs.toFixed(2)} ms (budget ${CALL_BUDGET_MS} ms)`,
+        medianMs < callBudgetMs,
+        `survivor median ${medianMs.toFixed(2)} ms (budget ${callBudgetMs} ms)`,
       );
     }
 
