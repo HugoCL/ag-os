@@ -8,6 +8,7 @@ import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } fr
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
+import { isPlainClick } from "./plain-click.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
@@ -717,6 +718,7 @@ function Shell() {
               href="/shell/agents"
               aria-current={agentsView ? "page" : undefined}
               onClick={(event) => {
+                if (!isPlainClick(event)) return;
                 event.preventDefault();
                 navigateTo(null, "agents");
               }}
