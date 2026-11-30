@@ -396,13 +396,27 @@ export class WorkspaceChannel {
       return;
     }
     if (frame.type === "call") {
-      void this.#answerCall(frame.id, frame.processId as ProcessId, frame.binding, frame.method, frame.args);
+      void this.#answerCall(
+        frame.id,
+        frame.processId as ProcessId,
+        frame.invocation,
+        frame.binding,
+        frame.method,
+        frame.args,
+      );
       return;
     }
     void this.kill("protocol_violation");
   }
 
-  async #answerCall(id: number, processId: ProcessId, binding: string, method: string, args: JsonValue[]) {
+  async #answerCall(
+    id: number,
+    processId: ProcessId,
+    invocation: string,
+    binding: string,
+    method: string,
+    args: JsonValue[],
+  ) {
     if (!this.#alive) return;
     // Accept calls ONLY for a process started on this channel. Calls naming another workspace or a container process
     // are not in this.#processes and are refused immediately.
@@ -412,7 +426,7 @@ export class WorkspaceChannel {
       result = { status: "error", code: "unknown_process", message: "Proceso no disponible." };
     } else {
       try {
-        result = await kernel.call(binding, method, args);
+        result = await kernel.call(invocation, binding, method, args);
       } catch {
         result = { status: "error", code: "internal", message: "Error interno del kernel." };
       }
@@ -469,7 +483,13 @@ export class WorkspaceChannel {
     });
   }
 
-  invoke(processId: ProcessId, method: string, args: JsonValue[], invokeMs: number): Promise<CallResult> {
+  invoke(
+    processId: ProcessId,
+    invocation: string,
+    method: string,
+    args: JsonValue[],
+    invokeMs: number,
+  ): Promise<CallResult> {
     if (!this.#alive) return Promise.reject(NOT_RUNNING());
     return new Promise((resolve, reject) => {
       const id = this.#nextId++;
@@ -489,7 +509,7 @@ export class WorkspaceChannel {
         },
       });
       try {
-        this.#writeRaw({ type: "invoke", id, processId, method, args }, true);
+        this.#writeRaw({ type: "invoke", id, processId, invocation, method, args }, true);
       } catch {
         this.#invokes.delete(id);
         clearTimeout(timer);
@@ -685,7 +705,7 @@ class WorkspaceBox {
     const box = this;
     return {
       exited,
-      async invoke(method: string, args: JsonValue[]): Promise<JsonValue> {
+      async invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue> {
         if (!entry.alive) throw NOT_RUNNING();
         let channel: WorkspaceChannel;
         try {
@@ -696,7 +716,7 @@ class WorkspaceBox {
         }
         let result: CallResult;
         try {
-          result = await channel.invoke(spec.processId, method, args, spec.limits.invokeMs);
+          result = await channel.invoke(spec.processId, invocation, method, args, spec.limits.invokeMs);
         } catch (error) {
           if (error instanceof GuestError && error.code === "timeout") {
             // workerd cannot cancel a single dynamic worker; restart the workspace container to end a busy loop.

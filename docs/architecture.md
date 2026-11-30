@@ -160,17 +160,19 @@ The channel between the kernel and a sandbox carries frames of JSON, one per lin
 |---|---|---|
 | kernel to guest | `hello` | The entry file and the binding names. |
 | guest to kernel | `ready` | The app is loaded. |
-| kernel to guest | `invoke` | Call a method of the app. |
-| guest to kernel | `call` | Use a capability. |
+| kernel to guest | `invoke` | Call a method of the app. It carries `invocation`, the id that the kernel minted for this call. |
+| guest to kernel | `call` | Use a capability. It carries the `invocation` of the `invoke` that caused it. |
 | both | `result` | The answer to an `invoke` or a `call`. The answer to a `call` has the three forms of `CallResult`. |
 
 A frame that is too large, is not JSON, or has an unknown shape is a protocol violation. The kernel stops the process and writes an audit event.
+
+This is the second version of the guest protocol. `invocation` is a string of 1 to 64 characters, and the kernel mints it with `randomUUID` for each `invoke`, so it is unique across processes and restarts. The `id` of a frame keeps its role of matching a `result` to its frame. `invoke` and `call` must carry exactly the keys above, so a `call` without `invocation` fails to parse. The kernel keeps the invocations in flight for each process and binds the actor, the person or the flow that caused the invocation, to each one. A `call` that names an invocation that is not in flight on that process is a protocol violation: the kernel stops the process and audits it. When a `result` or a timeout ends an invocation, the kernel closes admission for that id and waits for the calls that it already accepted. The audit event of each call records the actor of its invocation. A shim that predates this version sends a `call` frame without `invocation` and stops at its first call.
 
 The spike ran Cap'n Web on the channel of its container driver and it worked. Its workerd driver did not use Cap'n Web. The design uses a smaller protocol here for three reasons. A guest in any language must be able to speak it. The kernel must bound every frame from a hostile peer. The channel needs none of the features that make Cap'n Web useful, such as passing object references. Cap'n Web stays on the API between the kernel and the browser or the CLI, where both sides are ours.
 
 ## The app contract
 
-An app in JavaScript or TypeScript is a bundle whose entry file has a default export that is a class. The guest shim builds one instance with `new App(env)`. `env` has one property per binding, and its keys are exactly the binding names. `env[name][method](...args)` returns a promise. The promise resolves with the value when the call is done, resolves with `{ pending: actionId }` when the write waits for a person, and rejects with an error that carries the code. The kernel invokes a method of the instance by name with JSON arguments and gets a JSON value back. The guest app in `spikes/runtime/harness/app` follows this contract.
+An app in JavaScript or TypeScript is a bundle whose entry file has a default export that is a class. The guest shim builds one instance with `new App(env)`. `env` has one property per binding, and its keys are exactly the binding names. `env[name][method](...args)` returns a promise. The promise resolves with the value when the call is done, resolves with `{ pending: actionId }` when the write waits for a person, and rejects with an error that carries the code. The shim keeps the invocation id of each `invoke` in an `AsyncLocalStorage` and stamps it on every `call` that the method makes, so App code never needs to name it. The wrapper of the isolate driver does the same with the `AsyncLocalStorage` of `nodejs_compat`. A call that App code makes outside an invocation, such as from a timer after the method returned, rejects with the code `no_invocation` and never leaves the guest. The App keeps running. The kernel invokes a method of the instance by name with JSON arguments and gets a JSON value back. The guest app in `spikes/runtime/harness/app` follows this contract.
 
 An app in another language speaks the guest protocol directly. That is not built or tested yet.
 

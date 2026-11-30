@@ -5,8 +5,14 @@ import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { createInterface } from "node:readline";
 
-const SUPERVISOR_SOCK = "/tmp/s.sock";
-const KERNEL_SOCK = "/tmp/k.sock";
+// The container sets none of these. A test points them at a directory of its own.
+const SUPERVISOR_SOCK = process.env.AGOS_SUPERVISOR_SOCK ?? "/tmp/s.sock";
+const KERNEL_SOCK = process.env.AGOS_KERNEL_SOCK ?? "/tmp/k.sock";
+const BOUNDARY_DIR = process.env.AGOS_BOUNDARY_DIR ?? "/boundary";
+// A call that arrives after the relay answered its invocation is the call of a benign App, such as an un-awaited put.
+// The relay keeps the most recent ids that it answered and refuses their calls, so the kernel never sees them.
+const MAX_ANSWERED = 4096;
+const answered = new Set();
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const pendingCalls = new Map();
@@ -78,10 +84,21 @@ function startKernelSocket() {
         }
         if (req.method === "POST" && url === "/call") {
           try {
-            const { processId, binding, method, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const { processId, invocation, binding, method, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (answered.has(invocation)) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  status: "error",
+                  code: "no_invocation",
+                  message: "La llamada no pertenece a una invocación en curso.",
+                }),
+              );
+              return;
+            }
             const id = nextCallId++;
             pendingCalls.set(id, res);
-            send({ type: "call", id, processId, binding, method, args });
+            send({ type: "call", id, processId, invocation, binding, method, args });
           } catch {
             res.writeHead(400, { "content-type": "application/json" });
             res.end(JSON.stringify({ status: "error", code: "bad_request", message: "Solicitud no válida." }));
@@ -99,9 +116,9 @@ function startKernelSocket() {
 async function handleInit(message) {
   supervisorToken = message.supervisorToken;
   kernelToken = message.kernelToken;
-  const configPath = message.control ? "/boundary/config-control.capnp" : "/boundary/config.capnp";
+  const configPath = `${BOUNDARY_DIR}/${message.control ? "config-control.capnp" : "config.capnp"}`;
   await startKernelSocket();
-  const workerd = spawn("/boundary/workerd", ["serve", "--experimental", configPath], {
+  const workerd = spawn(`${BOUNDARY_DIR}/workerd`, ["serve", "--experimental", configPath], {
     env: {
       AGOS_SUPERVISOR_TOKEN: supervisorToken,
       AGOS_KERNEL_TOKEN: kernelToken,
@@ -187,12 +204,14 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const res = await askSupervisor(
       "POST",
       `/invoke/${encodeURIComponent(message.processId)}`,
-      JSON.stringify({ method: message.method, args: message.args }),
+      JSON.stringify({ invocation: message.invocation, method: message.method, args: message.args }),
     );
     if (res.status === 599) {
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (workerdExited) return;
     }
+    answered.add(message.invocation);
+    if (answered.size > MAX_ANSWERED) answered.delete(answered.values().next().value);
     send({ type: "invoke_result", id: message.id, result: parseResult(res.text) });
   }
 });

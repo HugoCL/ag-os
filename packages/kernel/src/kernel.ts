@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   GuestCalls,
   JsonValue,
@@ -11,7 +12,7 @@ import type {
 import { GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter } from "./limits.ts";
-import type { Store } from "./store.ts";
+import { actorOf, type InvocationActor, type Store } from "./store.ts";
 
 export type KernelOptions = {
   limits?: Partial<ProcessLimits>;
@@ -21,7 +22,22 @@ export type KernelOptions = {
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
 
-type Running = { scope: Scope; info: ProcessInfo; handle: ProcessHandle };
+/** One `invoke` in flight on a process. Its calls are admitted while `open`, and each one is tracked until it settles. */
+type Invocation = { actor: InvocationActor; open: boolean; accepted: Set<Promise<unknown>> };
+
+type Running = {
+  scope: Scope;
+  info: ProcessInfo;
+  handle: ProcessHandle;
+  /** The invocations in flight on this process, by the id that the kernel minted. Another process has its own map. */
+  invocations: Map<string, Invocation>;
+};
+
+const NO_INVOCATION = {
+  status: "error",
+  code: "no_invocation",
+  message: "La llamada no pertenece a una invocación en curso.",
+} as const;
 
 /** Starts, invokes, and stops processes. Drivers carry the calls; every capability call goes to Store.dispatch. */
 export class Kernel {
@@ -60,27 +76,55 @@ export class Kernel {
     const clock = this.#clock ?? (() => performance.now());
     const limiter = new CallLimiter(limits.maxConcurrentCalls, limits.maxCallsPerSecond, clock);
     const lastRefusalAudit = new Map<string, number>();
-    const calls: GuestCalls = {
-      call: async (binding, method, args) => {
-        const slot = limiter.acquire();
-        if (!slot.ok) {
-          const now = clock();
-          const prev = lastRefusalAudit.get(slot.code);
-          if (prev === undefined || now - prev >= 1000) {
-            lastRefusalAudit.set(slot.code, now);
-            this.#store.recordCapabilityRefusal(org, process.id, binding, method, slot.code);
-          }
-          return { status: "error", code: slot.code, message: slot.message };
+    const invocations = new Map<string, Invocation>();
+    let handle: ProcessHandle | undefined;
+    let violated = false;
+    // A call that names no invocation, or one that is not in flight on this process, comes from a peer that neither the
+    // shim nor the relay built. The kernel ends the process with the reason of any other violation.
+    const violate = (binding: string, method: string) => {
+      const running = this.#running.get(process.id);
+      const ended = handle !== undefined && running?.invocations !== invocations;
+      if (ended || violated) return;
+      violated = true;
+      this.#store.recordCapabilityRefusal(org, process.id, binding, method, NO_INVOCATION.code);
+      this.#running.delete(process.id);
+      this.#store.endProcess(scope, process.id, "protocol_violation");
+      void handle?.stop().catch(() => {});
+    };
+    const accept = async (live: Invocation, binding: string, method: string, args: JsonValue[]) => {
+      const slot = limiter.acquire();
+      if (!slot.ok) {
+        const now = clock();
+        const prev = lastRefusalAudit.get(slot.code);
+        if (prev === undefined || now - prev >= 1000) {
+          lastRefusalAudit.set(slot.code, now);
+          this.#store.recordCapabilityRefusal(org, process.id, binding, method, slot.code, live.actor);
         }
+        return { status: "error", code: slot.code, message: slot.message } as const;
+      }
+      try {
+        await Promise.resolve();
+        return await this.#store.dispatch(org, process.id, binding, method, args, live.actor);
+      } finally {
+        slot.release();
+      }
+    };
+    const calls: GuestCalls = {
+      call: async (invocation, binding, method, args) => {
+        const live = typeof invocation === "string" ? invocations.get(invocation) : undefined;
+        if (!live?.open) {
+          violate(binding, method);
+          return NO_INVOCATION;
+        }
+        const work = accept(live, binding, method, args);
+        live.accepted.add(work);
         try {
-          await Promise.resolve();
-          return await this.#store.dispatch(org, process.id, binding, method, args);
+          return await work;
         } finally {
-          slot.release();
+          live.accepted.delete(work);
         }
       },
     };
-    let handle: ProcessHandle;
     try {
       handle = await this.#driver(runtime).spawn(
         { processId: process.id, appId: process.appId, workspaceId, runtime, bundle, bindings, limits },
@@ -91,9 +135,14 @@ export class Kernel {
       this.#store.endProcess(scope, process.id, reason);
       throw new StoreInputError("La app no pudo iniciar.");
     }
-    this.#running.set(process.id, { scope, info: process, handle });
-    void handle.exited.then((reason) => {
-      if (this.#running.get(process.id)?.handle !== handle) return;
+    if (violated) {
+      await handle.stop().catch(() => {});
+      throw new StoreInputError("La app no pudo iniciar.");
+    }
+    const started = handle;
+    this.#running.set(process.id, { scope, info: process, handle: started, invocations });
+    void started.exited.then((reason) => {
+      if (this.#running.get(process.id)?.handle !== started) return;
       this.#running.delete(process.id);
       this.#store.endProcess(scope, process.id, reason);
     });
@@ -110,20 +159,39 @@ export class Kernel {
     throw new StoreInputError("Proceso no disponible.");
   }
 
-  async invoke(scope: Scope, processId: unknown, method: unknown, args: unknown): Promise<JsonValue> {
-    const { handle } = this.#find(scope, processId);
+  /**
+   * Runs one method of an App. The kernel mints the id of the invocation and binds the actor to it. The actor is the
+   * person who holds `scope` unless the caller names another, as a flow step will.
+   */
+  async invoke(
+    scope: Scope,
+    processId: unknown,
+    method: unknown,
+    args: unknown,
+    actor?: InvocationActor,
+  ): Promise<JsonValue> {
+    const running = this.#find(scope, processId);
     const parsed = parseJsonValue(args);
     if (typeof method !== "string" || !parsed.ok || !Array.isArray(parsed.value)) {
       throw new StoreInputError("Argumentos no válidos.");
     }
+    const invocation = randomUUID();
+    const live: Invocation = { actor: actor ?? actorOf(running.scope), open: true, accepted: new Set() };
+    running.invocations.set(invocation, live);
     try {
-      const result = parseJsonValue(await handle.invoke(method, parsed.value));
+      const result = parseJsonValue(await running.handle.invoke(invocation, method, parsed.value));
       if (!result.ok) throw new GuestError("invalid_result", "La app devolvió un valor no válido.");
       return result.value;
     } catch (error) {
       throw new StoreInputError(
         error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.",
       );
+    } finally {
+      // A result or a timeout ends the invocation. A later call that names it is a violation. The calls that the kernel
+      // already accepted settle before the invoke resolves.
+      live.open = false;
+      await Promise.allSettled([...live.accepted]);
+      running.invocations.delete(invocation);
     }
   }
 

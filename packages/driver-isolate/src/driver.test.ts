@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -90,7 +91,7 @@ test("supervisor channel accepts calls only for processes started on that channe
   const callsB: string[] = [];
   const callsContainer: string[] = [];
   const makeKernel = (log: string[], tag: string): GuestCalls => ({
-    call: async (binding, method, args) => {
+    call: async (_invocation, binding, method, args) => {
       log.push(`${binding}.${method}(${JSON.stringify(args)})`);
       return { status: "done", value: tag };
     },
@@ -111,14 +112,14 @@ test("supervisor channel accepts calls only for processes started on that channe
       }
       if (msg.type === "invoke" && msg.method === "probe1") {
         pendingInvokeId = msg.id;
-        process.stdout.write(JSON.stringify({ type: "call", id: 1, processId: ${JSON.stringify(procWsA)}, binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
-        process.stdout.write(JSON.stringify({ type: "call", id: 2, processId: ${JSON.stringify(procWsB)}, binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
-        process.stdout.write(JSON.stringify({ type: "call", id: 3, processId: ${JSON.stringify(procContainerWsA)}, binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "call", id: 1, processId: ${JSON.stringify(procWsA)}, invocation: "inv", binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "call", id: 2, processId: ${JSON.stringify(procWsB)}, invocation: "inv", binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "call", id: 3, processId: ${JSON.stringify(procContainerWsA)}, invocation: "inv", binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
         return;
       }
       if (msg.type === "invoke" && msg.method === "probe2") {
         pendingInvokeId = msg.id;
-        process.stdout.write(JSON.stringify({ type: "call", id: 4, processId: ${JSON.stringify(procWsA)}, binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "call", id: 4, processId: ${JSON.stringify(procWsA)}, invocation: "inv", binding: "NOTES", method: "get", args: ["k"] }) + "\\n");
         return;
       }
       if (msg.type === "call_result") {
@@ -147,7 +148,7 @@ test("supervisor channel accepts calls only for processes started on that channe
     await channelA.start("tok-s-a", "tok-k-a", false);
     await channelB.start("tok-s-b", "tok-k-b", false);
 
-    const first = await channelA.invoke(procWsA, "probe1", [], 5000);
+    const first = await channelA.invoke(procWsA, "inv-1", "probe1", [], 5000);
     assert.equal(first.status, "done");
     const results = first.value as Array<{ id: number; result: CallResult }>;
     const byId = new Map(results.map((r) => [r.id, r.result]));
@@ -163,7 +164,7 @@ test("supervisor channel accepts calls only for processes started on that channe
 
     // After unregistering (stop), a call naming procWsA is also refused.
     channelA.unregisterProcess(procWsA);
-    const second = await channelA.invoke(procWsA2, "probe2", [], 5000);
+    const second = await channelA.invoke(procWsA2, "inv-2", "probe2", [], 5000);
     assert.equal(second.status, "done");
     const afterStop = second.value as { id: number; result: CallResult };
     assert.equal(afterStop.result.status, "error");
@@ -179,7 +180,7 @@ test("stops workspace channel with protocol_violation on oversized frame, invali
   const cases = [
     {
       name: "oversized frame",
-      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write(JSON.stringify({type:"call",id:0,processId:"p1",binding:"NOTES",method:"get",args:["x".repeat(600)]}) + "\\n"); }); setInterval(() => {}, 1000);`,
+      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write(JSON.stringify({type:"call",id:0,processId:"p1",invocation:"inv",binding:"NOTES",method:"get",args:["x".repeat(600)]}) + "\\n"); }); setInterval(() => {}, 1000);`,
     },
     {
       name: "non-JSON frame",
@@ -272,4 +273,141 @@ test("refuses to start an app whose bundle has a file named like the supervisor 
     ),
     (error) => error instanceof GuestError && error.code === "invalid_bundle" && /__agos_entry\.js/.test(error.message),
   );
+});
+
+const RELAY = new URL("./relay.mjs", import.meta.url).pathname;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The real relay and the real WorkspaceChannel, joined by a fake supervisor in place of workerd. The fake plays the
+ * supervisor worker of an App: it answers `invoke` by making `call` requests to the kernel socket of the relay, the way
+ * `Capability.call` does.
+ */
+async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) {
+  const dir = mkdtempSync(join(tmpdir(), "agos-relay-"));
+  mkdirSync(join(dir, "boundary"));
+  const workerd = join(dir, "boundary", "workerd");
+  // The relay starts workerd with no PATH, so the stand-in names node by its path.
+  writeFileSync(workerd, `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`);
+  chmodSync(workerd, 0o755);
+  const supervisorSock = join(dir, "s.sock");
+  const kernelSock = join(dir, "k.sock");
+  const kernelToken = "kernel-token";
+
+  /** One `POST /call` to the kernel socket of the relay. `finish` ends its body, so the test controls when. */
+  const callRequest = (invocation: string, processId: string) => {
+    const body = JSON.stringify({ processId, invocation, binding: "NOTES", method: "put", args: ["k", "v"] });
+    let finish!: () => void;
+    const answer = new Promise<unknown>((resolve) => {
+      const request = http.request(
+        {
+          socketPath: kernelSock,
+          method: "POST",
+          path: "/call",
+          headers: { "x-agos-token": kernelToken, "content-type": "application/json" },
+        },
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.on("end", () => resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
+        },
+      );
+      request.write(body.slice(0, 10));
+      finish = () => request.end(body.slice(10));
+    });
+    return { answer, finish };
+  };
+
+  const lateAnswers: unknown[] = [];
+  const supervisor = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", async () => {
+      const [, action, processId] = (request.url ?? "").split("/");
+      if (action === "ping") return void response.end('{"ok":true}');
+      const { invocation, method } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const reply = (value: unknown) => response.end(JSON.stringify({ status: "done", value }));
+      if (method === "awaited") {
+        const put = callRequest(invocation, processId as string);
+        put.finish();
+        return reply(await put.answer);
+      }
+      if (method === "forged") {
+        const put = callRequest("never-invoked", processId as string);
+        put.finish();
+        return reply(await put.answer);
+      }
+      if (method === "unawaited") {
+        // The body of the request has not ended when the App returns: an un-awaited `put`.
+        const put = callRequest(invocation, processId as string);
+        reply("returned");
+        await sleep(100);
+        put.finish();
+        lateAnswers.push(await put.answer);
+        return;
+      }
+      reply("unknown method");
+    });
+  });
+  await new Promise<void>((resolve) => supervisor.listen(supervisorSock, resolve));
+
+  const child = spawn(process.execPath, [RELAY], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      AGOS_SUPERVISOR_SOCK: supervisorSock,
+      AGOS_KERNEL_SOCK: kernelSock,
+      AGOS_BOUNDARY_DIR: join(dir, "boundary"),
+    },
+  });
+  const channel = new WorkspaceChannel(
+    child,
+    "",
+    { frameBytes: DEFAULT_LIMITS.frameBytes, stderrBytes: 1024 },
+    undefined,
+  );
+  t.after(async () => {
+    await channel.kill("stopped");
+    await new Promise((resolve) => supervisor.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await channel.start("supervisor-token", kernelToken, false);
+  const kernelCalls: string[] = [];
+  const kernel: GuestCalls = {
+    call: async (invocation, binding, method, args) => {
+      kernelCalls.push(`${invocation} ${binding}.${method}(${JSON.stringify(args)})`);
+      return { status: "done", value: "stored" };
+    },
+  };
+  channel.registerProcess("proc-relay" as ProcessId, kernel);
+  return { channel, kernelCalls, lateAnswers, processId: "proc-relay" as ProcessId };
+}
+
+test("the relay carries the invocation id of each call to the kernel (control: an awaited put succeeds)", async (t) => {
+  const { channel, kernelCalls, processId } = await relayFixture(t);
+  const result = await channel.invoke(processId, "inv-awaited", "awaited", [], 5000);
+  assert.deepEqual(result, { status: "done", value: { status: "done", value: "stored" } });
+  assert.deepEqual(kernelCalls, ['inv-awaited NOTES.put(["k","v"])']);
+});
+
+test("the relay answers no_invocation to a put that ends after its invoke_result and never forwards it", async (t) => {
+  const { channel, kernelCalls, lateAnswers, processId } = await relayFixture(t);
+  assert.deepEqual(await channel.invoke(processId, "inv-unawaited", "unawaited", [], 5000), {
+    status: "done",
+    value: "returned",
+  });
+  for (let waited = 0; lateAnswers.length === 0 && waited < 3000; waited += 25) await sleep(25);
+  assert.equal(lateAnswers.length, 1, "the late put got an answer");
+  assert.equal((lateAnswers[0] as { status: string; code: string }).status, "error");
+  assert.equal((lateAnswers[0] as { status: string; code: string }).code, "no_invocation");
+  assert.deepEqual(kernelCalls, [], "the kernel never saw it");
+});
+
+test("the relay forwards a call that names an id it never saw, so the kernel can stop the process", async (t) => {
+  const { channel, kernelCalls, processId } = await relayFixture(t);
+  assert.deepEqual(await channel.invoke(processId, "inv-live", "forged", [], 5000), {
+    status: "done",
+    value: { status: "done", value: "stored" },
+  });
+  assert.deepEqual(kernelCalls, ['never-invoked NOTES.put(["k","v"])']);
 });

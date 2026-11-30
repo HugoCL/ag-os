@@ -7,11 +7,23 @@ export type SupervisorFrame =
   | { type: "pong"; id: number; ok: boolean }
   | { type: "load_result"; id: number; result: CallResult }
   | { type: "invoke_result"; id: number; result: CallResult }
-  | { type: "call"; id: number; processId: string; binding: string; method: string; args: JsonValue[] };
+  | {
+      type: "call";
+      id: number;
+      processId: string;
+      invocation: string;
+      binding: string;
+      method: string;
+      args: JsonValue[];
+    };
 
 const isId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const isName = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 256;
+
+/** The id that the kernel minted for an invocation, as the guest protocol bounds it. */
+const isInvocation = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 64;
 
 function hasExactly(value: Record<string, unknown>, keys: string[]): boolean {
   const own = Object.keys(value);
@@ -66,9 +78,10 @@ export function decodeSupervisorFrame(line: string, maxBytes = MAX_FRAME_BYTES):
         return hasExactly(frame, ["type", "id", "result"]) && isId(frame.id) && callResult(frame.result) !== undefined;
       case "call":
         return (
-          hasExactly(frame, ["type", "id", "processId", "binding", "method", "args"]) &&
+          hasExactly(frame, ["type", "id", "processId", "invocation", "binding", "method", "args"]) &&
           isId(frame.id) &&
           isName(frame.processId) &&
+          isInvocation(frame.invocation) &&
           isName(frame.binding) &&
           isName(frame.method) &&
           Array.isArray(frame.args)

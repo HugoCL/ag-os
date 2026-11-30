@@ -55,7 +55,8 @@ test("only the unsandboxed control can use the internal conformance network", ()
   assert.doesNotMatch(control, /host-gateway/);
 });
 
-const call = (id: number) => JSON.stringify({ type: "call", id, binding: "NOTES", method: "get", args: ["k"] });
+const call = (id: number, invocation = "inv-1") =>
+  JSON.stringify({ type: "call", id, invocation, binding: "NOTES", method: "get", args: ["k"] });
 
 /** A ContainerProcess over a node child that plays the guest with `script`, with a kernel that counts calls. */
 function guest(
@@ -69,8 +70,8 @@ function guest(
   const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
   const calls: string[] = [];
   const kernel = {
-    call: async (binding: string, method: string) => {
-      calls.push(`${binding}.${method}`);
+    call: async (invocation: string, binding: string, method: string) => {
+      calls.push(`${invocation} ${binding}.${method}`);
       return options.value ?? { status: "done", value: null };
     },
   };
@@ -94,7 +95,7 @@ test("a guest may use its bindings while it starts, before ready", async () => {
       else if (step === 2) process.stdout.write('{"type":"ready"}\\n');
     });`);
   await handle.start("main.js", ["NOTES"]);
-  assert.deepEqual(calls, ["NOTES.get"]);
+  assert.deepEqual(calls, ["inv-1 NOTES.get"]);
   await handle.stop();
 });
 
@@ -127,7 +128,7 @@ test("stops with protocol_violation on oversized frame, invalid JSON, unknown sh
   const cases = [
     {
       name: "oversized frame",
-      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write(JSON.stringify({type:"call",id:0,binding:"NOTES",method:"get",args:["x".repeat(600)]}) + "\\n"); }); setInterval(() => {}, 1000);`,
+      script: `process.stdin.once("data", () => { process.stdout.write('{"type":"ready"}\\n'); process.stdout.write(JSON.stringify({type:"call",id:0,invocation:"inv-1",binding:"NOTES",method:"get",args:["x".repeat(600)]}) + "\\n"); }); setInterval(() => {}, 1000);`,
     },
     {
       name: "non-JSON frame",
@@ -182,7 +183,7 @@ test("rejects invoke with timeout and exits with timeout when guest never answer
     { limits: { invokeMs: 120 } },
   );
   await handle.start("main.js", []);
-  await assert.rejects(handle.invoke("hang", []), { code: "timeout" });
+  await assert.rejects(handle.invoke("inv-hang", "hang", []), { code: "timeout" });
   assert.equal(await handle.exited, "timeout");
 });
 
@@ -192,4 +193,37 @@ test("records oom exit reason when child exits with code 137", async () => {
   );
   await handle.start("main.js", []);
   assert.equal(await handle.exited, "oom");
+});
+
+test("the invoke frame carries the id of the kernel and the call frame brings it back", async () => {
+  const { handle, calls } = guest(`
+    process.stdin.on("data", (chunk) => {
+      for (const line of chunk.toString().split("\\n").filter(Boolean)) {
+        const frame = JSON.parse(line);
+        if (frame.type === "hello") process.stdout.write('{"type":"ready"}\\n');
+        if (frame.type === "invoke") {
+          const request = { type: "call", id: 7, invocation: frame.invocation, binding: "NOTES", method: "get", args: ["k"] };
+          process.stdout.write(JSON.stringify(request) + "\\n");
+          globalThis.invoke = frame;
+        }
+        if (frame.type === "result" && frame.id === 7) {
+          const result = { status: "done", value: globalThis.invoke.invocation };
+          process.stdout.write(JSON.stringify({ type: "result", id: globalThis.invoke.id, result }) + "\\n");
+        }
+      }
+    });`);
+  await handle.start("main.js", ["NOTES"]);
+  assert.equal(await handle.invoke("7f9c1c0e-0001", "get", []), "7f9c1c0e-0001");
+  assert.deepEqual(calls, ["7f9c1c0e-0001 NOTES.get"]);
+  await handle.stop();
+});
+
+test("a call frame without an invocation id is a protocol violation that reaches no resource", async () => {
+  const { invocation: _, ...bare } = JSON.parse(call(0));
+  const { handle, calls } = guest(`
+    process.stdin.once("data", () => process.stdout.write('{"type":"ready"}\\n' + ${JSON.stringify(JSON.stringify(bare))} + "\\n"));
+    setInterval(() => {}, 1000);`);
+  await handle.start("main.js", ["NOTES"]).catch(() => {});
+  assert.equal(await handle.exited, "protocol_violation");
+  assert.deepEqual(calls, []);
 });

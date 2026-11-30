@@ -245,7 +245,14 @@ test("proposed KV arguments fit in the CLI action list", async (t) => {
   let boundary: JsonValue = 0;
   for (let i = 0; i < MAX_JSON_DEPTH - 3; i++) boundary = [boundary];
   const put = (value: JsonValue) => {
-    const frame = frameFrom({ type: "call", id: 1, binding: "WRITE", method: "put", args: ["key", value] });
+    const frame = frameFrom({
+      type: "call",
+      id: 1,
+      invocation: "inv",
+      binding: "WRITE",
+      method: "put",
+      args: ["key", value],
+    });
     assert.equal(frame.type, "call");
     return store.dispatch(org, guest.id, frame.binding, frame.method, frame.args);
   };

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -30,21 +31,24 @@ const driver: RuntimeDriver = {
   async spawn(_spec, calls) {
     runs.spawned++;
     const { promise, resolve } = Promise.withResolvers<"stopped">();
+    // Like the guest shim, the fake guest calls under the invocation that it is running.
+    const current = new AsyncLocalStorage<string>();
     const kv = async (method: string, args: JsonValue[]) => {
-      const result = await calls.call("NOTES", method, args);
+      const result = await calls.call(current.getStore() as string, "NOTES", method, args);
       if (result.status !== "done") throw new Error("kv");
       return result.value;
     };
     return {
       exited: promise,
-      async invoke(method, args) {
-        runs.invoked++;
-        if (method === "view") return { title: "Lista", items: [] };
-        const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
-        if (method === "list") return notes;
-        await kv("put", ["notes", [...notes, args[0] as JsonValue]]);
-        return [...notes, args[0] as JsonValue];
-      },
+      invoke: (invocation, method, args) =>
+        current.run(invocation, async () => {
+          runs.invoked++;
+          if (method === "view") return { title: "Lista", items: [] };
+          const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
+          if (method === "list") return notes;
+          await kv("put", ["notes", [...notes, args[0] as JsonValue]]);
+          return [...notes, args[0] as JsonValue];
+        }),
       stop: async () => resolve("stopped"),
     };
   },

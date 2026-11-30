@@ -4,8 +4,11 @@ import type { JsonValue } from "./json.ts";
 import type { Runtime } from "./store-api.ts";
 
 export interface GuestCalls {
-  /** Bound by the kernel to one process. The driver cannot pass a process id. */
-  call(binding: string, method: string, args: JsonValue[]): Promise<CallResult>;
+  /**
+   * Bound by the kernel to one process. The driver cannot pass a process id. `invocation` is the id that the kernel
+   * minted for the `invoke` that caused the call. The kernel stops the process when it is not in flight.
+   */
+  call(invocation: string, binding: string, method: string, args: JsonValue[]): Promise<CallResult>;
 }
 
 export type ProcessLimits = {
@@ -61,7 +64,8 @@ export type ProcessSpec = {
 export type ExitReason = "stopped" | "exited" | "oom" | "timeout" | "protocol_violation";
 
 export interface ProcessHandle {
-  invoke(method: string, args: JsonValue[]): Promise<JsonValue>;
+  /** `invocation` is the random id that the kernel minted. Every capability call of this invoke names it. */
+  invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue>;
   stop(): Promise<void>;
   readonly exited: Promise<ExitReason>;
 }
