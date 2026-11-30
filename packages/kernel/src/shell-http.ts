@@ -12,7 +12,7 @@ import type { appRunner } from "./server.ts";
 import { parseSourceSelection } from "./source-rows.ts";
 import type { Store } from "./store.ts";
 
-const assets = new URL("../../shell/dist/", import.meta.url);
+const builtShell = new URL("../../shell/dist/", import.meta.url);
 const media = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2" };
 const maxBytes = 16_384;
 const maxPromptLength = 2_000;
@@ -122,6 +122,7 @@ export function createShell(
   sources: ReturnType<typeof createChatSources>,
   canSendSourceHistory: boolean,
   appDraftEnabled = false,
+  assets = builtShell,
 ) {
   const active = new Map<string, { session: string; controller: AbortController }>();
 

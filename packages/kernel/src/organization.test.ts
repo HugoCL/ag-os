@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { modelConfig } from "@ag-os/agent";
 import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
@@ -67,7 +68,14 @@ const driver: RuntimeDriver = {
   async shutdown() {},
 };
 
-async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?: string, modelEndpoint?: string) {
+async function kernel(
+  t: TestContext,
+  issuer: string,
+  ttl = 3600,
+  publicOrigin?: string,
+  modelEndpoint?: string,
+  shellAssets?: URL,
+) {
   const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
   const probe = createServer().listen(0, "127.0.0.1");
   await once(probe, "listening");
@@ -116,6 +124,7 @@ async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?:
         identity: identityConfig(env),
         model: endpoint ? modelConfig({ ...env, AGOS_MODEL_ENDPOINT: endpoint }) : undefined,
         allowExternalSourceModel,
+        shellAssets,
         storeOptions: { bounds: policyBounds(env) },
         drivers: { container: () => driver },
       })
@@ -463,21 +472,23 @@ test("sourced chat history cannot reach an external model without opt-in, even w
   assert.match(JSON.stringify(model.calls[2]), /Private source text/);
 });
 
-test("the Shell serves its bundled fonts from its own origin", async (t) => {
+test("the Shell serves its bundled fonts from its own origin", {
+  skip: live && "needs an in-process kernel",
+}, async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);
-  const app = await kernel(t, issuer.issuer);
-  const built = new URL("../../shell/dist/assets/", import.meta.url);
-  const fonts = readdirSync(built).filter((name) => name.endsWith(".woff2"));
-  assert.equal(fonts.length, 2, "Build the Shell before this test.");
-  for (const name of fonts) {
-    const response = await app.request(`/shell/assets/${name}`);
-    assert.equal(response.status, 200, name);
-    assert.equal(response.headers.get("content-type"), "font/woff2");
-    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
-    assert.match(response.headers.get("content-security-policy") ?? "", /^default-src 'self';/);
-    assert.deepEqual(Buffer.from(await response.arrayBuffer()), readFileSync(new URL(name, built)));
-  }
+  const dist = mkdtempSync(join(tmpdir(), "agos-shell-dist-"));
+  t.after(() => rmSync(dist, { recursive: true, force: true }));
+  mkdirSync(join(dist, "assets"));
+  const font = Buffer.from("wOF2 test font");
+  writeFileSync(join(dist, "assets", "Sans-a1B2.woff2"), font);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, undefined, pathToFileURL(`${dist}/`));
+  const response = await app.request("/shell/assets/Sans-a1B2.woff2");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "font/woff2");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.match(response.headers.get("content-security-policy") ?? "", /^default-src 'self';/);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), font);
   assert.equal((await app.request("/shell/assets/missing.woff")).status, 404);
 });
 
