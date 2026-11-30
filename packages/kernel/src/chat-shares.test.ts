@@ -97,7 +97,7 @@ function fixture(t: TestContext) {
       )
       .all()
       .map((row) => ({ ...row }));
-  return { store, db, org, owner, reader, stranger, grantTo, chat, share, audit };
+  return { store, db, org, policyFile, owner, reader, stranger, grantTo, chat, share, audit };
 }
 
 test("a sourced snapshot is issued to and read by a teammate who can read its sources, and no one else", (t) => {
@@ -154,6 +154,79 @@ test("a source-free snapshot lists no sources and opens with no policy grant", (
   const issued = share(chatId, reader);
   assert.ok("id" in issued);
   assert.equal(store.chatShares.grants.read(reader.user, issued.id).status, "ready");
+});
+
+test("a snapshot needs every source it was issued with, and only those", (t) => {
+  const { store, org, policyFile, owner, reader } = fixture(t);
+  const sources = ["north", "south", "east"].map((id) => ({
+    ...north,
+    id,
+    label: id,
+    endpoint: `https://${id}.example/mcp`,
+  }));
+  const grant = (ids: string[]) =>
+    writeFileSync(
+      policyFile,
+      JSON.stringify(
+        sources.map((source) => ({
+          ...source,
+          grants: ids.includes(source.id)
+            ? [owner, reader].map(({ user, workspace }) => ({ orgId: org, workspaceId: workspace.id, userId: user.id }))
+            : [{ orgId: org, workspaceId: owner.workspace.id, userId: owner.user.id }],
+        })),
+      ),
+    );
+  const created = store.chats.createChat(owner.user, { workspaceId: owner.workspace.id });
+  assert.ok(created);
+  const read = (request: string, ids: string[]) => {
+    const started = store.chats.beginTurn(owner.user, created.id, request, "¿Cuántas cajas?", ids);
+    assert.equal(started.status, "started");
+    for (const id of ids) {
+      const source = sources.find((candidate) => candidate.id === id);
+      assert.ok(source);
+      assert.ok(
+        store.chats.recordSource(owner.user, created.id, started.turn.id, {
+          sourceId: id,
+          sourceKey: key({ ...source, grants: [] }),
+          credentialRef: ref,
+          label: id,
+          excerpt: "18 cajas",
+          rows: ["18 cajas"],
+        }),
+      );
+    }
+    assert.ok(store.chats.finishTurn(org, created.id, started.turn.id, "completed", "Hay 18 cajas."));
+  };
+
+  grant(["north", "south"]);
+  read("first", ["north", "south"]);
+  const preview = store.chatShares.preview(owner.user, created.id);
+  assert.ok(preview.status === "ready");
+  assert.deepEqual(preview.sources, ["north", "south"]);
+  const issued = store.chatShares.issue(owner.user, created.id, reader.user.email, preview.version);
+  assert.ok("id" in issued);
+
+  grant(["north"]);
+  assert.deepEqual(
+    store.chatShares.grants.read(reader.user, issued.id),
+    { status: "denied" },
+    "the second source counts",
+  );
+  grant(["north", "south"]);
+  assert.equal(store.chatShares.grants.read(reader.user, issued.id).status, "ready", "control: both sources held");
+
+  read("second", ["east"]);
+  assert.equal(
+    store.chatShares.grants.read(reader.user, issued.id).status,
+    "ready",
+    "a source the chat read after issue does not reach the snapshot",
+  );
+  const later = store.chatShares.preview(owner.user, created.id);
+  assert.ok(later.status === "ready");
+  assert.deepEqual(later.sources, ["north", "south", "east"]);
+  assert.deepEqual(store.chatShares.issue(owner.user, created.id, reader.user.email, later.version), {
+    status: "recipient_cannot_read",
+  });
 });
 
 test("malformed stored requirements deny the recipient and audit an opaque reference", (t) => {
