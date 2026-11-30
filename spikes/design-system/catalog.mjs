@@ -245,6 +245,7 @@ export const components = [
     `The scrolling transcript of a Chat. Wrap your \`Message\`s in it; it sticks to the bottom while a reply streams and shows "Ir al final" once the person scrolls up.
 
 - Give it a bounded height (it is \`flex: 1\` inside a column). One \`Conversation\` per chat view.
+- In the Shell the page scrolls instead, so the composer can stay sticky: there \`Conversation\` is the transcript only, takes a \`ref\`, and the Shell follows the stream on the document. "Ir al final" is not built there yet.
 - For a chat with no turns yet, render \`ConversationEmptyState\` instead.
 - Turns are spaced \`space-6\` apart; do not add dividers between them.`,
     `const msgs = [
@@ -270,7 +271,8 @@ render(<div style={{display:"flex",flexDirection:"column",height:420,width:"100%
 
 - The question is set in two tones. The lead-in is \`muted-foreground\`; wrap the word that matters in \`<em>\` and it turns ink. This replaces bold and italic as the display emphasis: one \`<em>\` per title, at its end.
 - It is the only place \`text-display\` appears. Keep the question to one line on a desktop.
-- When the chat starts an app, change the question, not the layout: "¿Qué app quieres <em>crear?</em>".`,
+- When the chat starts an app, change the question, not the layout: "¿Qué app quieres <em>crear?</em>".
+- In the Shell the bar's \`h1\` already names the chat, so the question is an \`h2\`. \`titleId\` gives it an id and makes it a focus target.`,
     `render(<A.ConversationEmptyState description="Escribe una pregunta o empieza con una idea.">
   <A.Suggestions items={["Ayúdame a organizar mis ideas","Crea una app de lista para la mudanza","Explícame algo nuevo"]} />
 </A.ConversationEmptyState>);`,
@@ -309,7 +311,8 @@ render(<div style={{display:"flex",flexDirection:"column",height:420,width:"100%
 - It is the one element that always floats: \`radius-xl\`, \`shadow-float\`, and an edge that turns ink while you type.
 - Send is a round ink button with an arrow. While \`status\` is \`submitted\` or \`streaming\` it becomes a square and calls \`onStop\`. With no text it is \`aria-disabled\`, not disabled, so it stays reachable. Both carry Spanish labels.
 - Enter sends, Shift+Enter breaks the line, and IME composition is respected.
-- \`notice\` is the live line for "Respuesta detenida." and similar. Keep it to one short sentence.`,
+- \`notice\` is the live line for "Respuesta detenida." and similar. Keep it to one short sentence.
+- The Shell also passes \`onRetry\` (Reintentar beside the notice; focus moves to the button that now says Detener) and \`disabled\` (sending is off, as for a disabled agent). Send and Detener are the same button, so focus never moves when it changes.`,
     `function Demo(){ const [s,setS]=React.useState("ready"); const [m,setM]=React.useState("default");
   return <>
     <A.PromptInput status={s} onSubmit={()=>setS("streaming")} onStop={()=>setS("ready")} models={[{value:"default",label:"Modelo del workspace"},{value:"fast",label:"Rápido"}]} model={m} onModelChange={setM}

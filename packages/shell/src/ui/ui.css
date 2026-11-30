@@ -1094,9 +1094,399 @@
   }
 }
 
+/* ---------- Loader, Shimmer ---------- */
+.ag-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.ag-loader {
+  display: inline-flex;
+  color: var(--muted-foreground);
+}
+.ag-loading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--muted-foreground);
+  font: 400 0.875rem / 1.5 var(--font-sans);
+}
+.ag-shimmer {
+  background:
+    linear-gradient(90deg, var(--muted-foreground) 35%, var(--foreground) 50%, var(--muted-foreground) 65%) 0 0 / 200%
+    100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ag-shimmer 2s linear infinite;
+}
+
+/* ---------- CodeBlock: ink in every theme ---------- */
+.ag-code {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--code);
+  color: var(--code-foreground);
+}
+.ag-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0.375rem 0.375rem 0 var(--space-4);
+}
+.ag-code-name {
+  overflow: hidden;
+  color: var(--code-muted);
+  font: 500 0.6875rem / 1.5 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-code-bar .ag-btn {
+  color: var(--code-muted);
+}
+.ag-code-bar .ag-btn:hover {
+  background: none;
+  color: var(--code-foreground);
+}
+.ag-code-bar .ag-btn:focus-visible {
+  outline-color: var(--code-foreground);
+}
+.ag-code pre {
+  margin: 0;
+  padding: var(--space-2) var(--space-4) var(--space-4);
+  overflow: auto;
+  font: 400 0.8125rem / 1.6 var(--font-mono);
+  tab-size: 2;
+}
+.ag-code pre:focus-visible {
+  outline: 2px solid var(--code-foreground);
+  outline-offset: -2px;
+}
+.ag-code code {
+  font: inherit;
+}
+
+/* ---------- Response: what the model writes, at reading size ---------- */
+.ag-response {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  font: 400 1rem / 1.6 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+.ag-response > * {
+  margin: 0;
+}
+.ag-response h3,
+.ag-response h4,
+.ag-response h5,
+.ag-response h6 {
+  margin-top: var(--space-2);
+  font: 600 1.25rem / 1.25 var(--font-heading);
+  letter-spacing: -0.02em;
+}
+.ag-response h4,
+.ag-response h5,
+.ag-response h6 {
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+}
+.ag-response ul,
+.ag-response ol {
+  display: grid;
+  gap: 0.375rem;
+  padding-inline-start: 1.375rem;
+}
+.ag-response li > :is(ul, ol) {
+  margin-top: 0.375rem;
+}
+.ag-response li::marker {
+  color: var(--muted-foreground);
+}
+.ag-response a {
+  color: var(--signal);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+}
+.ag-response blockquote {
+  padding-inline-start: var(--space-4);
+  border-inline-start: 1px solid var(--foreground);
+  color: var(--muted-foreground);
+}
+.ag-response p {
+  white-space: pre-wrap;
+}
+.ag-response strong {
+  font-weight: 600;
+}
+.ag-inline-code {
+  padding: 0.1em 0.35em;
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+  font: 400 0.84em / 1.4 var(--font-mono);
+}
+.ag-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.ag-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 0.8125rem / 1.5 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.ag-table th,
+.ag-table td {
+  padding: 0.5rem var(--space-4) 0.5rem 0;
+  text-align: start;
+  vertical-align: top;
+}
+.ag-table thead th {
+  padding-top: 0;
+  border-bottom: 1px solid var(--foreground);
+  color: var(--muted-foreground);
+  font: 500 0.65625rem / 1.5 var(--font-mono);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+.ag-table tbody tr + tr {
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- Suggestions: ruled rows, not pills ---------- */
+.ag-suggestions {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  max-width: 30rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ag-suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 0.6875rem 0.125rem;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: none;
+  color: var(--foreground);
+  font: 400 0.875rem / 1.45 var(--font-sans);
+  text-align: start;
+  cursor: pointer;
+}
+.ag-suggestion:last-child {
+  border-bottom: 1px solid var(--border);
+}
+.ag-suggestion:hover {
+  background: none;
+}
+.ag-suggestion > .ag-icon {
+  color: var(--muted-foreground);
+  transition:
+    translate 0.15s,
+    color 0.15s;
+}
+.ag-suggestion:hover > .ag-icon {
+  color: var(--signal);
+  translate: 0.125rem -0.125rem;
+}
+
+/* ---------- Conversation, Message ---------- */
+.ag-conversation {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+}
+.ag-transcript {
+  display: grid;
+  gap: var(--space-6);
+}
+/* The empty chat's question sits in the middle of the column, above the composer. */
+.ag-empty {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: start;
+  gap: var(--space-3);
+  width: 100%;
+  padding-block: var(--space-6);
+}
+.ag-empty-title {
+  margin: 0;
+  color: var(--muted-foreground);
+  font: 500 clamp(2rem, 8vw, 3rem) / 1.04 var(--font-heading);
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+.ag-empty-title em {
+  color: var(--foreground);
+  font-style: normal;
+}
+.ag-empty-title:focus-visible {
+  outline-offset: 0.25rem;
+}
+.ag-empty > .ag-muted {
+  max-width: 34rem;
+  margin: 0;
+  font-size: 0.9375rem;
+}
+.ag-empty > .ag-suggestions {
+  margin-top: var(--space-3);
+}
+.ag-message {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ag-message-user {
+  justify-self: end;
+  max-width: min(85%, 60ch);
+  padding: 0.625rem 0.875rem;
+  border-radius: var(--radius-xl) var(--radius-xl) var(--radius-sm) var(--radius-xl);
+  background: var(--secondary);
+}
+.ag-message-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ag-message-user > .ag-message-header {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.ag-message-avatar {
+  display: contents;
+}
+.ag-message-content {
+  min-width: 0;
+  font: 400 1rem / 1.6 var(--font-sans);
+}
+.ag-plain {
+  white-space: pre-wrap;
+}
+.ag-actions {
+  display: flex;
+  gap: 0.125rem;
+  min-width: 0;
+  margin: 0 0 0 -0.375rem;
+  padding: 0;
+  border: 0;
+}
+.ag-action {
+  width: 1.75rem;
+  min-height: 1.75rem;
+  border-radius: var(--radius-sm);
+}
+.ag-action[aria-pressed="true"] {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
+/* ---------- PromptInput: the one thing that always floats ---------- */
+/* Sticky, because the page scrolls: it stays at the foot of the chat column. */
+.ag-prompt {
+  position: sticky;
+  bottom: var(--space-4);
+  z-index: 1;
+  display: grid;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 0.875rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--card);
+  box-shadow: var(--shadow-float);
+  overflow-anchor: none;
+  transition: border-color 0.15s;
+}
+.ag-prompt:focus-within {
+  border-color: var(--foreground);
+}
+.ag-prompt-text {
+  width: 100%;
+  min-height: 2.75rem;
+  max-height: 12rem;
+  padding: 0 0.125rem;
+  border: 0;
+  border-radius: var(--radius-sm);
+  outline: 0;
+  background: none;
+  color: var(--foreground);
+  font: 400 1rem / 1.5 var(--font-sans);
+  resize: none;
+  field-sizing: content;
+}
+.ag-prompt-text::placeholder {
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+.ag-prompt-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ag-prompt-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.ag-prompt-tools .ag-btn-sm:not(.ag-btn-icon) {
+  border-color: var(--border);
+  color: var(--muted-foreground);
+  font-weight: 500;
+}
+.ag-prompt-notice {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted-foreground);
+  font: 400 0.75rem / 1.4 var(--font-sans);
+  text-align: end;
+}
+.ag-prompt-send {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--primary);
+  color: var(--primary-foreground);
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.ag-prompt-send:hover {
+  background: var(--primary);
+  opacity: 0.86;
+}
+.ag-prompt-send[aria-disabled="true"] {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ag-spin,
   .ag-skeleton,
+  .ag-shimmer,
   .ag-select-list,
   .ag-status-live > .ag-dot {
     animation: none;

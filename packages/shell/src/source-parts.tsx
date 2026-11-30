@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import type { AppDraft } from "./apps";
+import { Button } from "./ui";
 
 export type SourceLabel = { id: string; label: string };
 export type SourceParts = { references: SourceLabel[]; failures: string[] };
@@ -45,9 +46,9 @@ export function SourcePicker({
 
   return (
     <>
-      <button type="button" aria-haspopup="dialog" disabled={disabled} onClick={() => void open()}>
+      <Button variant="outline" size="sm" aria-haspopup="dialog" disabled={disabled} onClick={() => void open()}>
         Fuentes{selected.length ? ` (${selected.length})` : ""}
-      </button>
+      </Button>
       <dialog className="source-dialog" ref={dialog} aria-labelledby={title}>
         <h2 id={title}>Fuentes</h2>
         <p>Elige hasta dos fuentes para el próximo mensaje.</p>

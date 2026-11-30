@@ -174,6 +174,8 @@ export interface ConversationEmptyStateProps {
   className?: string;
   /** Usually Suggestions. */
   children?: React.ReactNode;
+  /** The Shell: an id for the question, which makes it a focus target. */
+  titleId?: string;
 }
 export declare function ConversationEmptyState(props: ConversationEmptyStateProps): React.ReactElement;
 
@@ -226,6 +228,10 @@ export interface PromptInputProps {
   notice?: React.ReactNode;
   /** Nodes at the left of the bar: a source picker, an attach button. */
   tools?: React.ReactNode;
+  /** The Shell: shows Reintentar beside the notice. */
+  onRetry?: () => void;
+  /** The Shell: nothing can be sent, for example because the agent is off. Send stays reachable and aria-disabled. */
+  disabled?: boolean;
   models?: Array<string | { value: string; label: string }>;
   model?: string;
   onModelChange?: (model: string) => void;
@@ -310,7 +316,12 @@ export declare function ChainOfThought(props: ChainOfThoughtProps): React.ReactE
 
 export interface LoaderProps { size?: number; label?: string; className?: string }
 export declare function Loader(props: LoaderProps): React.ReactElement;
-export interface ShimmerProps { children?: React.ReactNode; className?: string }
+export interface ShimmerProps {
+  children?: React.ReactNode;
+  /** A live region by default. The Shell passes false, because the composer's notice already announces the reply. */
+  live?: boolean;
+  className?: string;
+}
 export declare function Shimmer(props: ShimmerProps): React.ReactElement;
 
 export interface ActionsProps { label?: string; className?: string; children: React.ReactNode }

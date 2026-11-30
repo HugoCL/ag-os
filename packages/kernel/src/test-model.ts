@@ -20,6 +20,33 @@ function surfaceFor(prompt: string | undefined) {
   }
 }
 
+/** A reply in Markdown for the Shell's renderer. The first chunk ends inside an open code fence. */
+const markdownPrompt = "Muestra una tabla y un bloque de código";
+const markdownReply = [
+  [
+    "### Plan de la semana",
+    "",
+    "Revisé la lista y propongo **tres cambios**, según la [política de mudanzas](https://docs.example.com/mudanzas):",
+    "",
+    "1. Mover *Pedir cajas* al lunes.",
+    "2. Unir las dos tareas del banco.",
+    "",
+    "| Tarea | Día | Estado |",
+    "|---|---|---|",
+    "| Pedir cajas | Lunes | Pendiente |",
+    "| Avisar al edificio | Martes | Hecha |",
+    "",
+    "> El kernel guarda cada cambio en el registro de auditoría.",
+    "",
+    '<script>alert("no")</script> queda como texto, igual que [este enlace](javascript:alert(1)).',
+    "",
+    "```ts",
+    'await env.LISTA.put("cajas", { done: false, nota: "Una línea larga que no cabe en un teléfono y se desplaza de lado" });',
+    "",
+  ].join("\n"),
+  ["const tareas = await env.LISTA.list();", "```", "", "Usa `env.LISTA` para leer la lista."].join("\n"),
+];
+
 export async function startModelFixture({ first = 40, second = 40, delayed = 10_000 } = {}) {
   const calls: {
     model: string;
@@ -35,7 +62,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     const body = JSON.parse(Buffer.concat(chunks).toString());
     calls.push(body);
     const prompt = body.messages.at(-1)?.content;
-    const slow = prompt === "Respuesta lenta";
+    const slow = prompt === "Respuesta lenta" || prompt === markdownPrompt;
     const guided = body.messages[0]?.content.includes("<indicaciones_de_tarea>");
     const surface = surfaceFor(prompt);
     const spec =
@@ -92,6 +119,8 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             },
           ],
         });
+      } else if (prompt === markdownPrompt) {
+        emit({ content: markdownReply[0] });
       } else {
         emit({ content: "Hola desde " });
       }
@@ -104,6 +133,9 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
           } else if (payload) {
             emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(payload) } }] });
             emit({}, "tool_calls");
+          } else if (prompt === markdownPrompt) {
+            emit({ content: markdownReply[1] });
+            emit({}, "stop");
           } else {
             emit({ content: guided ? "el modelo local, con las indicaciones del agente." : "el modelo local." });
             emit({}, "stop");

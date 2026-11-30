@@ -100,10 +100,6 @@ main {
   padding: clamp(0.75rem, 3vw, 1.5rem);
 }
 
-.conversation {
-  flex: 1;
-}
-
 .chat-layout,
 .chat-thread {
   flex: 1;
@@ -197,45 +193,6 @@ output {
 a.eyebrow {
   color: var(--signal);
 }
-.suggestions,
-.composer-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space);
-}
-.transcript {
-  display: grid;
-  gap: calc(var(--space) * 2);
-}
-.message {
-  width: fit-content;
-  max-width: min(95%, 68ch);
-  overflow-wrap: anywhere;
-}
-.message-header {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-.turn-badge {
-  font-size: 0.8rem;
-  font-weight: 600;
-  padding: 0.1rem 0.45rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--muted-foreground);
-}
-.is-user {
-  margin-inline-start: auto;
-  padding: var(--space);
-  background: var(--secondary);
-  border-radius: var(--radius);
-}
-.message-content {
-  white-space: pre-wrap;
-}
 
 .ui-surface {
   display: grid;
@@ -269,28 +226,6 @@ a.eyebrow {
   background: rgb(0 0 0 / 55%);
 }
 
-.composer {
-  position: sticky;
-  bottom: var(--space);
-  overflow-anchor: none;
-  display: grid;
-  gap: var(--space);
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--space);
-}
-
-.composer label {
-  font-weight: 650;
-}
-.composer textarea {
-  width: 100%;
-  resize: vertical;
-}
-.composer output {
-  margin-inline-end: auto;
-}
 .source-dialog {
   width: min(32rem, calc(100% - 2rem));
   max-height: 85dvh;
