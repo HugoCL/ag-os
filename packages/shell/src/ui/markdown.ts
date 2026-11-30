@@ -11,10 +11,14 @@ export type Inline =
   | { kind: "em"; children: Inline[] }
   | { kind: "link"; href: string; children: Inline[] };
 
+export type List = { kind: "list"; ordered: boolean; start: number; items: ListItem[] };
+/** An item's own text, then the lists indented under it. */
+export type ListItem = { text: string; lists: List[] };
+
 export type Block =
   | { kind: "paragraph"; text: string }
   | { kind: "heading"; level: number; text: string }
-  | { kind: "list"; ordered: boolean; start: number; items: string[] }
+  | List
   | { kind: "quote"; text: string }
   | { kind: "table"; head: string[]; rows: string[][] }
   | { kind: "code"; language: string; code: string };
@@ -33,7 +37,7 @@ export function safeHref(raw: string): string | undefined {
 const fenceOpen = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/u;
 const fenceClose = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
 const headingLine = /^ {0,3}(#{1,6})[ \t]+(.*)$/u;
-const listItem = /^\s*(?:[-*+]|(\d{1,9})[.)])\s+(.*)$/u;
+const listItem = /^([ \t]*)(?:[-*+]|(\d{1,9})[.)])[ \t]+(.*)$/u;
 const quoteLine = /^ {0,3}>\s?(.*)$/u;
 
 /** A run of the opener's character, at least as long, alone on its line: a line that only starts with it is code. */
@@ -110,20 +114,10 @@ export function parseBlocks(markdown: string): Block[] {
       i++;
       continue;
     }
-    const item = listItem.exec(line);
-    if (item) {
-      const ordered = item[1] !== undefined;
-      const start = ordered ? Number(item[1]) : 1;
-      const items: string[] = [];
-      for (
-        let match: RegExpExecArray | null = item;
-        match && (match[1] !== undefined) === ordered;
-        match = listItem.exec(lines[i] ?? "")
-      ) {
-        items.push(match[2] ?? "");
-        i++;
-      }
-      blocks.push({ kind: "list", ordered, start, items });
+    if (listItem.test(line)) {
+      const list = parseList(lines, i);
+      blocks.push(list.block);
+      i = list.end;
       continue;
     }
     if (quoteLine.test(line)) {
@@ -168,6 +162,52 @@ export function parseBlocks(markdown: string): Block[] {
     blocks.push({ kind: "paragraph", text: text.join("\n") });
   }
   return blocks;
+}
+
+/** Lists nest by indentation down to this depth. A deeper item joins the deepest list, so nesting stays bounded. */
+export const maxListDepth = 6;
+
+const indentOf = (raw: string) => raw.replaceAll("\t", "    ").length;
+
+/**
+ * The list that starts at `lines[from]`, with its sublists, and the line after it. An item indented past the open
+ * list's opens a list inside the last item; a shallower one closes lists until one fits. A root item of the other
+ * kind ends the block. Built with a stack, never recursion, so hostile indentation cannot grow it past the cap.
+ */
+function parseList(lines: string[], from: number): { block: List; end: number } {
+  const open: { list: List; indent: number }[] = [];
+  const newList = (marker: string | undefined): List => ({
+    kind: "list",
+    ordered: marker !== undefined,
+    start: marker === undefined ? 1 : Number(marker),
+    items: [],
+  });
+  let i = from;
+  for (; i < lines.length; i++) {
+    const match = listItem.exec(lines[i] ?? "");
+    if (!match) break;
+    const indent = indentOf(match[1] ?? "");
+    const ordered = match[2] !== undefined;
+    const item: ListItem = { text: match[3] ?? "", lists: [] };
+    while (open.length > 1 && indent < (open.at(-1)?.indent ?? 0)) open.pop();
+    const top = open.at(-1);
+    if (!top) {
+      open.push({ list: newList(match[2]), indent });
+    } else if (indent > top.indent && open.length < maxListDepth) {
+      const list = newList(match[2]);
+      top.list.items.at(-1)?.lists.push(list);
+      open.push({ list, indent });
+    } else if (indent <= top.indent && top.list.ordered !== ordered) {
+      if (open.length === 1) break;
+      open.pop();
+      const list = newList(match[2]);
+      open.at(-1)?.list.items.at(-1)?.lists.push(list);
+      open.push({ list, indent });
+    }
+    open.at(-1)?.list.items.push(item);
+  }
+  const root = open[0]?.list ?? newList(undefined);
+  return { block: root, end: i };
 }
 
 /**
@@ -341,6 +381,21 @@ function renderInline(nodes: Inline[], key: string): ReactNode[] {
 
 const inline = (text: string, key: string) => renderInline(parseInline(text), key);
 
+/** Recursion here is bounded by `maxListDepth`, which the parser enforces. */
+function list(block: List, key: string): ReactNode {
+  const start = block.ordered && block.start !== 1 ? { start: block.start } : {};
+  const items = block.items.map((item, n) => {
+    const id = `${key}.${n}`;
+    return createElement(
+      "li",
+      { key: n },
+      inline(item.text, id),
+      item.lists.map((sub, s) => list(sub, `${id}.${s}`)),
+    );
+  });
+  return createElement(block.ordered ? "ol" : "ul", { key, ...start }, items);
+}
+
 function table({ head, rows }: { head: string[]; rows: string[][] }, key: string) {
   const headRow = head.map((cell, n) => createElement("th", { key: n, scope: "col" }, inline(cell, `${key}.h${n}`)));
   const bodyRows = rows.map((row, r) =>
@@ -370,11 +425,7 @@ export function renderMarkdown(markdown: string, renderCode: CodeRenderer): Reac
     if (block.kind === "heading") {
       return createElement(`h${Math.min(block.level + 2, 6)}`, { key }, inline(block.text, key));
     }
-    if (block.kind === "list") {
-      const start = block.ordered && block.start !== 1 ? { start: block.start } : {};
-      const items = block.items.map((item, n) => createElement("li", { key: n }, inline(item, `${key}.${n}`)));
-      return createElement(block.ordered ? "ol" : "ul", { key, ...start }, items);
-    }
+    if (block.kind === "list") return list(block, key);
     if (block.kind === "quote") return createElement("blockquote", { key }, inline(block.text, key));
     if (block.kind === "table") return table(block, key);
     return renderCode({ key, code: block.code, language: block.language });

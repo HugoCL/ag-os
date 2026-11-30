@@ -3,7 +3,9 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { loadUi } from "./load.testing.ts";
-import { maxTableCells, parseBlocks, parseInline, safeHref } from "./markdown.ts";
+import { type ListItem, maxListDepth, maxTableCells, parseBlocks, parseInline, safeHref } from "./markdown.ts";
+
+const items = (...texts: string[]): ListItem[] => texts.map((text) => ({ text, lists: [] }));
 
 const { Response } = await loadUi<typeof import("./response.tsx")>("response.tsx");
 
@@ -227,8 +229,8 @@ test("renders paragraphs, headings, lists, quotes, tables, fenced code, inline c
     { kind: "quote", text: "cita sigue" },
   ]);
   assert.deepEqual(parseBlocks("3. tres\n4. cuatro\n- a\n- b"), [
-    { kind: "list", ordered: true, start: 3, items: ["tres", "cuatro"] },
-    { kind: "list", ordered: false, start: 1, items: ["a", "b"] },
+    { kind: "list", ordered: true, start: 3, items: items("tres", "cuatro") },
+    { kind: "list", ordered: false, start: 1, items: items("a", "b") },
   ]);
   assert.deepEqual(parseBlocks("| Tarea | Día |\n|:--|--:|\n| Cajas | Lunes | de más |\n| Banco |"), [
     {
@@ -266,6 +268,66 @@ test("renders paragraphs, headings, lists, quotes, tables, fenced code, inline c
     '<div class="ag-response"><h4>Plan</h4><ol><li>Uno</li><li>Dos</li></ol></div>',
     "a model's ## sits below the page's own headings",
   );
+});
+
+test("a list nests by indentation, with mixed markers, and stops nesting at maxListDepth", () => {
+  assert.deepEqual(
+    parseBlocks("1. Preparar la mudanza\n   - Reservar el camión\n   - Conseguir cajas\n2. Avisar al edificio"),
+    [
+      {
+        kind: "list",
+        ordered: true,
+        start: 1,
+        items: [
+          {
+            text: "Preparar la mudanza",
+            lists: [{ kind: "list", ordered: false, start: 1, items: items("Reservar el camión", "Conseguir cajas") }],
+          },
+          { text: "Avisar al edificio", lists: [] },
+        ],
+      },
+    ],
+  );
+  assert.deepEqual(parseBlocks("- a\n  - b\n    - c\n  - d\n  1. e\n- f"), [
+    {
+      kind: "list",
+      ordered: false,
+      start: 1,
+      items: [
+        {
+          text: "a",
+          lists: [
+            {
+              kind: "list",
+              ordered: false,
+              start: 1,
+              items: [
+                { text: "b", lists: [{ kind: "list", ordered: false, start: 1, items: items("c") }] },
+                ...items("d"),
+              ],
+            },
+            { kind: "list", ordered: true, start: 1, items: items("e") },
+          ],
+        },
+        ...items("f"),
+      ],
+    },
+  ]);
+  assert.equal(
+    html("- a\n  - b\n- c"),
+    '<div class="ag-response"><ul><li>a<ul><li>b</li></ul></li><li>c</li></ul></div>',
+  );
+
+  const staircase = Array.from({ length: 500 }, (_, n) => `${" ".repeat(n * 2)}- ${n}`).join("\n");
+  const markup = html(staircase);
+  let depth = 0;
+  let deepest = 0;
+  for (const [tag] of markup.matchAll(/<\/?ul>/gu)) {
+    depth += tag === "<ul>" ? 1 : -1;
+    deepest = Math.max(deepest, depth);
+  }
+  assert.equal(deepest, maxListDepth, "500 levels of indentation render at most maxListDepth lists deep");
+  assert.equal(markup.match(/<li>/gu)?.length, 500, "items past the cap stay, in the deepest list");
 });
 
 test("an unclosed fence mid-stream renders as code, and unclosed inline Markdown stays literal", () => {
@@ -331,7 +393,7 @@ test("a table needs a rule as wide as its header and renders at most maxTableCel
   ]);
   assert.deepEqual(parseBlocks("Tarea | Día\n--- | :---:\nCajas | Lunes\n- lista"), [
     { kind: "table", head: ["Tarea", "Día"], rows: [["Cajas", "Lunes"]] },
-    { kind: "list", ordered: false, start: 1, items: ["lista"] },
+    { kind: "list", ordered: false, start: 1, items: items("lista") },
   ]);
 
   const table = (columns: number, rows: number) =>
@@ -358,6 +420,7 @@ test("long runs of unmatched delimiters parse in linear time", () => {
     "[a](".repeat(size / 4),
     "![".repeat(size / 2),
     `[a](${"(".repeat(size)}`,
+    Array.from({ length: size / 100 }, (_, n) => `${" ".repeat(n % 40)}- x`).join("\n"),
     "[a](x(".repeat(size / 6),
     "[a](x)".repeat(size / 6),
     "![a](".repeat(size / 5),
