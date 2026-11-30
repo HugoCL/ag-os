@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Identity } from "@ag-os/protocol";
 import { enabled, granted, key, type PolicySnapshot } from "./chat-sources.ts";
@@ -36,6 +37,14 @@ export const unverifiable = (): Requirement => ({
 
 export type Recipient = { user: Pick<Identity, "orgId" | "id">; workspaceIds: readonly string[] };
 
+/** Every refusal that follows a failed check says this and nothing more, so it never names a source. */
+export const SOURCES_DENIED = "No tienes acceso a las fuentes de este contenido.";
+
+export function recipientOf(db: DatabaseSync, user: Pick<Identity, "orgId" | "id">): Recipient {
+  const owned = db.prepare("SELECT id FROM workspace WHERE org_id = ? AND owner_id = ?").all(user.orgId, user.id);
+  return { user, workspaceIds: owned.map((row) => row.id as string) };
+}
+
 type Verifier = (recipient: Recipient, requirement: Requirement, snapshot: PolicySnapshot) => boolean;
 
 const verifiers: Readonly<Record<string, Verifier>> = {
@@ -72,6 +81,10 @@ const COLUMNS = "kind, source_id AS sourceId, source_key AS sourceKey, credentia
 
 const identity = (requirement: Requirement) =>
   JSON.stringify([requirement.kind, requirement.sourceId, requirement.sourceKey, requirement.credentialRef]);
+
+/** The opaque reference an audit event carries in place of a source: the sha256 of the requirement's identity. */
+export const requirementRef = (requirement: Requirement) =>
+  createHash("sha256").update(identity(requirement)).digest("hex");
 
 /** Runs inside the caller's transaction, so a requirement commits with the read, App, or seed that caused it. */
 export function recordRequirements(

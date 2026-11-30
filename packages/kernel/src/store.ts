@@ -27,6 +27,7 @@ import type {
   ProcessRecord,
   Resource,
   ResourceId,
+  UserId,
   Workspace,
   WorkspaceId,
 } from "@ag-os/protocol";
@@ -37,8 +38,17 @@ import { AppDrafts, compileChecklist, type ProvisionChecklist } from "./app-draf
 import { Audit } from "./audit.ts";
 import { Blueprints } from "./blueprints.ts";
 import { ChatShares } from "./chat-shares.ts";
+import { type PolicySnapshot, policySnapshot } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
-import { recordRequirements } from "./data-requirements.ts";
+import {
+  effectiveRequirements,
+  type Recipient,
+  recipientOf,
+  recordRequirements,
+  requirementRef,
+  SOURCES_DENIED,
+  verifyRequirements,
+} from "./data-requirements.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
@@ -53,6 +63,13 @@ type ReadRefs = Pick<Observation, "processId" | "grantId" | "resourceId">;
 
 function actionFrom(row: Record<string, unknown>): Action {
   return { ...row, args: JSON.parse(row.args as string) } as Action;
+}
+
+const ACTION_SCOPE = "g.app_id AS appId, w.owner_id AS ownerId";
+const NO_POLICY = () => policySnapshot(undefined);
+
+function scopedAction({ appId, ownerId, ...row }: Record<string, unknown>) {
+  return { action: actionFrom(row), appId: appId as string, ownerId: ownerId as string | null };
 }
 
 function isUnknownOutcome(code: string, callId?: string): boolean {
@@ -501,7 +518,36 @@ export class Store {
     });
   }
 
-  listActions(scope: Scope, workspaceId?: unknown): Action[] {
+  /**
+   * Answers, for one request, which requirement bars the caller from an App's actions: its opaque reference, or null.
+   * The workspace owner always passes. Everyone else needs `verifyRequirements` over the App's effective requirements.
+   */
+  #actionBar(scope: Scope, snapshot: () => PolicySnapshot) {
+    const { org, actor } = scopeOf(scope);
+    const verdicts = new Map<string, string | null>();
+    let policy: PolicySnapshot | undefined;
+    const unmet = (appId: string) => {
+      const requirements = effectiveRequirements(this.#db, org, appId);
+      if (requirements.length === 0) return null;
+      policy ??= snapshot();
+      const recipient: Recipient =
+        typeof scope === "string"
+          ? { user: { orgId: scope, id: "" as UserId }, workspaceIds: [] }
+          : recipientOf(this.#db, scope);
+      const failed = requirements.find((item) => !verifyRequirements(recipient, [item], policy as PolicySnapshot));
+      return failed ? requirementRef(failed) : null;
+    };
+    return (appId: string, ownerId: string | null): string | null => {
+      if (ownerId === actor) return null;
+      const known = verdicts.get(appId);
+      if (known !== undefined) return known;
+      const bar = unmet(appId);
+      verdicts.set(appId, bar);
+      return bar;
+    };
+  }
+
+  listActions(scope: Scope, workspaceId?: unknown, snapshot: () => PolicySnapshot = NO_POLICY): Action[] {
     const { org, actor } = scopeOf(scope);
     const admin = typeof scope !== "string" && scope.role === "admin";
     if (workspaceId !== undefined) {
@@ -514,8 +560,9 @@ export class Store {
         throw new StoreInputError("Workspace no disponible.");
       }
     }
+    const barred = this.#actionBar(scope, snapshot);
     return this.#db
-      .prepare(`SELECT ${ACTION_FIELDS} FROM action a
+      .prepare(`SELECT ${ACTION_FIELDS}, ${ACTION_SCOPE} FROM action a
         JOIN capability_grant g ON g.org_id = a.org_id AND g.id = a.grant_id
         JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
         JOIN workspace w ON w.org_id = r.org_id AND w.id = r.workspace_id
@@ -528,27 +575,41 @@ export class Store {
         (workspaceId as string | undefined) ?? null,
         (workspaceId as string | undefined) ?? null,
       )
-      .map(actionFrom);
+      .map((row) => {
+        const { action, appId, ownerId } = scopedAction(row);
+        return barred(appId, ownerId) === null ? action : { ...action, args: [] };
+      });
   }
 
-  async decideAction(scope: Scope, id: unknown, decision: unknown): Promise<Action> {
+  async decideAction(
+    scope: Scope,
+    id: unknown,
+    decision: unknown,
+    snapshot: () => PolicySnapshot = NO_POLICY,
+  ): Promise<Action> {
     if (decision !== "approve" && decision !== "deny" && decision !== "retry" && decision !== "drop") {
       throw new StoreInputError("Decisión de acción no válida.");
     }
     const { org, actor } = scopeOf(scope);
     const admin = typeof scope !== "string" && scope.role === "admin";
-    const { action, apply } = transaction(this.#db, () => {
+    const barred = this.#actionBar(scope, snapshot);
+    const outcome = transaction(this.#db, () => {
       const row =
         typeof id === "string" &&
         this.#db
-          .prepare(`SELECT ${ACTION_FIELDS} FROM action a
+          .prepare(`SELECT ${ACTION_FIELDS}, ${ACTION_SCOPE} FROM action a
           JOIN capability_grant g ON g.org_id = a.org_id AND g.id = a.grant_id
           JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
           JOIN workspace w ON w.org_id = r.org_id AND w.id = r.workspace_id
           WHERE a.org_id = ? AND a.id = ? AND (? OR w.owner_id IS ?)`)
           .get(org, id, Number(admin), actor);
       if (!row) throw new StoreInputError("Acción no disponible.");
-      const action = actionFrom(row);
+      const { action, appId, ownerId } = scopedAction(row);
+      const bar = barred(appId, ownerId);
+      if (bar !== null) {
+        this.#appendAudit(org, "action.refused", action.id, { requirement: bar }, actor ?? undefined);
+        return null;
+      }
       if (decision === "approve" && ["approved", "applying", "applied", "failed"].includes(action.state)) {
         return { action, apply: false };
       }
@@ -558,7 +619,8 @@ export class Store {
       action.state = this.#moveAction(org, action.id, apply ? "approved" : "denied", actor ?? "local-owner", decision);
       return { action, apply };
     });
-    return apply ? this.#applyAction(org, action) : action;
+    if (!outcome) throw new StoreInputError(SOURCES_DENIED);
+    return outcome.apply ? this.#applyAction(org, outcome.action) : outcome.action;
   }
 
   async recoverActions(): Promise<void> {
