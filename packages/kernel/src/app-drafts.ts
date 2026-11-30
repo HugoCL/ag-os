@@ -4,6 +4,13 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { type AppSpec, appSpecSchema } from "@ag-os/agent";
 import type { AppId, Identity, WorkspaceId } from "@ag-os/protocol";
 import type { createChatSources } from "./chat-sources.ts";
+import {
+  chatIsSourced,
+  effectiveRequirements,
+  type Requirement,
+  requirementsOf,
+  unverifiable,
+} from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
 import type { SourceSelection } from "./source-rows.ts";
 
@@ -31,7 +38,7 @@ export type ProvisionChecklist = (
   user: Identity,
   workspaceId: WorkspaceId,
   spec: AppSpec | BlueprintSpec,
-  seed?: string[],
+  seed?: { rows: string[]; requirements: readonly Requirement[] },
 ) => AppId;
 type Draft = { id: string; spec: AppSpec; sourced?: true } & (
   | { state: "previewed" | "cancelled"; appId: null }
@@ -80,7 +87,7 @@ export class AppDrafts {
         `INSERT INTO app_draft (org_id, id, workspace_id, owner_id, chat_id, spec, state, created_at, updated_at, source_seed)
          SELECT c.org_id, ?, c.workspace_id, c.owner_id, c.id, ?, 'previewed', ?, ?, ?
          FROM chat c JOIN workspace w ON w.org_id = c.org_id AND w.id = c.workspace_id AND w.owner_id = c.owner_id
-         WHERE c.org_id = ? AND c.owner_id = ? AND c.id = ? AND c.externally_sourced = ?`,
+         WHERE c.org_id = ? AND c.owner_id = ? AND c.id = ? AND ${chatIsSourced("c")} = ?`,
       )
       .run(id, JSON.stringify(spec), now, now, sourceSeed, user.orgId, user.id, chatId, sourceSeed ? 1 : 0);
     return inserted.changes === 1 ? { draftId: id } : undefined;
@@ -127,7 +134,15 @@ export class AppDrafts {
       if (draft.appId) return { appId: draft.appId };
       const seed = row.source_seed && resolve?.(user, row.chat_id as string, JSON.parse(row.source_seed as string));
       if (row.source_seed && !seed) return "source_unavailable";
-      const appId = this.#provision(user, row.workspace_id as WorkspaceId, draft.spec, seed ? seed.rows : undefined);
+      const requirements = seed
+        ? requirementsOf(this.#db, user.orgId, { kind: "chat", id: row.chat_id as string })
+        : [];
+      const appId = this.#provision(
+        user,
+        row.workspace_id as WorkspaceId,
+        draft.spec,
+        seed ? { rows: seed.rows, requirements: requirements.length ? requirements : [unverifiable()] } : undefined,
+      );
       this.#db
         .prepare("UPDATE app_draft SET state = 'confirmed', app_id = ?, updated_at = ? WHERE org_id = ? AND id = ?")
         .run(appId, Date.now(), user.orgId, id);
@@ -138,35 +153,37 @@ export class AppDrafts {
   apps(user: Identity) {
     return this.#db
       .prepare(
-        `SELECT a.id, a.name, d.sourced FROM app a
+        `SELECT a.id, a.name FROM app a
          JOIN shell_app_spec d ON d.org_id = a.org_id AND d.app_id = a.id
          JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
          WHERE a.org_id = ? AND w.owner_id = ? ORDER BY d.updated_at DESC, a.id`,
       )
       .all(user.orgId, user.id)
-      .map(({ id, name, sourced }) => ({
+      .map(({ id, name }) => ({
         id: id as AppId,
         name: name as string,
-        ...(sourced ? { private: true } : {}),
+        ...(effectiveRequirements(this.#db, user.orgId, id as string).length ? { private: true } : {}),
       }));
   }
 
   app(user: Identity, id: string) {
     const row = this.#db
       .prepare(
-        `SELECT a.id, d.sourced FROM app a
+        `SELECT a.id FROM app a
          JOIN shell_app_spec d ON d.org_id = a.org_id AND d.app_id = a.id
          JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
          WHERE a.org_id = ? AND w.owner_id = ? AND a.id = ?`,
       )
       .get(user.orgId, user.id, id);
-    return row ? { id: row.id as AppId, private: row.sourced === 1 } : undefined;
+    return row
+      ? { id: row.id as AppId, private: effectiveRequirements(this.#db, user.orgId, row.id as string).length > 0 }
+      : undefined;
   }
 
   #owned(user: Identity, id: string) {
     return this.#db
       .prepare(
-        `SELECT d.id, d.spec, d.state, d.app_id, d.workspace_id, d.chat_id, d.source_seed, c.externally_sourced FROM app_draft d
+        `SELECT d.id, d.spec, d.state, d.app_id, d.workspace_id, d.chat_id, d.source_seed, ${chatIsSourced("c")} AS externally_sourced FROM app_draft d
          JOIN workspace w ON w.org_id = d.org_id AND w.id = d.workspace_id AND w.owner_id = d.owner_id
          LEFT JOIN chat c ON c.org_id = d.org_id AND c.id = d.chat_id AND c.owner_id = d.owner_id
          WHERE d.org_id = ? AND d.owner_id = ? AND d.id = ?`,

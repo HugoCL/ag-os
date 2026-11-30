@@ -67,6 +67,15 @@ const driver: RuntimeDriver = {
   async shutdown() {},
 };
 
+function markSourced(db: DatabaseSync, chatId: string) {
+  db.prepare(
+    `INSERT INTO data_requirement
+       (org_id, subject_kind, subject_id, kind, source_id, source_key, credential_ref, label, recorded_at)
+     SELECT org_id, 'chat', id, 'mcp_source', 'inventory', 'fixture', 'AGOS_MCP_CREDENTIAL_TEST', 'Inventario', 0
+     FROM chat WHERE id = ?`,
+  ).run(chatId);
+}
+
 async function kernel(t: TestContext, issuer: string, ttl = 3600, publicOrigin?: string, modelEndpoint?: string) {
   const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
   const probe = createServer().listen(0, "127.0.0.1");
@@ -280,7 +289,7 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   await turn(sourced, "Aún sin fuentes");
   const beforeSource = await preview(`${sourced}/share`);
   const db = new DatabaseSync(app.db);
-  db.prepare("UPDATE chat SET externally_sourced = 1 WHERE id = ?").run(sourced.split("/").at(-1) ?? "");
+  markSourced(db, sourced.split("/").at(-1) ?? "");
   const entries = db
     .prepare("SELECT kind, subject_id AS id, detail FROM audit_event WHERE kind LIKE 'chat_share.%' ORDER BY sequence")
     .all();
@@ -436,7 +445,7 @@ test("sourced chat history cannot reach an external model without opt-in, even w
   assert.equal(initialReply.status, 200);
   await initialReply.text();
   const db = new DatabaseSync(app.db);
-  db.prepare("UPDATE chat SET externally_sourced = 1 WHERE id = ?").run(sourced);
+  markSourced(db, sourced);
   db.prepare("UPDATE chat_turn SET assistant_message = ? WHERE chat_id = ?").run("Private source text", sourced);
   db.close();
 
@@ -728,6 +737,7 @@ test("a chat that recorded a source cannot create or confirm app drafts after re
       chats.recordSource(owner, chat.id, started.turn.id, {
         sourceId: "inventory",
         sourceKey: "fixture",
+        credentialRef: "AGOS_MCP_CREDENTIAL_TEST",
         label: "Inventario",
         excerpt: "Inventario privado: 18 cajas",
       }),

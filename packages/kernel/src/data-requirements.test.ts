@@ -1,0 +1,553 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { type TestContext, test } from "node:test";
+import type { AppId, Identity } from "@ag-os/protocol";
+import { StoreInputError } from "@ag-os/protocol";
+import type { AppDrafts } from "./app-drafts.ts";
+import { key, type PolicySnapshot, type Source } from "./chat-sources.ts";
+import {
+  effectiveRequirements,
+  mcpSource,
+  type Recipient,
+  type Requirement,
+  requirementsOf,
+  unverifiable,
+  verifyRequirements,
+} from "./data-requirements.ts";
+import { migrate } from "./migrations.ts";
+import { Store } from "./store.ts";
+
+const ref = "AGOS_MCP_CREDENTIAL_NORTH";
+const orgId = "org-1";
+const grant = { orgId, workspaceId: "ws-1", userId: "user-1" };
+const north: Source = {
+  id: "north",
+  label: "Norte",
+  endpoint: "https://north.example/mcp",
+  method: "read_inventory",
+  credentialEnv: ref,
+  grants: [grant],
+};
+const recipient: Recipient = {
+  user: { orgId: orgId as Identity["orgId"], id: "user-1" as Identity["id"] },
+  workspaceIds: ["ws-1"],
+};
+const snapshot = (...sources: Source[]): PolicySnapshot => ({
+  sources,
+  credential: (source) => (source.credentialEnv === ref ? "secret" : undefined),
+});
+const requirement = (change: Partial<Requirement> = {}): Requirement => ({
+  ...mcpSource({ sourceId: "north", sourceKey: key(north), credentialRef: ref, label: "Norte" }),
+  ...change,
+});
+
+test("verifyRequirements passes only while every condition of every requirement holds", () => {
+  const cases: [string, Requirement[], PolicySnapshot, Recipient, boolean][] = [
+    ["control: every condition holds", [requirement()], snapshot(north), recipient, true],
+    ["no requirements", [], snapshot(), recipient, true],
+    [
+      "a different credential reference",
+      [requirement({ credentialRef: "AGOS_MCP_CREDENTIAL_OTHER" })],
+      snapshot(north),
+      recipient,
+      false,
+    ],
+    ["a NULL credential reference", [requirement({ credentialRef: null })], snapshot(north), recipient, false],
+    ["an unknown kind", [requirement({ kind: "oauth_source" })], snapshot(north), recipient, false],
+    ["the unverifiable sentinel", [unverifiable()], snapshot(north), recipient, false],
+    ["one failing requirement among passing ones", [requirement(), unverifiable()], snapshot(north), recipient, false],
+    ["a different source id", [requirement({ sourceId: "south" })], snapshot(north), recipient, false],
+    [
+      "a changed endpoint, so another key",
+      [requirement()],
+      snapshot({ ...north, endpoint: "https://moved.example/mcp" }),
+      recipient,
+      false,
+    ],
+    ["a changed method, so another key", [requirement()], snapshot({ ...north, method: "other" }), recipient, false],
+    [
+      "a repointed credential variable",
+      [requirement()],
+      snapshot({ ...north, credentialEnv: "AGOS_MCP_CREDENTIAL_OTHER" }),
+      recipient,
+      false,
+    ],
+    ["a disabled source", [requirement()], snapshot({ ...north, disabled: true }), recipient, false],
+    [
+      "a source with no credential",
+      [requirement()],
+      { sources: [north], credential: () => undefined },
+      recipient,
+      false,
+    ],
+    ["a source that left the policy", [requirement()], snapshot(), recipient, false],
+    [
+      "no grant for the recipient",
+      [requirement()],
+      snapshot({ ...north, grants: [{ ...grant, userId: "user-2" }] }),
+      recipient,
+      false,
+    ],
+    [
+      "a grant in another org",
+      [requirement()],
+      snapshot({ ...north, grants: [{ ...grant, orgId: "org-2" }] }),
+      recipient,
+      false,
+    ],
+    [
+      "a grant for a workspace the recipient does not own",
+      [requirement()],
+      snapshot(north),
+      { ...recipient, workspaceIds: ["ws-2"] },
+      false,
+    ],
+  ];
+  for (const [name, requirements, policy, who, expected] of cases) {
+    assert.equal(verifyRequirements(who, requirements, policy), expected, name);
+  }
+});
+
+type Fixture = ReturnType<typeof fixture>;
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(homedir(), ".agos-requirements-"));
+  const file = join(dir, "control.sqlite");
+  const store = new Store(file);
+  const db = new DatabaseSync(file);
+  t.after(async () => {
+    db.close();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const org = store.createOrg();
+  const identity = (subject: string) => {
+    const token = store.identity.signIn(
+      org,
+      "https://issuer.example",
+      subject,
+      `${subject}@example.test`,
+      "member",
+      Date.now() + 60_000,
+    );
+    const user = store.identity.authenticate(org, "https://issuer.example", "session", token);
+    assert.ok(user);
+    return user;
+  };
+  const owner = identity("owner");
+  const workspace = store.createWorkspace(owner, "Inventario");
+  const bundle = store.uploadBundle(owner, "main.js", [
+    { path: "main.js", bytes: Buffer.from("export default class {}") },
+  ]);
+  return { file, store, db, org, owner, workspace, bundle };
+}
+
+const resolveWith =
+  (rows: string[]): Parameters<AppDrafts["createFromSource"]>[3] =>
+  (_user, _chatId, selection) => ({
+    provenance: { ...selection, sourceId: "north", sourceKey: key(north), turnId: "turn" },
+    rows,
+  });
+
+function read(
+  { store, owner, workspace }: Fixture,
+  change: Partial<Parameters<Store["chats"]["recordSource"]>[3]> = {},
+) {
+  const chat = store.chats.createChat(owner, { workspaceId: workspace.id });
+  assert.ok(chat);
+  const started = store.chats.beginTurn(owner, chat.id, "request", "Consulta", ["north"]);
+  assert.equal(started.status, "started");
+  const result = {
+    sourceId: "north",
+    sourceKey: key(north),
+    credentialRef: ref,
+    label: "Norte",
+    excerpt: "18 cajas",
+    rows: ["18 cajas", "4 sillas"],
+    ...change,
+  };
+  const recorded = store.chats.recordSource(owner, chat.id, started.turn.id, result);
+  return { chat, started, recorded, result };
+}
+
+function sourcedApp(f: Fixture, rows = ["18 cajas"]) {
+  const { chat, started, recorded } = read(f);
+  assert.ok(recorded);
+  assert.ok(f.store.chats.finishTurn(f.owner.orgId, chat.id, started.turn.id, "completed", "Hay 18 cajas."));
+  const draft = f.store.appDrafts.createFromSource(
+    f.owner,
+    chat.id,
+    { resultId: recorded.id, rowIds: [0] },
+    resolveWith(rows),
+  );
+  assert.ok(draft);
+  const confirmed = f.store.appDrafts.confirm(f.owner, draft.id, resolveWith(rows));
+  assert.ok(typeof confirmed === "object");
+  return { chat, appId: confirmed.appId };
+}
+
+const resourceOf = (db: DatabaseSync, appId: string) =>
+  db.prepare("SELECT resource_id AS id FROM capability_grant WHERE app_id = ? AND binding = 'ITEMS'").get(appId)
+    ?.id as string;
+
+test("a source read writes its requirement with the credential reference in the same transaction", (t) => {
+  const f = fixture(t);
+  const { chat, started, recorded } = read(f);
+  assert.ok(recorded);
+  assert.deepEqual(requirementsOf(f.db, f.org, { kind: "chat", id: chat.id }), [requirement()]);
+  assert.equal(f.store.chats.getChatSummary(f.owner, chat.id)?.externallySourced, true);
+
+  f.store.chats.finishTurn(f.owner.orgId, chat.id, started.turn.id, "completed", "listo");
+  const again = f.store.chats.beginTurn(f.owner, chat.id, "second", "Otra vez", ["north"]);
+  assert.equal(again.status, "started");
+  assert.ok(
+    f.store.chats.recordSource(f.owner, chat.id, again.turn.id, {
+      sourceId: "north",
+      sourceKey: key(north),
+      credentialRef: ref,
+      label: "Norte",
+      excerpt: "otra lectura",
+    }),
+  );
+  assert.equal(requirementsOf(f.db, f.org, { kind: "chat", id: chat.id }).length, 1, "the same source is one row");
+
+  const second = f.store.chats.createChat(f.owner, { workspaceId: f.workspace.id });
+  assert.ok(second);
+  const secondTurn = f.store.chats.beginTurn(f.owner, second.id, "request", "Consulta", ["north"]);
+  assert.equal(secondTurn.status, "started");
+  const refused = () =>
+    f.store.chats.recordSource(f.owner, second.id, secondTurn.turn.id, {
+      sourceId: "north",
+      sourceKey: key(north),
+      credentialRef: "",
+      label: "Norte",
+      excerpt: "18 cajas",
+    });
+  assert.throws(refused, /CHECK constraint failed/);
+  assert.equal(
+    f.db.prepare("SELECT count(*) AS n FROM chat_source_result WHERE turn_id = ?").get(secondTurn.turn.id)?.n,
+    0,
+    "the result rolled back with its requirement",
+  );
+
+  f.store.chats.finishTurn(f.owner.orgId, chat.id, again.turn.id, "completed", "listo");
+  assert.equal(f.store.chats.deleteChat(f.owner, chat.id), "deleted");
+  assert.equal(
+    requirementsOf(f.db, f.org, { kind: "chat", id: chat.id }).length,
+    1,
+    "deleting a chat removes no requirement",
+  );
+});
+
+test("a sourced App and its seeded resource carry the chat's requirements, and a revoked grant leaves the effective set alone", (t) => {
+  const f = fixture(t);
+  const { chat, appId } = sourcedApp(f);
+  const chatRows = requirementsOf(f.db, f.org, { kind: "chat", id: chat.id });
+  assert.deepEqual(chatRows, [requirement()]);
+  assert.deepEqual(requirementsOf(f.db, f.org, { kind: "app", id: appId }), chatRows);
+  const resource = resourceOf(f.db, appId);
+  assert.deepEqual(requirementsOf(f.db, f.org, { kind: "resource", id: resource }), chatRows);
+
+  const holder = f.store.createApp(f.owner, "Otra", f.workspace.id, f.bundle.id, "container");
+  assert.deepEqual(effectiveRequirements(f.db, f.org, holder.id), [], "control: an App with no grant has none");
+  const granted = f.store.createGrant(f.owner, holder.id, resource, "SOURCE", ["get"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, holder.id), chatRows);
+
+  const before = effectiveRequirements(f.db, f.org, appId);
+  f.store.revokeGrant(f.owner, granted.id);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, holder.id), chatRows, "a revoked grant still counts");
+  const items = f.db.prepare("SELECT id FROM capability_grant WHERE app_id = ? AND binding = 'ITEMS'").get(appId)
+    ?.id as string;
+  f.store.revokeGrant(f.owner, items);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, appId), before);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM data_requirement").get()?.n, 3, "revoking removes no row");
+});
+
+test("only a grant with a read method brings a resource's requirements into an App", (t) => {
+  const f = fixture(t);
+  const { appId } = sourcedApp(f);
+  const resource = resourceOf(f.db, appId);
+  const expected = effectiveRequirements(f.db, f.org, appId);
+  const writer = f.store.createApp(f.owner, "Escritora", f.workspace.id, f.bundle.id, "container");
+  f.store.createGrant(f.owner, writer.id, resource, "SINK", ["put", "delete"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, writer.id), [], "write methods alone read nothing");
+
+  const sql = f.store.createResource(f.owner, f.workspace.id, "sqlite");
+  f.db
+    .prepare(
+      `INSERT INTO data_requirement (org_id, subject_kind, subject_id, kind, source_id, source_key, credential_ref, label, recorded_at)
+       VALUES (?, 'resource', ?, 'mcp_source', 'north', ?, ?, 'Norte', 0)`,
+    )
+    .run(f.org, sql.id, key(north), ref);
+  const executor = f.store.createApp(f.owner, "Ejecutora", f.workspace.id, f.bundle.id, "container");
+  f.store.createGrant(f.owner, executor.id, sql.id, "DB", ["exec"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, executor.id), []);
+  const querier = f.store.createApp(f.owner, "Consultora", f.workspace.id, f.bundle.id, "container");
+  f.store.createGrant(f.owner, querier.id, sql.id, "DB", ["query"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, querier.id), expected);
+});
+
+test("a sourced chat, its App, and an App that holds its resource stay private to the owner", (t) => {
+  const f = fixture(t);
+  const { store, owner, org, db } = f;
+  const { chat, appId } = sourcedApp(f);
+  assert.deepEqual(store.chatShares.preview(owner, chat.id), { status: "private" });
+  assert.deepEqual(store.blueprints.preview(owner, appId), { status: "private" });
+  assert.deepEqual(store.appDrafts.app(owner, appId), { id: appId, private: true });
+  assert.deepEqual(store.appDrafts.apps(owner), [{ id: appId, name: "Lista de la fuente", private: true }]);
+  assert.throws(
+    () => store.appAccess.publish(org, new Map([["https://inventario.apps.localhost", appId]])),
+    StoreInputError,
+  );
+
+  const holder = store.createApp(owner, "Otra", f.workspace.id, f.bundle.id, "container");
+  store.createGrant(owner, holder.id, resourceOf(db, appId), "SOURCE", ["get"]);
+  assert.throws(
+    () => store.appAccess.publish(org, new Map([["https://otra.apps.localhost", holder.id]])),
+    StoreInputError,
+  );
+
+  const open = store.createApp(owner, "Libre", f.workspace.id, f.bundle.id, "container");
+  assert.doesNotThrow(() => store.appAccess.publish(org, new Map([["https://libre.apps.localhost", open.id]])));
+
+  const plain = store.chats.createChat(owner, { workspaceId: f.workspace.id });
+  assert.ok(plain);
+  const turn = store.chats.beginTurn(owner, plain.id, "plain", "Hola");
+  assert.equal(turn.status, "started");
+  store.chats.finishTurn(org, plain.id, turn.turn.id, "completed", "Hola");
+  assert.equal(store.chatShares.preview(owner, plain.id).status, "ready", "control: an unsourced chat previews");
+  const draft = store.appDrafts.create(owner, plain.id, {
+    version: 1,
+    kind: "checklist",
+    title: "Mudanza",
+    items: ["cajas"],
+  });
+  assert.ok(draft);
+  const created = store.appDrafts.confirm(owner, draft.draftId);
+  assert.ok(typeof created === "object");
+  assert.equal(store.blueprints.preview(owner, created.appId).status, "ready", "control: an unsourced App previews");
+  assert.deepEqual(store.appDrafts.app(owner, created.appId), { id: created.appId, private: false });
+});
+
+test("a draft made before the chat read a source is refused after the read, and new drafts need the sourced chat", (t) => {
+  const f = fixture(t);
+  const { store, owner } = f;
+  const chat = store.chats.createChat(owner, { workspaceId: f.workspace.id });
+  assert.ok(chat);
+  const draft = store.appDrafts.create(owner, chat.id, {
+    version: 1,
+    kind: "checklist",
+    title: "Mudanza",
+    items: ["cajas"],
+  });
+  assert.ok(draft);
+  const started = store.chats.beginTurn(owner, chat.id, "request", "Consulta", ["north"]);
+  assert.equal(started.status, "started");
+  assert.ok(store.chats.recordSource(owner, chat.id, started.turn.id, read(f).result));
+  assert.equal(store.appDrafts.confirm(owner, draft.draftId), "source_restricted");
+  assert.equal(
+    store.appDrafts.create(owner, chat.id, { version: 1, kind: "checklist", title: "Otra", items: ["sillas"] }),
+    undefined,
+  );
+});
+
+test("a sourced draft whose chat has no requirements still makes a sourced App", (t) => {
+  const f = fixture(t);
+  const again = sourcedAppWithoutLedger(f);
+  assert.deepEqual(requirementsOf(f.db, f.org, { kind: "app", id: again }), [unverifiable()]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, again), [unverifiable()]);
+});
+
+function sourcedAppWithoutLedger(f: Fixture): AppId {
+  const { chat, started, recorded } = read(f);
+  assert.ok(recorded);
+  f.store.chats.finishTurn(f.owner.orgId, chat.id, started.turn.id, "completed", "ok");
+  const draft = f.store.appDrafts.createFromSource(
+    f.owner,
+    chat.id,
+    { resultId: recorded.id, rowIds: [0] },
+    resolveWith(["a"]),
+  );
+  assert.ok(draft);
+  f.db.prepare("DELETE FROM data_requirement WHERE subject_kind = 'chat' AND subject_id = ?").run(chat.id);
+  const confirmed = f.store.appDrafts.confirm(f.owner, draft.id, resolveWith(["a"]));
+  assert.ok(typeof confirmed === "object");
+  return confirmed.appId;
+}
+
+test("upgrading backfills requirements and fails closed for flagged chats and seeded Apps", (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-requirements-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "control.sqlite");
+  const probe = new DatabaseSync(":memory:");
+  migrate(probe);
+  const latest = Number(probe.prepare("PRAGMA user_version").get()?.user_version);
+  probe.close();
+
+  const legacy = new DatabaseSync(file);
+  migrate(legacy, latest - 1);
+  assert.equal(Number(legacy.prepare("PRAGMA user_version").get()?.user_version), latest - 1);
+  const run = (sql: string, ...args: (string | number | null)[]) => legacy.prepare(sql).run(...args);
+  const org = "org-1";
+  run("INSERT INTO org (org_id) VALUES (?)", org);
+  run(
+    "INSERT INTO user (org_id, id, issuer, subject, email, role) VALUES (?, 'owner', 'iss', 'sub', 'o@example.test', 'member')",
+    org,
+  );
+  run("INSERT INTO workspace (org_id, id, name, owner_id) VALUES (?, 'ws', 'Taller', 'owner')", org);
+  run("INSERT INTO bundle (org_id, id, manifest, local_owner) VALUES (?, 'bundle', '{}', 0)", org);
+  const chat = (id: string, flagged: number) =>
+    run(
+      "INSERT INTO chat (org_id, id, workspace_id, owner_id, title, created_at, updated_at, externally_sourced) VALUES (?, ?, 'ws', 'owner', ?, 1, 1, ?)",
+      org,
+      id,
+      id,
+      flagged,
+    );
+  let counter = 0;
+  const result = (chatId: string, sourceId: string, label: string) => {
+    counter++;
+    const turn = `turn-${chatId}-${sourceId}`;
+    run(
+      "INSERT INTO chat_turn (org_id, chat_id, sequence, id, request_id, state, user_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'completed', 'q', 1, 1)",
+      org,
+      chatId,
+      counter,
+      turn,
+      turn,
+    );
+    const id = `00000000-0000-4000-8000-${String(counter).padStart(12, "0")}`;
+    run(
+      "INSERT INTO chat_source_result (org_id, id, turn_id, source_id, source_key, label, excerpt, rows) VALUES (?, ?, ?, ?, 'key-1', ?, 'x', '[\"a\"]')",
+      org,
+      id,
+      turn,
+      sourceId,
+      label,
+    );
+    return id;
+  };
+  const app = (id: string, seed: string | null, chatId: string, withResource = false) => {
+    run(
+      "INSERT INTO app (org_id, id, name, workspace_id, bundle_id, runtime) VALUES (?, ?, ?, 'ws', 'bundle', 'container')",
+      org,
+      id,
+      id,
+    );
+    run(
+      'INSERT INTO app_draft (org_id, id, workspace_id, owner_id, chat_id, spec, state, app_id, created_at, updated_at, source_seed) VALUES (?, ?, \'ws\', \'owner\', ?, \'{"version":1,"kind":"checklist","title":"T","items":[]}\', \'confirmed\', ?, 1, 1, ?)',
+      org,
+      `draft-${id}`,
+      chatId,
+      id,
+      seed,
+    );
+    if (withResource) {
+      run("INSERT INTO resource (org_id, id, workspace_id, type) VALUES (?, ?, 'ws', 'kv')", org, `res-${id}`);
+      run(
+        "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, revoked_at, approval) VALUES (?, ?, ?, ?, 'ITEMS', '[\"get\",\"put\"]', NULL, 'auto')",
+        org,
+        `grant-${id}`,
+        id,
+        `res-${id}`,
+      );
+    }
+  };
+  const seed = (resultId: string) =>
+    JSON.stringify({ resultId, rowIds: [0], sourceId: "north", sourceKey: "key-1", turnId: "t" });
+
+  chat("flagged-with-results", 1);
+  result("flagged-with-results", "north", "Norte");
+  result("flagged-with-results", "south", "Sur");
+  chat("flagged-empty", 1);
+  chat("clean", 0);
+  chat("seeded", 1);
+  const seeded = result("seeded", "north", "Norte");
+  app("app-seeded", seed(seeded), "seeded", true);
+  app("app-lost-chat", seed("00000000-0000-4000-8000-000000000999"), "deleted-chat");
+  chat("bad-seed", 1);
+  result("bad-seed", "north", "Norte");
+  app("app-bad-seed", "{}", "bad-seed");
+  app("app-empty-ledger-seed", JSON.stringify([]), "deleted-chat-2");
+  app("app-plain", null, "flagged-with-results");
+  legacy.close();
+
+  const store = new Store(file);
+  t.after(() => store.close());
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  const subject = (kind: "chat" | "app" | "resource", id: string) => requirementsOf(db, org, { kind, id });
+  const labels = (rows: Requirement[]) =>
+    rows.map(({ kind, sourceId, credentialRef, label }) => `${kind}:${sourceId}:${credentialRef}:${label}`);
+
+  assert.deepEqual(labels(subject("chat", "flagged-with-results")), [
+    "mcp_source:north:null:Norte",
+    "mcp_source:south:null:Sur",
+  ]);
+  assert.deepEqual(subject("chat", "flagged-empty"), [unverifiable()], "a flag with no result row gets the sentinel");
+  assert.deepEqual(subject("chat", "clean"), []);
+  assert.deepEqual(labels(subject("app", "app-seeded")), ["mcp_source:north:null:Norte"]);
+  assert.deepEqual(labels(subject("resource", "res-app-seeded")), ["mcp_source:north:null:Norte"]);
+  assert.deepEqual(
+    labels(subject("app", "app-lost-chat")),
+    ["mcp_source:north:null:Fuente no disponible"],
+    "chat deletion does not unsource the App",
+  );
+  assert.deepEqual(labels(subject("app", "app-bad-seed")), [
+    "mcp_source:north:null:Norte",
+    "unverifiable::null:Fuente no verificable",
+  ]);
+  assert.deepEqual(subject("app", "app-empty-ledger-seed"), [unverifiable()]);
+  assert.deepEqual(subject("app", "app-plain"), [], "an App from a non-seed draft was never sourced");
+
+  const owner = { id: "owner", orgId: org } as Identity;
+  const columns = db
+    .prepare("PRAGMA table_info(chat)")
+    .all()
+    .map(({ name }) => name);
+  assert.ok(!columns.includes("externally_sourced"));
+  assert.ok(
+    !db
+      .prepare("PRAGMA table_info(shell_app_spec)")
+      .all()
+      .some(({ name }) => name === "sourced"),
+  );
+  assert.deepEqual(store.chatShares.preview(owner, "flagged-empty"), { status: "private" });
+  assert.deepEqual(store.chatShares.preview(owner, "flagged-with-results"), { status: "private" });
+  for (const id of ["app-seeded", "app-lost-chat", "app-bad-seed", "app-empty-ledger-seed"] as AppId[]) {
+    assert.deepEqual(store.blueprints.preview(owner, id), { status: "private" }, id);
+    assert.equal(store.appDrafts.app(owner, id)?.private, true, id);
+    assert.throws(
+      () => store.appAccess.publish(org as never, new Map([[`https://${id}.apps.localhost`, id]])),
+      StoreInputError,
+      id,
+    );
+    const grants = {
+      sources: [
+        {
+          id: "north",
+          label: "Norte",
+          endpoint: "https://north.example/mcp",
+          method: "m",
+          credentialEnv: ref,
+          grants: [{ orgId: org, workspaceId: "ws", userId: "owner" }],
+        },
+      ],
+      credential: () => "secret",
+    };
+    const everyone = { user: owner, workspaceIds: ["ws"] };
+    assert.equal(
+      verifyRequirements(everyone, effectiveRequirements(db, org, id), grants),
+      false,
+      `${id} stays unshareable`,
+    );
+  }
+  assert.equal(
+    store.blueprints.preview(owner, "app-plain" as AppId).status,
+    "ready",
+    "control: the non-seed App still previews",
+  );
+});

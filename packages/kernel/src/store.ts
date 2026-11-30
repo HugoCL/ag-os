@@ -38,6 +38,7 @@ import { Audit } from "./audit.ts";
 import { Blueprints } from "./blueprints.ts";
 import { ChatShares } from "./chat-shares.ts";
 import { ChatStore } from "./chat-store.ts";
+import { recordRequirements } from "./data-requirements.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
@@ -138,20 +139,23 @@ export class Store {
     this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
     this.chatShares = new ChatShares(this.#db, this.chats, new RecipientGrants(this.#db, this.#audit, "chat_share"));
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
-    const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) => {
-      const { entry, files } = compileChecklist(spec, seed !== undefined);
-      const bundle = this.uploadBundle(user, entry, files, workspaceId);
-      const app = this.createApp(user, spec.title, workspaceId, bundle.id, "container");
-      const resource = this.createResource(user, workspaceId, "kv");
-      this.createGrant(user, app.id, resource.id, "ITEMS", ["get", "put"]);
-      if (seed) {
-        kv.methods.put.run(this.#db, { org: user.orgId, id: resource.id }, [
-          "items",
-          seed.map((text) => ({ text, done: false })),
-        ]);
-      }
-      return app.id;
-    };
+    const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) =>
+      this.#write(() => {
+        const { entry, files } = compileChecklist(spec, seed !== undefined);
+        const bundle = this.uploadBundle(user, entry, files, workspaceId);
+        const app = this.createApp(user, spec.title, workspaceId, bundle.id, "container");
+        const resource = this.createResource(user, workspaceId, "kv");
+        this.createGrant(user, app.id, resource.id, "ITEMS", ["get", "put"]);
+        if (seed) {
+          recordRequirements(this.#db, user.orgId, { kind: "app", id: app.id }, seed.requirements);
+          recordRequirements(this.#db, user.orgId, { kind: "resource", id: resource.id }, seed.requirements);
+          kv.methods.put.run(this.#db, { org: user.orgId, id: resource.id }, [
+            "items",
+            seed.rows.map((text) => ({ text, done: false })),
+          ]);
+        }
+        return app.id;
+      });
     this.appDrafts = new AppDrafts(this.#db, provisionChecklist);
     this.blueprints = new Blueprints(
       this.#db,

@@ -3,6 +3,7 @@ import type { AppId, Identity, WorkspaceId } from "@ag-os/protocol";
 import type { BlueprintSpec, ProvisionChecklist } from "./app-drafts.ts";
 import type { Audit } from "./audit.ts";
 import type { ChatStore } from "./chat-store.ts";
+import { effectiveRequirements } from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
 import { type RecipientGrants, shareVersion } from "./recipient-grants.ts";
 
@@ -30,14 +31,14 @@ export class Blueprints {
   preview(user: Identity, appId: string) {
     const row = this.db
       .prepare(
-        `SELECT d.spec, d.sourced
+        `SELECT d.spec
          FROM app a JOIN shell_app_spec d ON d.org_id = a.org_id AND d.app_id = a.id
          JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
          WHERE a.org_id = ? AND w.owner_id = ? AND a.id = ?`,
       )
       .get(user.orgId, user.id, appId);
     if (!row) return { status: "not_found" } as const;
-    if (row.sourced) return { status: "private" } as const;
+    if (effectiveRequirements(this.db, user.orgId, appId).length > 0) return { status: "private" } as const;
     const { version, kind, title } = JSON.parse(row.spec as string) as BlueprintSpec;
     const spec = { version, kind, title };
     return { status: "ready", spec, version: shareVersion(spec) } as const;
