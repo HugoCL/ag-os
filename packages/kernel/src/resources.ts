@@ -15,14 +15,22 @@ type ControlMethod = {
   read?: true;
   write?: true;
   addsData?: boolean;
+  discloses?: true;
   args(args: JsonValue[]): boolean;
   result(value: JsonValue): boolean;
   run(db: DatabaseSync, resource: ResourceRef, args: JsonValue[]): JsonValue;
 };
 
-type AppMethod = { addsData?: boolean; write?: true; sql: SqlMode; args(args: JsonValue[]): boolean };
+type AppMethod = {
+  addsData?: boolean;
+  write?: true;
+  discloses?: true;
+  sql: SqlMode;
+  args(args: JsonValue[]): boolean;
+};
 export type ResourceMethod = ControlMethod | AppMethod;
-export type ResourceType = { methods: Readonly<Record<string, ResourceMethod>> };
+/** `perApp` marks a type whose grant addresses the calling App's own state, so two grants to one resource share no data. */
+export type ResourceType = { perApp?: true; methods: Readonly<Record<string, ResourceMethod>> };
 
 const isKey = (value: JsonValue | undefined): value is string =>
   typeof value === "string" && value.length > 0 && value.isWellFormed() && Buffer.byteLength(value) <= KV_MAX_KEY_BYTES;
@@ -67,6 +75,7 @@ export const kv = {
     },
     delete: {
       write: true,
+      discloses: true,
       args: (args) => args.length === 1 && isKey(args[0]),
       result: (value) => typeof value === "boolean",
       run(db, resource, [key]) {
@@ -116,6 +125,7 @@ const sqlArgs = (args: JsonValue[]) =>
   (args.length === 1 || (args.length === 2 && Array.isArray(args[1])));
 
 const sqlite: ResourceType = {
+  perApp: true,
   methods: {
     query: { sql: "query", args: sqlArgs },
     exec: { addsData: true, sql: "exec", write: true, args: sqlArgs },

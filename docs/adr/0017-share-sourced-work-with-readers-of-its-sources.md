@@ -29,7 +29,18 @@ ag-os does not copy `containsRestrictedData`, `ownerInvitesOnly`, share links, t
 	- The kernel writes a chat's requirement in the same transaction as `ChatStore.recordSource`. It writes an App's requirements in the same transaction as App creation from a draft. The App copies every requirement of the draft's chat at confirm time. This is conservative, because the draft was produced in that context.
 	- Seeding a resource from source rows writes the same requirements on the resource, in the same transaction. `provisionChecklist` in `store.ts` seeds a `kv` resource this way, and the owner can grant that resource to another App with `createGrant`.
 	- The set only grows. Clearing a selection, deleting a source, or removing a source from the policy never removes a requirement. A requirement whose source left the policy is unsatisfiable, so only the owner keeps access.
-2. The **effective requirements** of an App are the union of its own requirements and those of every resource it holds or held a grant to with at least one read method. A revoked grant still counts, because the App may have copied what it read into its own state. One function computes them. `verifyRequirements` for an App always takes the effective set, and every App decision uses that function. That covers the Shell routes, the App Gateway, and the action routes. Revoking a grant removes the resource's requirements from the effective set, and it removes no row.
+2. The **effective requirements** of an App and the **resource requirements** of a resource are defined by each other. Amended on 2026-11-29.
+	- `effectiveRequirements(A)` is the App's own requirements plus `resourceRequirements(R)` for every resource R that A holds or held a grant to with at least one read method.
+	- `resourceRequirements(R)` is the resource's own requirements plus `effectiveRequirements(B)` for every App B that holds or held a grant to R with at least one write method.
+	- A method that the registry marks `write` is a write, and a method that the registry does not know is both a read and a write, so an unknown method fails closed both ways.
+	- A write method that returns resource data, such as `kv.delete`, whose result says whether a key existed, carries a `discloses` flag in the registry and counts as a read too. Write authorization does not change.
+	- A `sqlite` grant addresses the calling App's own database, so the walk never carries requirements from a `sqlite` resource to the Apps that hold a grant to it. An App that holds a read grant still takes the resource's own rows.
+	- A revoked grant still counts, because the App may have copied what it read into its own state, or copied its own state into the resource.
+	- The kernel computes both at read time, walking the grants with a visited set over `(kind, id)` so a cycle ends, and deduplicates by requirement identity. It stores nothing new.
+
+	The amendment closes a gap. A sourced App B with a write-only grant to a resource R could copy source data into R. An App C that read R then looked source-free, because R had no rows of its own. Now C inherits B's requirements.
+
+	`effectiveRequirements` stays the one entry point for an App, and `resourceRequirements` is exported for resources. `verifyRequirements` takes the set its caller passes. Every App decision path must pass `effectiveRequirements(...)`. Ticket 01 wires no caller. Ticket 02 wires the action routes, and tickets 04 and 05 wire the Shell route and the App Gateway. Ticket 03 checks chat snapshots against the snapshot's own set. Revoking a grant removes no row and changes no effective set.
 3. The identity of an `mcp_source` requirement is `(source_id, source_key, credential_ref)`.
 	- `source_id` and `source_key` are what `authorizeReferences` already matches. Two policy entries with the same endpoint and method but different ids stay distinct. An operator who changes the endpoint or method of an id changes its key.
 	- `credential_ref` is the `credentialEnv` name of the policy entry at read time. An operator who repoints the variable of an id changes the reference.
@@ -74,6 +85,7 @@ ag-os does not copy `containsRestrictedData`, `ownerInvitesOnly`, share links, t
 
 ## Consequences
 
+- Requirements flow along write grants as well as read grants. An App that reads a resource inherits the requirements of every App that writes it, through any chain of resources, so copying source data into a clean resource launders nothing.
 - The kernel gains one table, one pure function, and one backfill. Sourced chats and Apps are still refused for sharing when ticket 01 lands. Ticket 02 closes the gap on action arguments. Tickets 03 to 05 then open sourced work to entitled readers.
 - Work that was sourced before this change is never shareable. Its backfilled requirements have a NULL `credential_ref`, so no recipient passes them. The owner can read the source again in a new chat.
 - A policy edit takes effect on the next read. An operator who removes a grant ends access for every recipient who relied on it, and the recipient sees the lapse message.

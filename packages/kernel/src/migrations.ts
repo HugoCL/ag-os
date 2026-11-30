@@ -450,6 +450,86 @@ const migrations = [
       SELECT org_id, app_id, spec, 0, installed_at
       FROM blueprint_install;
   `,
+  `
+    CREATE TABLE data_requirement (
+      org_id TEXT NOT NULL REFERENCES org(org_id),
+      subject_kind TEXT NOT NULL CHECK (subject_kind IN ('chat', 'app', 'resource')),
+      subject_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      source_key TEXT NOT NULL,
+      credential_ref TEXT CHECK (credential_ref IS NULL OR credential_ref <> ''),
+      label TEXT NOT NULL,
+      recorded_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX data_requirement_identity ON data_requirement
+      (org_id, subject_kind, subject_id, kind, source_id, source_key, ifnull(credential_ref, ''));
+
+    INSERT INTO data_requirement
+      SELECT c.org_id, 'chat', c.id, 'mcp_source', s.source_id, s.source_key, NULL, s.label,
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      FROM chat_source_result s
+      JOIN chat_turn t ON t.org_id = s.org_id AND t.id = s.turn_id
+      JOIN chat c ON c.org_id = t.org_id AND c.id = t.chat_id
+      WHERE s.source_id <> '' AND s.source_key <> '' ORDER BY s.rowid
+      ON CONFLICT DO NOTHING;
+    INSERT INTO data_requirement
+      SELECT c.org_id, 'chat', c.id, 'unverifiable', '', '', NULL, 'Fuente no verificable',
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      FROM chat c
+      WHERE c.externally_sourced = 1 AND NOT EXISTS (
+        SELECT 1 FROM data_requirement q WHERE q.org_id = c.org_id AND q.subject_kind = 'chat' AND q.subject_id = c.id)
+      ON CONFLICT DO NOTHING;
+
+    INSERT INTO data_requirement
+      SELECT q.org_id, 'app', d.app_id, q.kind, q.source_id, q.source_key, q.credential_ref, q.label,
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      FROM app_draft d
+      JOIN data_requirement q ON q.org_id = d.org_id AND q.subject_kind = 'chat' AND q.subject_id = d.chat_id
+      WHERE d.source_seed IS NOT NULL AND d.app_id IS NOT NULL
+      ORDER BY q.rowid
+      ON CONFLICT DO NOTHING;
+    INSERT INTO data_requirement
+      SELECT d.org_id, 'app', d.app_id, 'mcp_source',
+             json_extract(d.source_seed, '$.sourceId'), json_extract(d.source_seed, '$.sourceKey'), NULL,
+             COALESCE((SELECT s.label FROM chat_source_result s
+                       WHERE s.org_id = d.org_id AND s.id = json_extract(d.source_seed, '$.resultId')),
+                      'Fuente no disponible'),
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      FROM app_draft d
+      WHERE d.source_seed IS NOT NULL AND d.app_id IS NOT NULL
+        AND json_type(d.source_seed, '$.sourceId') = 'text' AND length(json_extract(d.source_seed, '$.sourceId')) > 0
+        AND json_type(d.source_seed, '$.sourceKey') = 'text' AND length(json_extract(d.source_seed, '$.sourceKey')) > 0
+      ON CONFLICT DO NOTHING;
+    INSERT INTO data_requirement
+      SELECT d.org_id, 'app', d.app_id, 'unverifiable', '', '', NULL, 'Fuente no verificable',
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      FROM app_draft d
+      WHERE d.source_seed IS NOT NULL AND d.app_id IS NOT NULL
+        AND NOT COALESCE(
+          json_type(d.source_seed, '$.sourceId') = 'text' AND length(json_extract(d.source_seed, '$.sourceId')) > 0
+          AND json_type(d.source_seed, '$.sourceKey') = 'text' AND length(json_extract(d.source_seed, '$.sourceKey')) > 0,
+          0)
+      ON CONFLICT DO NOTHING;
+    INSERT INTO data_requirement
+      SELECT q.org_id, 'resource', g.resource_id, q.kind, q.source_id, q.source_key, q.credential_ref, q.label,
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      FROM data_requirement q
+      JOIN capability_grant g ON g.org_id = q.org_id AND g.app_id = q.subject_id AND g.binding = 'ITEMS'
+      WHERE q.subject_kind = 'app'
+        AND g.rowid = (SELECT min(f.rowid) FROM capability_grant f
+                       WHERE f.org_id = g.org_id AND f.app_id = g.app_id AND f.binding = 'ITEMS')
+      ON CONFLICT DO NOTHING;
+
+    DROP VIEW shell_app_spec;
+    CREATE VIEW shell_app_spec AS
+      SELECT d.org_id, d.app_id, d.spec, d.updated_at
+      FROM app_draft d WHERE d.app_id IS NOT NULL
+      UNION ALL
+      SELECT org_id, app_id, spec, installed_at
+      FROM blueprint_install;
+    ALTER TABLE chat DROP COLUMN externally_sourced;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {
@@ -464,12 +544,12 @@ export function transaction<T>(db: DatabaseSync, write: () => T): T {
   }
 }
 
-export function migrate(db: DatabaseSync): void {
+export function migrate(db: DatabaseSync, upTo = migrations.length): void {
   transaction(db, () => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
     if (version > migrations.length) throw new Error("La base de datos requiere una versión más reciente del kernel.");
     for (const [index, migration] of migrations.entries()) {
-      if (index < version) continue;
+      if (index < version || index >= upTo) continue;
       if (typeof migration === "string") db.exec(migration);
       else migration(db);
       db.exec(`PRAGMA user_version = ${index + 1}`);
