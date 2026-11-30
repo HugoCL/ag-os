@@ -1,7 +1,7 @@
 import { defaultPreset, presets } from "virtual:ag-os-theme";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
@@ -9,10 +9,11 @@ import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
-import { restoreTheme, saveTheme, type ThemeMode, type ThemeSelection, themeModes, themeStorageKey } from "./theme.ts";
+import { restoreTheme, saveTheme, type ThemeSelection, themeStorageKey } from "./theme.ts";
+import { Dialog, ThemeSettings } from "./ui";
 import { UiSurfacePart } from "./ui-surface-part";
 import "virtual:ag-os-theme.css";
-import "./theme.css";
+import "./legacy.css";
 
 const loginPath = "/auth/shell/login";
 const suggestions = ["Ayúdame a organizar mis ideas", "Explícame algo nuevo", "Dame ideas para empezar"];
@@ -472,60 +473,8 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   );
 }
 
-const modeLabels: Record<ThemeMode, string> = { light: "Claro", dark: "Oscuro", system: "Sistema" };
-
-function Settings({
-  ref,
-  theme,
-  onChange,
-}: {
-  ref: Ref<HTMLDialogElement>;
-  theme: ThemeSelection;
-  onChange: (theme: ThemeSelection) => void;
-}) {
-  return (
-    <dialog ref={ref} className="settings" aria-labelledby="settings-heading">
-      <h2 id="settings-heading">Configuración</h2>
-      <fieldset>
-        <legend>Tema</legend>
-        {presets.map(({ id, name, logo }) => (
-          <label key={id} className="choice">
-            <input
-              type="radio"
-              name="preset"
-              checked={theme.preset === id}
-              onChange={() => onChange({ ...theme, preset: id })}
-            />
-            <img src={logo} alt="" width="24" height="24" />
-            {name}
-          </label>
-        ))}
-      </fieldset>
-      <fieldset>
-        <legend>Apariencia</legend>
-        {themeModes.map((mode) => (
-          <label key={mode} className="choice">
-            <input
-              type="radio"
-              name="mode"
-              checked={theme.mode === mode}
-              onChange={() => onChange({ ...theme, mode })}
-            />
-            {modeLabels[mode]}
-          </label>
-        ))}
-      </fieldset>
-      <form method="dialog">
-        <button className="primary" type="submit">
-          Listo
-        </button>
-      </form>
-    </dialog>
-  );
-}
-
 function Shell() {
-  const settings = useRef<HTMLDialogElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [theme, setTheme] = useState(() =>
     restoreTheme(
       () => localStorage.getItem(themeStorageKey),
@@ -660,13 +609,7 @@ function Shell() {
           </span>
         </div>
         <div className="header-actions">
-          <button
-            type="button"
-            onClick={() => {
-              settings.current?.showModal();
-              settings.current?.querySelector<HTMLInputElement>("input:checked")?.focus();
-            }}
-          >
+          <button type="button" onClick={() => setSettingsOpen(true)}>
             Configuración
           </button>
           {session === "signed-in" && (
@@ -676,7 +619,9 @@ function Shell() {
           )}
         </div>
       </header>
-      <Settings ref={settings} theme={theme} onChange={changeTheme} />
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen} title="Configuración" size="sm">
+        <ThemeSettings presets={presets} preset={theme.preset} mode={theme.mode} onChange={changeTheme} />
+      </Dialog>
       {session === "signed-in" ? (
         <div className="workspace-shell">
           <aside id="chat-rail" className={`rail ${railOpen ? "is-open" : ""}`} aria-label="Navegación">
