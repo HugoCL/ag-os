@@ -314,7 +314,10 @@ output {
 .eyebrow {
   margin: 0;
   color: var(--primary);
+  font-family: var(--font-mono);
+  font-size: 0.65625rem;
   font-weight: 650;
+  letter-spacing: 0.07em;
 }
 a.eyebrow {
   color: var(--signal);
