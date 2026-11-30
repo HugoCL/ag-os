@@ -286,7 +286,7 @@ test("an upgraded database keeps its chats without a profile and they still take
   const dir = mkdtempSync(join(homedir(), ".agos-profiles-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "control.sqlite");
-  const [org, userId, workspace, chat] = ["org", "user", "workspace", "chat"].map(() => randomUUID());
+  const [org, userId, workspace, chat] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
   {
     using db = new DatabaseSync(path);
     for (const migration of migrations.slice(0, -1)) {
@@ -324,7 +324,7 @@ test("an upgraded database keeps its chats without a profile and they still take
     Date.now() + 60_000,
   );
   const owner = store.identity.authenticate(scope, "https://issuer.example", "session", token);
-  assert.ok(owner && chat);
+  assert.ok(owner);
   assert.equal(store.chats.pinnedProfile(owner, chat), undefined);
   assert.equal(store.chats.getChat(owner, chat)?.turns.length, 1);
   const turn = store.chats.beginTurn(owner, chat, "r2", "Sigue", [], true, () => true);
