@@ -269,4 +269,4 @@ Ticket 02 of the kernel spine settled all five with the prototype in `spikes/iso
 
 ## Not designed yet
 
-A multi-provider model gateway, write connectors and approval simulation, verification of user-delegated source credentials for sharing, workflows, and the context library. The web Shell, single-endpoint Agent adapter, read-only MCP sources, private chat snapshots, Blueprint sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.
+A multi-provider model gateway, write connectors and approval simulation, verification of user-delegated source credentials for sharing, and the context library. Workflows, live refresh, and presence are specified in `.scratch/live-apps/spec.md` and ADR 0020. The web Shell, single-endpoint Agent adapter, read-only MCP sources, private chat snapshots, Blueprint sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.
