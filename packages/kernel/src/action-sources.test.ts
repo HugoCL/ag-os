@@ -255,10 +255,14 @@ test("an App with no effective requirements behaves as before for owners and adm
 test("the policy is read at most once per request and only for a non-owner who meets a sourced App", async (t) => {
   const f = fixture(t);
   await pendingChecklistWrite(f);
-  f.store.listActions(f.owner, undefined, f.snapshot);
+  await pendingChecklistWrite(f);
+  const asOwner = f.store.listActions(f.owner, undefined, f.snapshot);
+  assert.equal(asOwner.length, 2);
   assert.equal(f.reads(), 0);
-  f.store.listActions(f.admin, undefined, f.snapshot);
-  assert.equal(f.reads(), 1);
+  const asAdmin = f.store.listActions(f.admin, undefined, f.snapshot);
+  assert.equal(asAdmin.length, 2);
+  assert.ok(asAdmin.every((action) => action.args.length === 0));
+  assert.equal(f.reads(), 1, "two sourced Apps share one read");
 });
 
 test("a workspace filter does not widen what an admin sees", async (t) => {
