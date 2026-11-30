@@ -1,0 +1,2 @@
+/* The pre-Precise styles sit in a lower cascade layer, so a ui/ primitive wins over their element rules. */
+@import "./theme.css" layer(legacy);

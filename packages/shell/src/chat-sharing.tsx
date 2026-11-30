@@ -4,7 +4,7 @@ import { Message, MessageContent } from "./message";
 
 type Snapshot = { title: string; messages: { role: "user" | "assistant"; text: string }[] };
 type BlueprintSpec = Pick<AppSpec, "version" | "kind" | "title">;
-type Preview = ({ snapshot: Snapshot } | { spec: BlueprintSpec }) & { version: string };
+type Preview = ({ snapshot: Snapshot; sources: string[] } | { spec: BlueprintSpec }) & { version: string };
 type Grant = { id: string; title: string; recipientEmail: string; createdAt: number; revokedAt: number | null };
 export type ShareTarget = { kind: "chat" | "blueprint"; id?: string };
 
@@ -162,6 +162,19 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
           ) : (
             <>
               <p>Se compartirá solo esta copia de texto. No incluye futuros mensajes ni acceso al chat original.</p>
+              {preview.sources.length > 0 && (
+                <>
+                  <p>
+                    Este chat leyó datos de estas fuentes. Solo podrá abrir la copia quien pueda leerlas directamente.
+                    Si pierde ese acceso, no podrá volver a abrir la copia.
+                  </p>
+                  <ul aria-label="Fuentes del chat">
+                    {preview.sources.map((label) => (
+                      <li key={label}>{label}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
               <div className="snapshot-preview">
                 <h3>{preview.snapshot.title}</h3>
                 <SnapshotTranscript snapshot={preview.snapshot} />
@@ -368,13 +381,14 @@ export function SharedBlueprint({ id, loginPath }: { id: string; loginPath: stri
   );
 }
 export function SharedChat({ id, loginPath }: { id: string; loginPath: string }) {
-  const [view, setView] = useState<Snapshot | "loading" | "signed-out" | "denied" | "error">("loading");
+  const [view, setView] = useState<Snapshot | "loading" | "signed-out" | "denied" | "lapsed" | "error">("loading");
   useEffect(() => {
     const controller = new AbortController();
+    const failures: Record<number, typeof view> = { 401: "signed-out", 403: "lapsed", 404: "denied" };
     fetch(apiPath(id), { signal: controller.signal })
       .then(async (response) => {
         if (response.ok) setView((await response.json()) as Snapshot);
-        else setView(response.status === 401 ? "signed-out" : response.status === 404 ? "denied" : "error");
+        else setView(failures[response.status] ?? "error");
       })
       .catch(() => {
         if (!controller.signal.aborted) setView("error");
@@ -406,6 +420,13 @@ export function SharedChat({ id, loginPath }: { id: string; loginPath: string })
               <p className="eyebrow">Acceso denegado</p>
               <h1>Chat compartido no disponible</h1>
               <p className="muted">No tienes acceso a esta copia o el enlace ya no está disponible.</p>
+            </div>
+          )}
+          {view === "lapsed" && (
+            <div role="alert">
+              <p className="eyebrow">Acceso denegado</p>
+              <h1>Chat compartido no disponible</h1>
+              <p className="muted">No tienes acceso a las fuentes de este contenido</p>
             </div>
           )}
           {view === "error" && <p role="alert">No se pudo cargar la copia compartida.</p>}

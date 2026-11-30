@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { AppId, AuditEvent, AuditKind, Identity, JsonValue, OrgId, UserId } from "@ag-os/protocol";
 import { API_TOKEN, StoreInputError, sha256 } from "@ag-os/protocol";
+import { effectiveRequirements } from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
 
 /** One exact HTTPS origin that serves one kernel App until the operator removes it. */
@@ -61,11 +62,7 @@ export class AppAccess {
         if (!this.#db.prepare("SELECT 1 FROM app WHERE org_id = ? AND id = ?").get(org, appId)) {
           throw new StoreInputError(`La ruta ${origin} apunta a una app que no existe.`);
         }
-        if (
-          this.#db
-            .prepare("SELECT 1 FROM app_draft WHERE org_id = ? AND app_id = ? AND source_seed IS NOT NULL")
-            .get(org, appId)
-        ) {
+        if (effectiveRequirements(this.#db, org, appId).length > 0) {
           throw new StoreInputError(`La ruta ${origin} apunta a una app privada de una fuente.`);
         }
         this.#db

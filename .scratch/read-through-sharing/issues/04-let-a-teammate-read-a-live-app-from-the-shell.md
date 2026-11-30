@@ -2,7 +2,7 @@
 
 **What to build:** An owner shares a running, unpublished App with a named teammate at the `reader` level. The teammate opens it in the Shell and sees its live state. The teammate cannot change it, and the kernel refuses a write whatever the App does. A sourced App opens only for a teammate who can read its sources.
 
-**Blocked by:** [01](./01-record-what-each-chat-and-app-was-built-from.md), [02](./02-hide-sourced-action-arguments-from-people-who-cannot-read-the-sources.md). [ADR 0018](../../../docs/adr/0018-let-a-teammate-use-a-live-app.md) is accepted.
+**Blocked by:** [01](./01-record-what-each-chat-and-app-was-built-from.md), [02](./02-hide-sourced-action-arguments-from-people-who-cannot-read-the-sources.md). [ADR 0018](../../../docs/adr/0018-let-a-teammate-use-a-live-app.md) is accepted. Also blocked by live-apps tickets 01 (invocation ids) and 02 (per-App writer gate, `read_only_caller`) from ADR 0020 on branch `t3/convex-backend-multiplayer-flows`.
 
 **Status:** open
 
@@ -23,3 +23,4 @@
 - [ ] Unit. Cover the behavior above for a source-free App and a sourced App, and run `pnpm check`. A write attempt by a reader is refused by `dispatch` with the refusal code, and the test fails without the check. Add a control in which the owner's same write succeeds. Cover the owner path, a recipient of another org, a revoked share, and a revoke and a ledger growth while a request is pending. Add denied-recipient tests for list and error responses. Add a control in which an entitled recipient reads the App, and one in which growth does not deny a recipient who is entitled to every new requirement. Add upgrade tests in both landing orders with [03](./03-share-a-sourced-chat-snapshot.md), with existing snapshots and installed Blueprints.
 - [ ] Live. With two users, share a source-free app at `reader`, open it as the recipient, and see the owner's change appear. See a write attempt by the recipient refused. With the MCP fixture, open a sourced app as an entitled teammate and see a non-entitled teammate refused. Revoke and see access end. Record a screenshot or video for operator review.
 - [ ] Perf. Measure p95 of the first app read on the parent and on this change with the same fixture. Fail above 5 ms added on the recipient path, and above a 20% regression on the owner path.
+- [ ] Preserve `recipient_grant.requirements` unchanged through any table rebuild. Verify it with upgrade tests in both landing orders with 03 that run the real `migrate`, with a snapshot that holds a non-empty requirement set and an installed Blueprint whose foreign key stays valid.
