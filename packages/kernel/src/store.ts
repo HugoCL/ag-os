@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type AgentProfile, agentProfiles } from "@ag-os/agent";
+import { type AgentProfile, agentProfiles, defaultAgentProfileId } from "@ag-os/agent";
 import type {
   Action,
   ActionId,
@@ -219,6 +219,9 @@ export class Store {
     const { org, actor } = scopeOf(scope);
     const profile = this.#agentProfiles.find((candidate) => candidate.id === id);
     if (!profile || typeof enabled !== "boolean") throw new StoreInputError("Agente o estado no válido.");
+    if (profile.id === defaultAgentProfileId && !enabled) {
+      throw new StoreInputError("El agente predeterminado no se puede desactivar.");
+    }
     const detail = { id: profile.id, enabled };
     return transaction(this.#db, () => {
       this.#policy.setAgentProfile(org, detail.id, enabled);

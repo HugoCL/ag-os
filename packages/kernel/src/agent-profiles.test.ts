@@ -134,3 +134,20 @@ test("a failed audit insert rolls back turning a profile off", (t) => {
   assert.throws(() => store.setAgentProfile(org, "listas", false), /audit unavailable/);
   assert.ok(store.agentProfiles(org).some(({ id }) => id === "listas"));
 });
+
+test("the default profile cannot be turned off, and the refusal writes no policy row and no audit event", (t) => {
+  const { store, org, path } = fixture(t);
+  using db = new DatabaseSync(path);
+  const rows = () => ({
+    policy: db
+      .prepare("SELECT key FROM org_policy WHERE org_id = ? AND key LIKE 'agent:%'")
+      .all(org)
+      .map(({ key }) => key),
+    audit: store.listAudit(org, { kind: "admin.agent_profile" }),
+  });
+  assert.throws(() => store.setAgentProfile(org, "asistente", false), /El agente predeterminado no se puede desactivar\./);
+  assert.deepEqual(rows(), { policy: [], audit: [] });
+  assert.ok(store.agentProfiles(org).some(({ id }) => id === "asistente"));
+  store.setAgentProfile(org, "listas", false);
+  assert.deepEqual(rows().policy, ["agent:listas"]);
+});
