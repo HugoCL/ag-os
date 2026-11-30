@@ -81,6 +81,17 @@ export class Policy {
     this.#set(org, `resource:${type}`, Number(enabled));
   }
 
+  disabledAgentProfiles(org: OrgId) {
+    const rows = this.#db
+      .prepare("SELECT substr(key, 7) AS id FROM org_policy WHERE org_id = ? AND key LIKE 'agent:%' AND value = 0")
+      .all(org);
+    return new Set(rows.map(({ id }) => id as string));
+  }
+
+  setAgentProfile(org: OrgId, id: string, enabled: boolean) {
+    this.#set(org, `agent:${id}`, Number(enabled));
+  }
+
   limit(org: OrgId, key: Limit) {
     const upper = this.#bounds.maximum[key];
     return Math.min(this.#get(org, key) ?? upper, upper);

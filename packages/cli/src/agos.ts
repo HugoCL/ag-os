@@ -60,6 +60,7 @@ const usage = `Uso:
   agos token revoke <token-id>
   agos identity show
   agos admin resource-type <kv|sqlite> <on|off>
+  agos admin agent <perfil-id> <on|off>
   agos admin limit <nombre> <valor>
   agos admin retention <días>
   agos admin users
@@ -260,6 +261,11 @@ function command([group, action, ...args]: string[]): Invoke {
     case "admin resource-type":
       if (args.length === 2 && first && (second === "on" || second === "off")) {
         return admin((api) => api.setResourceType(first, second === "on"));
+      }
+      break;
+    case "admin agent":
+      if (args.length === 2 && first && (second === "on" || second === "off")) {
+        return admin((api) => api.setAgentProfile(first, second === "on"));
       }
       break;
     case "admin limit":

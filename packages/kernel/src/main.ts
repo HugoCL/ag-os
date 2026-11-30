@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { modelConfig } from "@ag-os/agent";
+import { agentProfiles, modelConfig } from "@ag-os/agent";
 import { createContainerDriver } from "@ag-os/driver-container";
 import { createIsolateDriver } from "@ag-os/driver-isolate";
 import { LOCAL_HOST, localOwnerConfig, RPC_PATH } from "@ag-os/protocol";
@@ -19,7 +19,7 @@ try {
   const sources = devLocalOwner ? undefined : sourcePolicy();
   const options = {
     ...config,
-    storeOptions: { bounds: policyBounds() },
+    storeOptions: { bounds: policyBounds(), agentProfiles: agentProfiles() },
     drivers: {
       container: () => {
         const workDir = join(config.dir, "runtime");

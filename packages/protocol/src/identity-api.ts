@@ -10,6 +10,7 @@ export type ApiToken = { id: string; name: string; expiresAt: string };
 export interface AdminApi {
   listAudit(filter?: AuditFilter): AuditEvent[];
   setResourceType(type: string, enabled: boolean): { type: string; enabled: boolean };
+  setAgentProfile(id: string, enabled: boolean): { id: string; enabled: boolean };
   setLimit(name: string, value: number): { name: string; value: number };
   setRetention(days: number): { days: number };
   listUsers(): Identity[];

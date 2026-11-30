@@ -76,6 +76,9 @@ class AdminTarget extends RpcTarget implements AdminApi {
   setResourceType(type: unknown, enabled: unknown) {
     return this.#store.setResourceType(this.#scope(), type, enabled);
   }
+  setAgentProfile(id: unknown, enabled: unknown) {
+    return this.#store.setAgentProfile(this.#scope(), id, enabled);
+  }
   setLimit(name: unknown, value: unknown) {
     return this.#store.setLimit(this.#scope(), name, value);
   }

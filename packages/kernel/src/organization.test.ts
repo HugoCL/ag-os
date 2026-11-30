@@ -996,6 +996,29 @@ test("Shell only exposes draft capability to a signed-in user and defaults it of
   assert.equal(((await response.json()) as { appDraftEnabled: boolean }).appDraftEnabled, false);
 });
 
+test("Agentes lists the org's profiles and an org admin turns one off over RPC", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  assert.equal((await app.request("/shell/api/agents")).status, 401);
+  const adminCookie = await app.signIn(adminEmail);
+  const memberCookie = await app.signIn("member@example.test");
+  const listed = async () => {
+    const response = await app.request("/shell/api/agents", { headers: { cookie: memberCookie } });
+    assert.equal(response.status, 200);
+    return ((await response.json()) as { agents: { id: string }[] }).agents.map(({ id }) => id);
+  };
+  assert.deepEqual(await listed(), ["asistente", "fuentes", "listas"]);
+  assert.equal(await (await app.rpc({ cookie: memberCookie })).admin(), null);
+  const admin = await (await app.rpc({ cookie: adminCookie })).admin();
+  assert.ok(admin);
+  assert.deepEqual(await admin.setAgentProfile("listas", false), { id: "listas", enabled: false });
+  assert.deepEqual(await listed(), ["asistente", "fuentes"]);
+  const [event] = await admin.listAudit({ kind: "admin.agent_profile" });
+  assert.deepEqual(event?.detail, { id: "listas", enabled: false });
+  await assert.rejects(async () => admin.setAgentProfile("desconocido", false), /Agente o estado no válido/);
+});
+
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {
   const issuer = await startIssuer();
   t.after(() => issuer.close());
