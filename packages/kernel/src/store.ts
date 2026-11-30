@@ -611,16 +611,19 @@ export class Store {
         return null;
       }
       if (decision === "approve" && ["approved", "applying", "applied", "failed"].includes(action.state)) {
-        return { action, apply: false };
+        return { action, apply: false, appId, ownerId };
       }
       const expected = decision === "retry" || decision === "drop" ? "unknown" : "proposed";
       if (action.state !== expected) throw new StoreInputError("Transición de acción no permitida.");
       const apply = decision === "approve" || decision === "retry";
       action.state = this.#moveAction(org, action.id, apply ? "approved" : "denied", actor ?? "local-owner", decision);
-      return { action, apply };
+      return { action, apply, appId, ownerId };
     });
     if (!outcome) throw new StoreInputError(SOURCES_DENIED);
-    return outcome.apply ? this.#applyAction(org, outcome.action) : outcome.action;
+    if (!outcome.apply) return outcome.action;
+    const applied = await this.#applyAction(org, outcome.action);
+    const stillBarred = this.#actionBar(scope, snapshot)(outcome.appId, outcome.ownerId) !== null;
+    return stillBarred ? { ...applied, args: [] } : applied;
   }
 
   async recoverActions(): Promise<void> {

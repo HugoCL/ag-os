@@ -202,6 +202,30 @@ test("a policy edit takes effect on the next list and decision", async (t) => {
   assert.equal((await f.store.decideAction(f.entitled, actionId, "deny", f.snapshot)).state, "denied");
 });
 
+test("an approval that applies after the admin loses the policy grant returns no arguments, and the decision stands", async (t) => {
+  const f = fixture(t);
+  const { actionId } = await pendingChecklistWrite(f);
+  let reads = 0;
+  const losesGrantAfterDecision = () => {
+    reads += 1;
+    return reads === 1 ? f.policy : { ...f.policy, sources: [] };
+  };
+  const decided = await f.store.decideAction(f.entitled, actionId, "approve", losesGrantAfterDecision);
+  assert.equal(decided.state, "applied", "the decision was authorized when made");
+  assert.deepEqual(decided.args, []);
+  assert.equal(reads, 2, "the check ran again once the apply finished");
+  assert.deepEqual(f.store.listActions(f.owner, undefined, f.snapshot)[0]?.args, ["items", items], "control: owner");
+  assert.deepEqual((await f.store.decideAction(f.owner, actionId, "approve", f.snapshot)).args, ["items", items]);
+});
+
+test("control: an approval keeps its arguments for an admin who still holds the policy grant", async (t) => {
+  const f = fixture(t);
+  const { actionId } = await pendingChecklistWrite(f);
+  const decided = await f.store.decideAction(f.entitled, actionId, "approve", f.snapshot);
+  assert.equal(decided.state, "applied");
+  assert.deepEqual(decided.args, ["items", items]);
+});
+
 test("an omitted policy snapshot denies every non-owner", async (t) => {
   const f = fixture(t);
   const { actionId } = await pendingChecklistWrite(f);
