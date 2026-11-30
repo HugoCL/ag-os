@@ -45,7 +45,8 @@ select {
   background: var(--card);
   padding: 0.55rem var(--space);
 }
-/* Field edges use --input: in Precise, --border is a decorative hairline. */
+/* Control edges use --input: in Precise, --border is a decorative hairline. */
+button,
 textarea,
 select {
   border-color: var(--input);
