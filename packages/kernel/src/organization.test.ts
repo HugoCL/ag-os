@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
@@ -461,6 +461,24 @@ test("sourced chat history cannot reach an external model without opt-in, even w
   assert.equal(allowedReply.status, 200);
   await allowedReply.text();
   assert.match(JSON.stringify(model.calls[2]), /Private source text/);
+});
+
+test("the Shell serves its bundled fonts from its own origin", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const built = new URL("../../shell/dist/assets/", import.meta.url);
+  const fonts = readdirSync(built).filter((name) => name.endsWith(".woff2"));
+  assert.equal(fonts.length, 2, "Build the Shell before this test.");
+  for (const name of fonts) {
+    const response = await app.request(`/shell/assets/${name}`);
+    assert.equal(response.status, 200, name);
+    assert.equal(response.headers.get("content-type"), "font/woff2");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.match(response.headers.get("content-security-policy") ?? "", /^default-src 'self';/);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), readFileSync(new URL(name, built)));
+  }
+  assert.equal((await app.request("/shell/assets/missing.woff")).status, 404);
 });
 
 test("Shell shares the OIDC session and starts only authorized, bounded and cancellable replies", async (t) => {
