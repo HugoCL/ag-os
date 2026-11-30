@@ -491,11 +491,13 @@ test("a method the registry does not know counts as both a read and a write", (t
   assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), [], "control: a known read method does not write");
 });
 
-test("a sourced chat, its App, and an App that holds its resource stay private to the owner", (t) => {
+test("a sourced chat previews its source labels, and its App and an App that holds its resource stay private", (t) => {
   const f = fixture(t);
   const { store, owner, org, db } = f;
   const { chat, appId } = sourcedApp(f);
-  assert.deepEqual(store.chatShares.preview(owner, chat.id), { status: "private" });
+  const preview = store.chatShares.preview(owner, chat.id);
+  assert.ok(preview.status === "ready");
+  assert.deepEqual(preview.sources, ["Norte"]);
   assert.deepEqual(store.blueprints.preview(owner, appId), { status: "private" });
   assert.deepEqual(store.appDrafts.app(owner, appId), { id: appId, private: true });
   assert.deepEqual(store.appDrafts.apps(owner), [{ id: appId, name: "Lista de la fuente", private: true }]);
@@ -712,8 +714,13 @@ test("upgrading backfills requirements and fails closed for flagged chats and se
       .all()
       .some(({ name }) => name === "sourced"),
   );
-  assert.deepEqual(store.chatShares.preview(owner, "flagged-empty"), { status: "private" });
-  assert.deepEqual(store.chatShares.preview(owner, "flagged-with-results"), { status: "private" });
+  const flagged = store.chatShares.preview(owner, "flagged-with-results");
+  assert.ok(flagged.status === "ready");
+  assert.deepEqual(flagged.sources, ["Norte", "Sur"]);
+  assert.ok(
+    flagged.requirements.every(({ credentialRef }) => credentialRef === null),
+    "a backfilled chat names no credential, so no recipient passes it",
+  );
   for (const id of ["app-seeded", "app-lost-chat", "app-bad-seed", "app-empty-ledger-seed"] as AppId[]) {
     assert.deepEqual(store.blueprints.preview(owner, id), { status: "private" }, id);
     assert.equal(store.appDrafts.app(owner, id)?.private, true, id);

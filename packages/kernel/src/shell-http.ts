@@ -184,16 +184,17 @@ export function createShell(
         const chatId = shareMatch[1];
         const unavailable = {
           not_found: [404, "Chat no disponible."],
-          private: [409, "Los chats con datos de fuentes no se pueden compartir."],
           empty: [409, "Aún no hay mensajes para compartir."],
           streaming: [409, "Espera a que termine la respuesta para compartir."],
           changed: [409, "El chat cambió. Revisa la vista previa antes de compartir."],
           recipient_unavailable: [404, "Destinatario no disponible."],
+          recipient_cannot_read: [403, "Esta persona no puede leer todas las fuentes de este chat"],
         } as const;
         if (request.method === "GET") {
           const result = chatShares.preview(user, chatId);
           if (result.status === "ready") {
-            return sendJson(response, 200, { snapshot: result.snapshot, version: result.version });
+            const { snapshot, sources, version } = result;
+            return sendJson(response, 200, { snapshot, sources, version });
           }
           const [status, error] = unavailable[result.status];
           return sendJson(response, status, { error });
@@ -219,8 +220,11 @@ export function createShell(
       const sharedId = path.match(/^\/shell\/api\/shared-chats\/([0-9a-f-]{36})$/u)?.[1];
       if (sharedId) {
         if (request.method === "GET") {
-          const snapshot = chatShares.grants.read(user, sharedId);
-          if (snapshot) return sendJson(response, 200, snapshot);
+          const read = chatShares.grants.read(user, sharedId);
+          if (read.status === "ready") return sendJson(response, 200, read.payload);
+          if (read.status === "denied") {
+            return sendJson(response, 403, { error: "No tienes acceso a las fuentes de este contenido" });
+          }
         }
         if (request.method === "DELETE" && chatShares.grants.revoke(user, sharedId))
           return response.writeHead(204).end();
@@ -232,6 +236,7 @@ export function createShell(
         const unavailable = {
           not_found: [404, "App no disponible."],
           private: [409, "Las apps con datos de fuentes no se pueden compartir."],
+          recipient_cannot_read: [409, "Las apps con datos de fuentes no se pueden compartir."],
           changed: [409, "La app cambió. Revisa la vista previa antes de compartir."],
           recipient_unavailable: [404, "Destinatario no disponible."],
         } as const;
@@ -263,8 +268,8 @@ export function createShell(
       if (blueprint?.[1]) {
         const [, id, install] = blueprint;
         if (!install && request.method === "GET") {
-          const spec = blueprints.grants.read(user, id);
-          if (spec) return sendJson(response, 200, { spec });
+          const read = blueprints.grants.read(user, id);
+          if (read.status === "ready") return sendJson(response, 200, { spec: read.payload });
         } else if (!install && request.method === "DELETE" && blueprints.grants.revoke(user, id)) {
           return response.writeHead(204).end();
         } else if (install && request.method === "POST") {

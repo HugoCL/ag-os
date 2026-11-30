@@ -49,14 +49,15 @@ export class Blueprints {
       const preview = this.preview(user, appId);
       if (preview.status !== "ready") return preview;
       if (preview.version !== version) return { status: "changed" } as const;
-      return this.grants.issue(user, email, preview.spec);
+      return this.grants.issue(user, email, preview.spec, []);
     });
   }
 
   install(user: Identity, shareId: string, requestedWorkspace: WorkspaceId | null, requestId: string) {
     return transaction(this.db, () => {
-      const spec = this.grants.read(user, shareId);
-      if (!spec || (requestedWorkspace && !this.chats.ownsWorkspace(user, requestedWorkspace))) return "not_found";
+      const read = this.grants.read(user, shareId);
+      if (read.status !== "ready" || (requestedWorkspace && !this.chats.ownsWorkspace(user, requestedWorkspace)))
+        return "not_found";
       const existing = this.db
         .prepare(
           `SELECT app_id, share_id, workspace_id FROM blueprint_install
@@ -71,6 +72,7 @@ export class Blueprints {
         return { appId: existing.app_id as AppId };
       }
       const workspaceId = requestedWorkspace ?? this.chats.ensureWorkspace(user).id;
+      const spec = read.payload;
       const appId = this.provision(user, workspaceId, spec);
       this.db
         .prepare(

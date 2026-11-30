@@ -38,7 +38,7 @@ import { AppDrafts, compileChecklist, type ProvisionChecklist } from "./app-draf
 import { Audit } from "./audit.ts";
 import { Blueprints } from "./blueprints.ts";
 import { ChatShares } from "./chat-shares.ts";
-import { type PolicySnapshot, policySnapshot } from "./chat-sources.ts";
+import { type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
 import {
   type Recipient,
@@ -112,6 +112,8 @@ export type StoreOptions = {
   limits?: Partial<HostLimits>;
   freeDiskFraction?: () => number;
   clock?: () => number;
+  /** The one source policy reader. Recipient checks read it on every read. */
+  sources?: ReturnType<typeof sourcePolicy>;
 };
 
 function diskFreeAt(path: string): () => number {
@@ -155,7 +157,12 @@ export class Store {
     this.#audit = new Audit(this.#db);
     this.identity = new IdentityStore(this.#db, (...args) => this.#appendAudit(...args));
     this.chats = new ChatStore(this.#db, (user, name) => this.createWorkspace(user, name));
-    this.chatShares = new ChatShares(this.#db, this.chats, new RecipientGrants(this.#db, this.#audit, "chat_share"));
+    const sources = () => policySnapshot(options.sources);
+    this.chatShares = new ChatShares(
+      this.#db,
+      this.chats,
+      new RecipientGrants(this.#db, this.#audit, "chat_share", sources),
+    );
     this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
     const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) =>
       this.#write(() => {
@@ -180,7 +187,7 @@ export class Store {
       this.chats,
       provisionChecklist,
       this.#audit,
-      new RecipientGrants(this.#db, this.#audit, "blueprint_share"),
+      new RecipientGrants(this.#db, this.#audit, "blueprint_share", sources),
     );
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");

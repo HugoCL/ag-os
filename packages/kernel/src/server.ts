@@ -368,7 +368,8 @@ export async function startOrganization(
   if (options.sources && !canSendSourceHistory) {
     throw new Error("Configura AGOS_MCP_ALLOW_EXTERNAL_MODEL=1 para enviar datos de fuentes a un modelo externo.");
   }
-  const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
+  const control = createControl({ ...options, storeOptions: { ...options.storeOptions, sources: options.sources } });
+  const { store, kernel, server, sockets, close: closeControl, listen, maintain } = control;
   const run = appRunner(kernel);
   const shell = createShell(
     options.identity.redirect.origin,
