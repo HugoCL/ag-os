@@ -12,11 +12,12 @@ import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { modelConfig } from "@ag-os/agent";
+import { agentProfiles, modelConfig } from "@ag-os/agent";
 import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { AppDrafts } from "./app-drafts.ts";
+import { sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
@@ -75,6 +76,7 @@ async function kernel(
   publicOrigin?: string,
   modelEndpoint?: string,
   shellAssets?: URL,
+  overrides: Record<string, string> = {},
 ) {
   const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
   const probe = createServer().listen(0, "127.0.0.1");
@@ -105,6 +107,7 @@ async function kernel(
           AGOS_MODEL_TOOLS: "display-ui,app-draft",
         }
       : {}),
+    ...overrides,
   };
   let close: (() => Promise<void>) | undefined;
   const sockets: WebSocket[] = [];
@@ -125,7 +128,8 @@ async function kernel(
         model: endpoint ? modelConfig({ ...env, AGOS_MODEL_ENDPOINT: endpoint }) : undefined,
         allowExternalSourceModel,
         shellAssets,
-        storeOptions: { bounds: policyBounds(env) },
+        sources: sourcePolicy(env),
+        storeOptions: { bounds: policyBounds(env), agentProfiles: agentProfiles(env) },
         drivers: { container: () => driver },
       })
     ).close;
@@ -1145,6 +1149,83 @@ test("a chat started from a profile follows its guidance and tools, and a turned
   assert.deepEqual([malformed.status, JSON.parse(malformed.text)], [403, { error: "Este agente fue desactivado." }]);
   assert.equal(model.calls.length, before);
   assert.equal((await turn(plain, "Otra")).status, 200, "control");
+});
+
+test("a profile hint is preselected only in the chat's workspace where the person holds it", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const dir = mkdtempSync(join(homedir(), ".agos-hint-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const profiles = join(dir, "profiles");
+  mkdirSync(profiles);
+  writeFileSync(
+    join(profiles, "inventario.json"),
+    JSON.stringify({
+      id: "inventario",
+      version: 1,
+      name: "Inventario",
+      summary: "Responde sobre el inventario de la bodega.",
+      instructions: "Cita la fuente de cada dato.",
+      tools: ["readApprovedSources"],
+      sources: ["north"],
+      starters: ["¿Cuántas cajas quedan?"],
+      appStarters: [],
+    }),
+  );
+  const policyFile = join(dir, "sources.json");
+  writeFileSync(policyFile, "[]");
+  const app = await kernel(t, issuer.issuer, 3600, undefined, undefined, undefined, {
+    AGOS_AGENT_PROFILES_DIR: profiles,
+    AGOS_MCP_POLICY_FILE: policyFile,
+    AGOS_MCP_CREDENTIAL_TEST: "fixture-secret",
+  });
+  const cookie = await app.signIn("member@example.test");
+  const create = async (body: object) => {
+    const response = await app.request("/shell/api/chats", {
+      method: "POST",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 201);
+    return ((await response.json()) as { chat: { id: string; workspaceId: string } }).chat;
+  };
+  const agent = async (chatId: string) => {
+    const response = await app.request(`/shell/api/chats/${chatId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    return ((await response.json()) as { agent: { sources: string[]; unavailableSources: number } }).agent;
+  };
+  const personal = await create({ agentProfileId: "inventario" });
+  const bodega = await (await app.rpc({ cookie })).createWorkspace("Bodega");
+  assert.notEqual(personal.workspaceId, bodega.id);
+  const granted = await create({ workspaceId: bodega.id, agentProfileId: "inventario" });
+  {
+    using db = new DatabaseSync(app.db);
+    const member = db.prepare("SELECT org_id AS org, id FROM user WHERE email = ?").get("member@example.test");
+    assert.ok(member);
+    writeFileSync(
+      policyFile,
+      JSON.stringify([
+        {
+          id: "north",
+          label: "Norte",
+          endpoint: "https://north.example/mcp",
+          method: "read_inventory",
+          credentialEnv: "AGOS_MCP_CREDENTIAL_TEST",
+          grants: [{ orgId: member.org, workspaceId: bodega.id, userId: member.id }],
+        },
+      ]),
+    );
+  }
+  assert.deepEqual(
+    [await agent(granted.id), await agent(personal.id)].map(({ sources, unavailableSources }) => ({
+      sources,
+      unavailableSources,
+    })),
+    [
+      { sources: ["north"], unavailableSources: 0 },
+      { sources: [], unavailableSources: 1 },
+    ],
+  );
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {
