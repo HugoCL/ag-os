@@ -283,7 +283,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * supervisor worker of an App: it answers `invoke` by making `call` requests to the kernel socket of the relay, the way
  * `Capability.call` does.
  */
-async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) {
+async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, relayEnv: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agos-relay-"));
   mkdirSync(join(dir, "boundary"));
   const workerd = join(dir, "boundary", "workerd");
@@ -319,13 +319,15 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) 
   };
 
   const lateAnswers: unknown[] = [];
+  /** The puts of method `delayed`, each with a body that stays open until the test ends it. */
+  const delayed = new Map<string, ReturnType<typeof callRequest>>();
   const supervisor = http.createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
     request.on("end", async () => {
       const [, action, processId] = (request.url ?? "").split("/");
       if (action === "ping") return void response.end('{"ok":true}');
-      const { invocation, method } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const { invocation, method, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       const reply = (value: unknown) => response.end(JSON.stringify({ status: "done", value }));
       if (method === "awaited") {
         const put = callRequest(invocation, processId as string);
@@ -334,6 +336,20 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) 
       }
       if (method === "forged") {
         const put = callRequest("never-invoked", processId as string);
+        put.finish();
+        return reply(await put.answer);
+      }
+      if (method === "delayed") {
+        // The App returns while the body of its put is still open. The pause lets the relay see the request start.
+        const put = callRequest(invocation, processId as string);
+        delayed.set(invocation, put);
+        await sleep(100);
+        return reply("returned");
+      }
+      if (method === "noop") return reply("done");
+      if (method === "call-with") {
+        // This App names an id that its own invoke did not get.
+        const put = callRequest(args[0], processId as string);
         put.finish();
         return reply(await put.answer);
       }
@@ -358,6 +374,7 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) 
       AGOS_SUPERVISOR_SOCK: supervisorSock,
       AGOS_KERNEL_SOCK: kernelSock,
       AGOS_BOUNDARY_DIR: join(dir, "boundary"),
+      ...relayEnv,
     },
   });
   const channel = new WorkspaceChannel(
@@ -380,7 +397,22 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }) 
     },
   };
   channel.registerProcess("proc-relay" as ProcessId, kernel);
-  return { channel, kernelCalls, lateAnswers, processId: "proc-relay" as ProcessId };
+  const otherCalls: string[] = [];
+  channel.registerProcess("proc-other" as ProcessId, {
+    call: async (invocation, binding, method, args) => {
+      otherCalls.push(`${invocation} ${binding}.${method}(${JSON.stringify(args)})`);
+      return { status: "done", value: "stored by the other process" };
+    },
+  });
+  return {
+    channel,
+    kernelCalls,
+    otherCalls,
+    lateAnswers,
+    delayed,
+    processId: "proc-relay" as ProcessId,
+    otherId: "proc-other" as ProcessId,
+  };
 }
 
 test("the relay carries the invocation id of each call to the kernel (control: an awaited put succeeds)", async (t) => {
@@ -410,6 +442,56 @@ test("the relay forwards a call that names an id it never saw, so the kernel can
     value: { status: "done", value: "stored" },
   });
   assert.deepEqual(kernelCalls, ['never-invoked NOTES.put(["k","v"])']);
+});
+
+const none = () => {};
+
+test("the relay still answers no_invocation to a delayed put after many other invocations ended (control: an id never invoked is forwarded)", async (t) => {
+  const { channel, kernelCalls, delayed, processId } = await relayFixture(t, { AGOS_MAX_ANSWERED_PER_PROCESS: "2" });
+  assert.deepEqual(await channel.invoke(processId, "inv-delayed", "delayed", [], 5000, none), {
+    status: "done",
+    value: "returned",
+  });
+  // Eviction pressure: ten more invocations of the same process, five times the cap.
+  for (let n = 0; n < 10; n++) await channel.invoke(processId, `inv-noop-${n}`, "noop", [], 5000, none);
+  const put = delayed.get("inv-delayed");
+  assert.ok(put, "the put of the delayed invoke started");
+  put.finish();
+  const answer = (await put.answer) as { status: string; code: string };
+  assert.deepEqual([answer.status, answer.code], ["error", "no_invocation"]);
+  assert.deepEqual(kernelCalls, [], "the kernel never saw the benign late call");
+
+  assert.deepEqual(await channel.invoke(processId, "inv-live", "forged", [], 5000, none), {
+    status: "done",
+    value: { status: "done", value: "stored" },
+  });
+  assert.deepEqual(
+    kernelCalls,
+    ['never-invoked NOTES.put(["k","v"])'],
+    "control: a forged id still reaches the kernel",
+  );
+});
+
+test("an id that the relay answered on one process does not affect another process (control: the same process is refused)", async (t) => {
+  const { channel, kernelCalls, otherCalls, processId, otherId } = await relayFixture(t);
+  await channel.invoke(processId, "inv-a1", "noop", [], 5000, none);
+  assert.deepEqual(await channel.invoke(otherId, "inv-b1", "call-with", ["inv-a1"], 5000, none), {
+    status: "done",
+    value: { status: "done", value: "stored by the other process" },
+  });
+  assert.deepEqual(
+    otherCalls,
+    ['inv-a1 NOTES.put(["k","v"])'],
+    "the other process's kernel decides what its call means",
+  );
+  assert.deepEqual(kernelCalls, []);
+
+  const same = await channel.invoke(processId, "inv-a2", "call-with", ["inv-a1"], 5000, none);
+  assert.deepEqual(same, {
+    status: "done",
+    value: { status: "error", code: "no_invocation", message: "La llamada no pertenece a una invocación en curso." },
+  });
+  assert.deepEqual(kernelCalls, [], "control: the process that was answered is refused");
 });
 
 /** A WorkspaceChannel over a node child that plays the relay, and answers each `invoke` with `frames` in one write. */

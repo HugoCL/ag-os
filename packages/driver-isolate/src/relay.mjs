@@ -9,10 +9,33 @@ import { createInterface } from "node:readline";
 const SUPERVISOR_SOCK = process.env.AGOS_SUPERVISOR_SOCK ?? "/tmp/s.sock";
 const KERNEL_SOCK = process.env.AGOS_KERNEL_SOCK ?? "/tmp/k.sock";
 const BOUNDARY_DIR = process.env.AGOS_BOUNDARY_DIR ?? "/boundary";
-// A call that arrives after the relay answered its invocation is the call of a benign App, such as an un-awaited put.
-// The relay keeps the most recent ids that it answered and refuses their calls, so the kernel never sees them.
-const MAX_ANSWERED = 4096;
-const answered = new Set();
+// A call that arrives after the relay answered its invocation is the call of a benign App, such as an un-awaited put whose
+// body ends late. The relay refuses it with `no_invocation`, so the kernel never sees it.
+//
+// The ids are kept for each process, so an id that one process was answered never refuses a call of another process. The
+// relay learns the process of a call only when its body ends, so a call is tied to the answer by time: each answered id
+// records the number of the next call request, and stays while a request that started before the answer is still open.
+// Past MAX_ANSWERED ids for a process, the oldest ids go, except those that a request still open could belong to. A
+// request that stalls is closed by the HTTP server, which bounds how long an id stays.
+const MAX_ANSWERED = Number(process.env.AGOS_MAX_ANSWERED_PER_PROCESS ?? 4096);
+/** processId -> (invocation -> number of the next call request when the invoke was answered), oldest first. */
+const answered = new Map();
+/** The call requests whose body has not ended, by number, oldest first. */
+const openCalls = new Set();
+let nextCall = 0;
+
+function noteAnswered(processId, invocation) {
+  const ids = answered.get(processId) ?? new Map();
+  answered.set(processId, ids);
+  ids.delete(invocation);
+  ids.set(invocation, nextCall);
+  while (ids.size > MAX_ANSWERED) {
+    const [oldest, barrier] = ids.entries().next().value;
+    const firstOpen = openCalls.values().next().value;
+    if (firstOpen !== undefined && firstOpen < barrier) break;
+    ids.delete(oldest);
+  }
+}
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const pendingCalls = new Map();
@@ -61,6 +84,13 @@ function askSupervisor(method, pathname, body) {
 function startKernelSocket() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
+      const callNumber = req.method === "POST" && req.url === "/call" ? nextCall++ : undefined;
+      if (callNumber !== undefined) {
+        openCalls.add(callNumber);
+        // `close` covers a request that the HTTP server or the peer aborts. `end` runs after the handler below.
+        req.on("close", () => openCalls.delete(callNumber));
+        req.on("end", () => queueMicrotask(() => openCalls.delete(callNumber)));
+      }
       if (!tokenMatches(req.headers["x-agos-token"], kernelToken)) {
         res.writeHead(401, { "content-type": "application/json" });
         res.end(JSON.stringify({ status: "error", code: "unauthorized", message: "No autorizado." }));
@@ -85,7 +115,7 @@ function startKernelSocket() {
         if (req.method === "POST" && url === "/call") {
           try {
             const { processId, invocation, binding, method, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            if (answered.has(invocation)) {
+            if (answered.get(processId)?.has(invocation)) {
               res.writeHead(200, { "content-type": "application/json" });
               res.end(
                 JSON.stringify({
@@ -210,8 +240,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (workerdExited) return;
     }
-    answered.add(message.invocation);
-    if (answered.size > MAX_ANSWERED) answered.delete(answered.values().next().value);
+    noteAnswered(message.processId, message.invocation);
     send({ type: "invoke_result", id: message.id, result: parseResult(res.text) });
   }
 });
