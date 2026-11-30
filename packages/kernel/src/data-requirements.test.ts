@@ -551,3 +551,66 @@ test("upgrading backfills requirements and fails closed for flagged chats and se
     "control: the non-seed App still previews",
   );
 });
+
+function legacyDatabase(t: TestContext): DatabaseSync {
+  const probe = new DatabaseSync(":memory:");
+  migrate(probe);
+  const latest = Number(probe.prepare("PRAGMA user_version").get()?.user_version);
+  probe.close();
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  migrate(db, latest - 1);
+  db.exec(`
+    INSERT INTO org (org_id) VALUES ('org');
+    INSERT INTO user (org_id, id, issuer, subject, email, role) VALUES ('org', 'owner', 'iss', 'sub', 'o@example.test', 'member');
+    INSERT INTO workspace (org_id, id, name, owner_id) VALUES ('org', 'ws', 'Taller', 'owner');
+    INSERT INTO bundle (org_id, id, manifest, local_owner) VALUES ('org', 'bundle', '{}', 0);
+  `);
+  return db;
+}
+
+test("upgrading marks only the original seeded ITEMS resource, not one bound after the grant was revoked", (t) => {
+  const db = legacyDatabase(t);
+  db.exec(`
+    INSERT INTO app (org_id, id, name, workspace_id, bundle_id, runtime) VALUES
+      ('org', 'seeded', 'Seeded', 'ws', 'bundle', 'container'),
+      ('org', 'clean', 'Clean', 'ws', 'bundle', 'container');
+    INSERT INTO app_draft (org_id, id, workspace_id, owner_id, chat_id, spec, state, app_id, created_at, updated_at, source_seed) VALUES
+      ('org', 'derived', 'ws', 'owner', 'gone', '{}', 'confirmed', 'seeded', 1, 1, '{"sourceId":"source","sourceKey":"key"}'),
+      ('org', 'plain', 'ws', 'owner', 'gone-plain', '{"version":1,"kind":"checklist","title":"Clean"}', 'confirmed', 'clean', 1, 1, NULL);
+    INSERT INTO resource (org_id, id, workspace_id, type) VALUES ('org', 'original', 'ws', 'kv'), ('org', 'replacement', 'ws', 'kv');
+    INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, revoked_at, approval) VALUES
+      ('org', 'original-grant', 'seeded', 'original', 'ITEMS', '["get","put"]', '2026-11-28', 'auto'),
+      ('org', 'replacement-grant', 'seeded', 'replacement', 'ITEMS', '["get"]', NULL, 'auto');
+  `);
+  migrate(db);
+  const subjects = (kind: string) =>
+    db
+      .prepare("SELECT DISTINCT subject_id FROM data_requirement WHERE subject_kind = ? ORDER BY subject_id")
+      .all(kind)
+      .map(({ subject_id }) => subject_id);
+  assert.deepEqual(subjects("resource"), ["original"], "the resource bound after the revocation stays clean");
+  assert.deepEqual(subjects("app"), ["seeded"], "control: the seeded App still carries its requirement");
+});
+
+test("upgrading gives a flagged chat whose only result has an empty source the unverifiable sentinel", (t) => {
+  const db = legacyDatabase(t);
+  db.exec(`
+    INSERT INTO chat (org_id, id, workspace_id, owner_id, title, created_at, updated_at, externally_sourced) VALUES
+      ('org', 'incomplete', 'ws', 'owner', 'Incomplete', 1, 1, 1),
+      ('org', 'complete', 'ws', 'owner', 'Complete', 1, 1, 1);
+    INSERT INTO chat_turn (org_id, chat_id, sequence, id, request_id, state, user_message, created_at, updated_at) VALUES
+      ('org', 'incomplete', 1, 'turn-a', 'req-a', 'completed', 'q', 1, 1),
+      ('org', 'complete', 1, 'turn-b', 'req-b', 'completed', 'q', 1, 1);
+    INSERT INTO chat_source_result (org_id, id, turn_id, source_id, source_key, label, excerpt) VALUES
+      ('org', 'r-a', 'turn-a', '', '', 'Vacia', 'x'),
+      ('org', 'r-b', 'turn-b', 'north', 'key-1', 'Norte', 'x');
+  `);
+  migrate(db);
+  assert.deepEqual(requirementsOf(db, "org", { kind: "chat", id: "incomplete" }), [unverifiable()]);
+  assert.deepEqual(
+    requirementsOf(db, "org", { kind: "chat", id: "complete" }).map(({ kind, sourceId }) => `${kind}:${sourceId}`),
+    ["mcp_source:north"],
+    "control: a complete result still records its source",
+  );
+});

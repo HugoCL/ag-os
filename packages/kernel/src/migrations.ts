@@ -471,7 +471,7 @@ const migrations = [
       FROM chat_source_result s
       JOIN chat_turn t ON t.org_id = s.org_id AND t.id = s.turn_id
       JOIN chat c ON c.org_id = t.org_id AND c.id = t.chat_id
-      WHERE true ORDER BY s.rowid
+      WHERE s.source_id <> '' AND s.source_key <> '' ORDER BY s.rowid
       ON CONFLICT DO NOTHING;
     INSERT INTO data_requirement
       SELECT c.org_id, 'chat', c.id, 'unverifiable', '', '', NULL, 'Fuente no verificable',
@@ -517,6 +517,8 @@ const migrations = [
       FROM data_requirement q
       JOIN capability_grant g ON g.org_id = q.org_id AND g.app_id = q.subject_id AND g.binding = 'ITEMS'
       WHERE q.subject_kind = 'app'
+        AND g.rowid = (SELECT min(f.rowid) FROM capability_grant f
+                       WHERE f.org_id = g.org_id AND f.app_id = g.app_id AND f.binding = 'ITEMS')
       ON CONFLICT DO NOTHING;
 
     DROP VIEW shell_app_spec;
