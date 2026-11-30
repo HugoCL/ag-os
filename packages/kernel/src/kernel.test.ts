@@ -490,3 +490,35 @@ test("the invoke waits for the calls that the kernel already accepted", async (t
   assert.ok(done, "the call settled before the invoke resolved");
   assert.equal(store.getProcess(org, guest.id)?.state, "running");
 });
+
+test("a call that names no invocation while the process starts stops it before startApp returns", async (t) => {
+  const store = new Store(":memory:");
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const app = store.createApp(org, "Una", workspace.id, bundle.id, "container");
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, app.id, resource.id, "NOTES", ["get"]);
+  let stops = 0;
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn(_spec, calls) {
+      // The guest has not said ready yet, and no invoke is in flight.
+      assert.deepEqual(await calls.call("made-up", "NOTES", "get", ["k"]), VIOLATION);
+      const exited = new Promise<ExitReason>(() => {});
+      return { exited, invoke: async () => null, stop: async () => void stops++ };
+    },
+    shutdown: async () => {},
+  };
+  const kernel = new Kernel(store, { container: () => driver });
+  t.after(async () => {
+    await kernel.shutdown();
+    store.close();
+  });
+  await assert.rejects(kernel.startApp(org, app.id), { message: "La app no pudo iniciar." });
+  assert.equal(stops, 1);
+  const [process] = store.listAudit(org).filter((event) => event.kind === "process.start");
+  assert.ok(process);
+  assert.equal(store.getProcess(org, process.subjectId as never)?.exitReason, "protocol_violation");
+  assert.deepEqual(violations(store, org, process.subjectId).stops, [{ reason: "protocol_violation" }]);
+});
