@@ -35,15 +35,17 @@ function binding(name: string) {
   return new Proxy(Object.create(null), {
     get(_, method) {
       if (typeof method !== "string" || method === "then") return undefined;
-      return (...args: JsonValue[]) =>
-        new Promise((resolve, reject) => {
-          const invocation = invocations.getStore();
-          if (!invocation?.active) {
-            reject(
-              Object.assign(new Error("La llamada no pertenece a una invocación en curso."), { code: "no_invocation" }),
-            );
-            return;
-          }
+      return (...args: JsonValue[]) => {
+        const invocation = invocations.getStore();
+        if (!invocation?.active) {
+          const refused = Promise.reject(
+            Object.assign(new Error("La llamada no pertenece a una invocación en curso."), { code: "no_invocation" }),
+          );
+          // A timer that drops this promise must not take the App down; an `await` still gets the error.
+          refused.catch(() => {});
+          return refused;
+        }
+        return new Promise((resolve, reject) => {
           const id = nextCall++;
           try {
             send({ type: "call", id, invocation: invocation.id, binding: name, method, args });
@@ -52,6 +54,7 @@ function binding(name: string) {
             reject(Object.assign(new Error("Argumentos no válidos."), { code: "invalid_arguments" }));
           }
         });
+      };
     },
   });
 }

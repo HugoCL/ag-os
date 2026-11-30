@@ -82,6 +82,10 @@ export default class App {
     return "returned";
   }
   async lateResult() { return this.late; }
+  async dropped() {
+    setTimeout(() => { void this.env.NOTES.put("k", "v"); }, 20);
+    return "returned";
+  }
   async ping() { return "pong"; }
 }
 `;
@@ -143,4 +147,15 @@ test("a call from the constructor has no invocation and is rejected", async (t) 
     status: "done",
     value: "no_invocation",
   });
+});
+
+test("a late call that the App drops does not take the App down", async (t) => {
+  const guest = await shim(t, APP);
+  assert.deepEqual(await guest.outcome(guest.invoke("inv-drop", "dropped")), { status: "done", value: "returned" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(
+    await guest.outcome(guest.invoke("inv-after", "ping")),
+    { status: "done", value: "pong" },
+    "control: the process is alive and answers",
+  );
 });
