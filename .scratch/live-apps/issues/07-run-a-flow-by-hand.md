@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/66
+
 - [ ] Confirm prerequisites are on `main`. Check that the write-grant amendment of read-through sharing 01 is there. Today it is on `feat/data-requirements` and not yet on `main`.
 - [ ] Limit edits to `packages/kernel/src/migrations.ts`, a new `flows.ts` and `flow-spec.ts`, `kernel.ts`, `store.ts`, `server.ts`, `packages/protocol/src/store-api.ts`, `packages/cli/src/agos.ts`, and the requirements module of read-through sharing 01. Add the four tables to the data model in `docs/architecture.md` and the flow limits to its default limits.
 - [ ] `flow-spec.ts` parses a FlowSpec, version 1, with nodes and edges. Node kinds are a registry. This ticket registers `trigger.manual` and `app.invoke` and refuses every other kind. The graph has one trigger, has no cycle, and reaches every node from the trigger. At most 50 nodes.

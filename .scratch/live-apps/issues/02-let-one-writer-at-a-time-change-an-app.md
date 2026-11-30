@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/61
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/kernel/src/kernel.ts`, `store.ts`, `migrations.ts`, `limits.ts`, `policy.ts`, `server.ts`, the App routes in `shell-http.ts`, and `app-gateway.ts`. Add the limits to the table of default limits in `docs/architecture.md`, and document `init` and read-only views in the app contract.
 - [ ] An invocation is read-only when its actor is a `reader`. The Shell `view` route and the App Gateway `view` and `list` routes run read-only invocations for every actor, the owner included. Writes go only through the POST routes, `agos app invoke`, and flow steps. The checklist template's `view` in `checklist-app.js` already does not write.

@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/68
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/kernel/src/flows.ts`, `flow-spec.ts`, `migrations.ts`, `server.ts`, `packages/protocol/src/store-api.ts`, and `packages/cli/src/agos.ts`.
 - [ ] Register `branch`. It compares a value found by JSON pointer in the run input or the output of a graph predecessor with a constant, by `equals`, `not_equals`, `less_than`, `greater_than`, or `exists`, and follows the edge of the first comparison that holds, or a default edge. There is no expression language.

@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/62
+
 - [ ] Confirm prerequisites are on `main`, and read `spikes/live-state/README.md`.
 - [ ] Limit edits to `packages/kernel/src/store.ts`, `resources.ts`, `sqlite.ts`, `sqlite-worker.js`, `kernel.ts`, `migrations.ts`, and a new `change-sets.ts`.
 - [ ] A set entry names a `kv` key of one resource, a table of one App's `sqlite` database, a whole `kv` resource, or a whole App. `change-sets.ts` owns the type and the one function that tests whether a write set meets a read set.

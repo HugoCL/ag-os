@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/67
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/kernel/src/flows.ts`, `flow-spec.ts`, `change-sets.ts`, `migrations.ts`, `audit.ts`, `store.ts`, and `server.ts`. Add the trigger cursor with a migration.
 - [ ] Register `trigger.schedule` with a five-field UTC cron expression. Two runs of one flow are at least one minute apart. Parse cron in `flow-spec.ts` without a new dependency.

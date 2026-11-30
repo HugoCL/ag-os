@@ -6,6 +6,8 @@
 
 **Status:** ready-for-agent
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/60
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/protocol/src/guest.ts`, `runtime.ts`, and `store-api.ts`, `packages/guest/src/shim.ts`, `packages/driver-isolate/src/protocol.ts`, `supervisor.js`, `relay.mjs`, and `driver.ts`, `packages/driver-container/src/driver.ts`, `packages/kernel/src/kernel.ts`, `store.ts`, and `migrations.ts`, and `packages/conformance/src/hostile-suite.ts`. Note the protocol version change in `docs/architecture.md`, in the guest protocol table and the app contract only.
 - [ ] The kernel mints a random invocation id with `randomUUID` for each invocation. It is not a per-process counter, so it stays unique across processes and restarts, and ticket 07 stores it for each flow step attempt. `ProcessHandle.invoke` in `runtime.ts` takes the id.

@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/69
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to a new `packages/shell/src/flows.tsx`, `main.tsx`, `packages/shell/src/ui/`, and the flow routes in `packages/kernel/src/shell-http.ts`. Do not change the kernel's flow rules.
 - [ ] UI work goes to the main thread when it runs Fable. Otherwise it goes to an Opus subagent, never to Sol, Sonnet, or Grok.

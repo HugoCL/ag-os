@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/70
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/agent/src/reply.ts`, a new `packages/agent/src/flow-spec.ts`, `packages/kernel/src/shell-http.ts`, `flows.ts`, `migrations.ts`, the requirements module of read-through sharing 01, `packages/shell/src/flows.tsx`, and `packages/shell/src/main.tsx`.
 - [ ] Add the bounded tool `proposeFlow`, as `proposeApp` works. Its input is a FlowSpec with a bounded size. The kernel validates it with the same parser as 07 and refuses an App outside the chat's workspace.

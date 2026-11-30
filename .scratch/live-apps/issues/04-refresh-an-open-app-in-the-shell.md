@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/63
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to a new `packages/kernel/src/live-hub.ts`, `shell-http.ts`, `app-access.ts`, `kernel.ts`, `store.ts`, `server.ts`, and `packages/shell/src/apps.tsx`. Add the live view limits to the table of default limits in `docs/architecture.md`.
 - [ ] `LiveHub` holds the live views of the kernel in memory. A live view names a person, an App, the hash of the Shell session that opened it, its stream, and the read set of its last render.

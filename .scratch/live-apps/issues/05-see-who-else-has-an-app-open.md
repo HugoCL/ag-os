@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/64
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/kernel/src/live-hub.ts`, `shell-http.ts`, `app-gateway.ts` with its trusted renderer, `oidc.ts`, `identity-store.ts`, `migrations.ts`, `test-issuer.ts`, `packages/protocol/src/identity-api.ts`, and `packages/shell/src/apps.tsx`.
 - [ ] Presence is the list of people who hold a live view of the App, by display name and level, with each person once. It counts live views on both surfaces. The hub pushes it as a `presence` event to each live view of the App when the list changes, on the Shell stream and on the App Gateway stream.
