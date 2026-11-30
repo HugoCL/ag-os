@@ -276,9 +276,10 @@ function ChatThread({
   }, [loadState]);
 
   useEffect(() => {
-    if (loadState !== "ready" || !headingFocusPending.current) return;
+    if (loadState === "loading" || !headingFocusPending.current) return;
     headingFocusPending.current = false;
-    document.getElementById("chat-heading")?.focus({ preventScroll: true });
+    const heading = { ready: "chat-heading", denied: "denied-heading", error: "error-heading" }[loadState];
+    document.getElementById(heading)?.focus({ preventScroll: true });
   }, [loadState]);
 
   useEffect(() => {
@@ -362,7 +363,9 @@ function ChatThread({
     return (
       <section className="empty" role="alert" aria-labelledby="denied-heading">
         <p className="eyebrow">Acceso denegado</p>
-        <h1 id="denied-heading">Chat no disponible</h1>
+        <h1 id="denied-heading" tabIndex={-1}>
+          Chat no disponible
+        </h1>
         <p className="muted">No tienes permiso para ver este chat o ya no existe.</p>
         <button type="button" className="primary" onClick={onBackToChats}>
           Volver a tus chats
@@ -375,7 +378,9 @@ function ChatThread({
     return (
       <section className="empty" role="alert">
         <p className="eyebrow">Error</p>
-        <h1>No se pudo cargar el chat</h1>
+        <h1 id="error-heading" tabIndex={-1}>
+          No se pudo cargar el chat
+        </h1>
         <button type="button" className="primary" onClick={onBackToChats}>
           Volver a tus chats
         </button>
@@ -600,6 +605,7 @@ function Shell() {
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
   const [headingFocusChatId, setHeadingFocusChatId] = useState<string>();
+  const navigation = useRef(0);
 
   useEffect(() => {
     fetch("/shell/session")
@@ -653,6 +659,7 @@ function Shell() {
 
   useEffect(() => {
     const onPopState = () => {
+      navigation.current += 1;
       const id = chatIdFromPath(window.location.pathname);
       setActiveChatId(id);
       setHeadingFocusChatId(undefined);
@@ -666,6 +673,7 @@ function Shell() {
   }, []);
 
   function navigateTo(chatId: string | null, view?: keyof typeof viewPaths) {
+    navigation.current += 1;
     const nextPath = chatId ? `/shell/chats/${chatId}` : view ? viewPaths[view] : "/shell";
     if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
@@ -678,6 +686,7 @@ function Shell() {
   }
 
   async function startAgentChat(agentProfileId: string) {
+    const started = navigation.current;
     try {
       const response = await fetch("/shell/api/chats", {
         method: "POST",
@@ -686,6 +695,8 @@ function Shell() {
       });
       if (!response.ok) return false;
       const { chat } = (await response.json()) as { chat: ChatSummary };
+      // The person moved on while the chat was created, so it waits in its workspace's list.
+      if (navigation.current !== started) return true;
       setChats((prev) => [chat, ...prev]);
       navigateTo(chat.id);
       setHeadingFocusChatId(chat.id);
@@ -754,6 +765,7 @@ function Shell() {
                   value={workspaceId ?? ""}
                   onChange={(event) => {
                     const next = event.target.value || null;
+                    navigation.current += 1;
                     setWorkspaceId(next);
                     void refreshChats(next);
                   }}
