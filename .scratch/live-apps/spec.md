@@ -26,6 +26,8 @@ Start 01 from `main`. After 01, start 02 and 03. Start 04 after 02 and 03, and 0
 
 01 and 02 land before read-through sharing 04 and 06. Those tickets enforce the `reader` level with the invocation context of 01 and the refusal code `read_only_caller` of 02, from the Shell and from the App Gateway. If one of them lands first, rebase 01 and 02 onto its tie between a call and its invocation and keep one mechanism.
 
+Ticket 04 exposes one `LiveHub` function that ends the live views of an App, or of one user. Whichever of read-through sharing 04, 05, 06 or ticket 04 of this feature lands second calls it for its end causes. Until then the check before each push and the 60 second recheck still stop delivery.
+
 No API updates an App's Bundle today. `store.ts` only creates Apps. Tests that change a Bundle wait for that API, and each ticket that names one marks the test as waiting.
 
 Tickets 04, 05, 06, and 10 change what a person sees. The operator reviews a screenshot or a recording before each one merges.
@@ -63,7 +65,7 @@ Tickets 04, 05, 06, and 10 change what a person sees. The operator reviews a scr
 - **Live.** Drive the kernel through `agos` with `$control-cli`, and the Shell with `$control-ui` against a running Shell with the test issuer and the deterministic model endpoint. Use two users through the test issuer where a ticket needs a second person. Capture the result and a meaningful refusal.
 - **Release.** After read-through sharing 06 and tickets 01, 02, 03, 04, 06, 07, and 08 of this feature are on `main`, run two checks with two distinct users through the test issuer.
 	- Both edit one App and each sees the other's change. The owner downgrades one of them to `reader`, and that person's next write fails with `read_only_caller`.
-	- Both edit a published test App that keeps its state in `sqlite`, at its published address, and each sees the other's change. The edit starts a change-triggered flow on that App. No such test App exists today, so ticket 06 adds one next to `gateway-app.js`, with an `init` method.
+	- Both edit a published test App that keeps its state in `sqlite`, at its published address, and each sees the other's change. The edit starts a change-triggered flow on that App. No such test App exists today, so ticket 06 adds one next to `gateway-app.js`, with an `init` method. The owner makes the first write, which runs `init`, before the second user's view is checked, because `init` never runs on a recipient's behalf.
 - **Perf.** Measure the parent before the change on the same machine. Use the same fixture, warm-up, and 30 measured requests for each p95 comparison. Follow `$benchmark-checklist` before you report a number. Budgets are targets, not measured results.
 
 ## Not in this feature
