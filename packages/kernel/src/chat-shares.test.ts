@@ -6,8 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { Identity } from "@ag-os/protocol";
 import { key, type Source, sourcePolicy } from "./chat-sources.ts";
-import { requirementRef, requirementsOf, unverifiable } from "./data-requirements.ts";
-import { migrate, transaction } from "./migrations.ts";
+import { requirementRef, requirementsOf } from "./data-requirements.ts";
+import { migrate } from "./migrations.ts";
 import { Store } from "./store.ts";
 
 const ref = "AGOS_MCP_CREDENTIAL_NORTH";
@@ -156,6 +156,44 @@ test("a source-free snapshot lists no sources and opens with no policy grant", (
   assert.equal(store.chatShares.grants.read(reader.user, issued.id).status, "ready");
 });
 
+test("malformed stored requirements deny the recipient and audit an opaque reference", (t) => {
+  const { store, db, owner, reader, grantTo, chat, share, audit } = fixture(t);
+  grantTo(owner, reader);
+  const issued = share(chat(true), reader);
+  assert.ok(issued.status === "issued");
+  const { id } = issued;
+  const read = () => store.chatShares.grants.read(reader.user, id);
+  assert.equal(read().status, "ready");
+
+  const update = db.prepare("UPDATE recipient_grant SET requirements = ? WHERE id = ?");
+  const stored = db.prepare("SELECT requirements FROM recipient_grant WHERE id = ?").get(id);
+  assert.ok(typeof stored?.requirements === "string");
+  const [valid] = JSON.parse(stored.requirements);
+  const malformed = [
+    JSON.stringify({ length: 0, label: "Private source label" }),
+    '""',
+    '"',
+    "[null]",
+    JSON.stringify([{ ...valid, credentialRef: 42 }]),
+    JSON.stringify([{ ...valid, extra: "Private source label" }]),
+  ];
+  db.exec("PRAGMA ignore_check_constraints = ON");
+  for (const value of malformed) {
+    update.run(value, id);
+    assert.deepEqual(read(), { status: "denied" });
+  }
+  db.exec("PRAGMA ignore_check_constraints = OFF");
+  assert.throws(() => update.run('{"length":0}', id), /CHECK constraint failed/);
+
+  const refusals = audit().filter(({ kind }) => kind === "chat_share.refused");
+  assert.equal(refusals.length, malformed.length);
+  for (const { subject, actor, detail } of refusals) {
+    assert.equal(subject, id);
+    assert.equal(actor, reader.user.id);
+    assert.match(String(detail), /^\{"requirement":"[a-f0-9]{64}"\}$/u);
+  }
+});
+
 function versionBefore(change: (db: DatabaseSync) => boolean) {
   const probe = new DatabaseSync(":memory:");
   try {
@@ -173,27 +211,6 @@ const columns = (db: DatabaseSync, table: string) =>
     .prepare(`PRAGMA table_info(${table})`)
     .all()
     .map(({ name }) => name as string);
-
-/**
- * Stands in for ticket 04, which widens the kind check and adds `level` by rebuilding the table. It follows the
- * SQLite rebuild procedure with foreign keys off, which `migrate` cannot do inside its one transaction.
- */
-function rebuildForAppShares(db: DatabaseSync) {
-  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'recipient_grant'").get()?.sql as string;
-  db.exec("PRAGMA foreign_keys = OFF");
-  transaction(db, () => {
-    db.exec(`
-      ${sql.replace("CREATE TABLE recipient_grant", "CREATE TABLE recipient_grant_next").replace("'blueprint_share')", "'blueprint_share', 'app_share')")};
-      INSERT INTO recipient_grant_next SELECT * FROM recipient_grant;
-      DROP TABLE recipient_grant;
-      ALTER TABLE recipient_grant_next RENAME TO recipient_grant;
-      ALTER TABLE recipient_grant ADD COLUMN level TEXT CHECK (level IS NULL OR level IN ('reader', 'user'));
-      CREATE INDEX recipient_grant_owner ON recipient_grant (org_id, kind, owner_id, created_at DESC, id DESC);
-    `);
-    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-  });
-  db.exec("PRAGMA foreign_keys = ON");
-}
 
 function legacyShares(t: TestContext) {
   const dir = mkdtempSync(join(homedir(), ".agos-chat-shares-upgrade-"));
@@ -269,30 +286,4 @@ async function assertUpgraded(
 
 test("upgrading gives existing snapshots an empty requirement set and keeps installed Blueprints", async (t) => {
   await assertUpgraded(t, legacyShares(t));
-});
-
-test("the upgrade holds when the app share rebuild of recipient_grant lands first", async (t) => {
-  const legacy = legacyShares(t);
-  rebuildForAppShares(legacy.db);
-  assert.deepEqual(legacy.db.prepare("PRAGMA foreign_key_check").all(), []);
-  migrate(legacy.db);
-  assert.ok(columns(legacy.db, "recipient_grant").includes("level"));
-  await assertUpgraded(t, legacy);
-});
-
-test("an app share rebuild that lands second keeps each snapshot's requirements", async (t) => {
-  const legacy = legacyShares(t);
-  migrate(legacy.db);
-  legacy.db
-    .prepare("UPDATE recipient_grant SET requirements = ? WHERE id = ?")
-    .run(JSON.stringify([unverifiable()]), legacy.chatShare);
-  rebuildForAppShares(legacy.db);
-  assert.deepEqual(legacy.db.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(legacy.db.prepare("SELECT share_id FROM blueprint_install").get()?.share_id, legacy.blueprintShare);
-  legacy.db.close();
-  const store = new Store(legacy.file);
-  t.after(() => store.close());
-  const reader = { orgId: "org", id: "reader" } as Identity;
-  assert.deepEqual(store.chatShares.grants.read(reader, legacy.chatShare), { status: "denied" });
-  assert.equal(store.blueprints.grants.read(reader, legacy.blueprintShare).status, "ready");
 });

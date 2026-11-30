@@ -4,7 +4,13 @@ import { domainToASCII } from "node:url";
 import type { Identity } from "@ag-os/protocol";
 import type { Audit } from "./audit.ts";
 import type { PolicySnapshot } from "./chat-sources.ts";
-import { type Requirement, recipientOf, requirementRef, verifyRequirements } from "./data-requirements.ts";
+import {
+  parseRequirements,
+  type Requirement,
+  recipientOf,
+  requirementRef,
+  verifyRequirements,
+} from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
 
 export const sharedPagePath = /^\/shell\/shared-(chats|blueprints)\/[0-9a-f-]{36}$/u;
@@ -16,6 +22,8 @@ export function shareVersion(payload: object): string {
 function canonicalDomain(domain: string): string {
   return /[%/\\?#\s\p{Cc}]/u.test(domain) ? "" : domainToASCII(domain).toLowerCase();
 }
+
+const invalidRequirementsRef = createHash("sha256").update("invalid recipient grant requirements").digest("hex");
 
 type Read<Payload> = { status: "ready"; payload: Payload } | { status: "not_found" | "denied" };
 
@@ -32,25 +40,22 @@ export class RecipientGrants<Payload extends { title: string }> {
     this.policy = policy;
   }
 
-  /** Audits the first requirement the recipient cannot read now, by its opaque reference. */
   private refuses(
     recipient: Pick<Identity, "orgId" | "id">,
-    requirements: readonly Requirement[],
+    requirements: readonly Requirement[] | undefined,
     subjectId: string,
     actor: Identity["id"],
   ) {
-    if (requirements.length === 0) return false;
-    const snapshot = this.policy();
-    const reader = recipientOf(this.db, recipient);
-    const failing = requirements.find((requirement) => !verifyRequirements(reader, [requirement], snapshot));
-    if (!failing) return false;
-    this.audit.append(
-      recipient.orgId,
-      `${this.kind}.refused`,
-      subjectId,
-      { requirement: requirementRef(failing) },
-      actor,
-    );
+    let reference = invalidRequirementsRef;
+    if (requirements) {
+      if (requirements.length === 0) return false;
+      const snapshot = this.policy();
+      const reader = recipientOf(this.db, recipient);
+      const failing = requirements.find((requirement) => !verifyRequirements(reader, [requirement], snapshot));
+      if (!failing) return false;
+      reference = requirementRef(failing);
+    }
+    this.audit.append(recipient.orgId, `${this.kind}.refused`, subjectId, { requirement: reference }, actor);
     return true;
   }
 
@@ -106,7 +111,7 @@ export class RecipientGrants<Payload extends { title: string }> {
       )
       .get(user.orgId, id, this.kind, user.id);
     if (!row) return { status: "not_found" };
-    if (this.refuses(user, JSON.parse(row.requirements as string), id, user.id)) return { status: "denied" };
+    if (this.refuses(user, parseRequirements(row.requirements), id, user.id)) return { status: "denied" };
     return { status: "ready", payload: JSON.parse(row.payload as string) };
   }
 

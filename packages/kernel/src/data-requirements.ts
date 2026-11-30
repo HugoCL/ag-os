@@ -14,6 +14,34 @@ export type Requirement = {
   label: string;
 };
 
+function isRequirement(value: unknown): value is Requirement {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Object.keys(value).length === 5 &&
+    "kind" in value &&
+    typeof value.kind === "string" &&
+    "sourceId" in value &&
+    typeof value.sourceId === "string" &&
+    "sourceKey" in value &&
+    typeof value.sourceKey === "string" &&
+    "credentialRef" in value &&
+    (typeof value.credentialRef === "string" || value.credentialRef === null) &&
+    "label" in value &&
+    typeof value.label === "string"
+  );
+}
+
+export function parseRequirements(raw: unknown): Requirement[] | undefined {
+  if (typeof raw !== "string") return;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (Array.isArray(value) && value.every(isRequirement)) return value;
+  } catch {
+    return;
+  }
+}
+
 export const mcpSource = ({
   sourceId,
   sourceKey,
