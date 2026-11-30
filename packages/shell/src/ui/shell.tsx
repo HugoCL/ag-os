@@ -184,6 +184,7 @@ export function ShellFrame({
   const railId = useId();
   const box = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   const wasShown = useRef(shown);
 
   useEffect(() => {
@@ -194,7 +195,10 @@ export function ShellFrame({
   useEffect(() => {
     const target = railFocus(wasShown.current, shown, narrow);
     wasShown.current = shown;
-    if (target === "rail") box.current?.querySelector<HTMLElement>(focusable)?.focus();
+    if (target === "rail") {
+      const controls = box.current?.querySelectorAll<HTMLElement>(focusable) ?? [];
+      [...controls].find((control) => control !== close.current)?.focus();
+    }
     if (target === "toggle") toggle.current?.focus();
   }, [shown, narrow]);
 
@@ -225,6 +229,17 @@ export function ShellFrame({
     <div className={cx("ag-shell", !rail && "ag-shell-bare", className)} data-rail-open={shown || undefined}>
       {rail ? (
         <div id={railId} ref={box} className="ag-shell-rail" data-open={shown || undefined}>
+          {/* Escape and a click outside need a keyboard or a sighted tap; a screen reader on a phone needs a control. */}
+          <Button
+            ref={close}
+            variant="ghost"
+            size="icon"
+            className="ag-shell-close"
+            aria-label="Cerrar navegación"
+            onClick={() => setOpen(false)}
+          >
+            <Icon name="x" />
+          </Button>
           {rail}
         </div>
       ) : null}
