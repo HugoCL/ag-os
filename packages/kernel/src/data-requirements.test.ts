@@ -273,7 +273,7 @@ test("only a grant with a read method brings a resource's requirements into an A
   const resource = resourceOf(f.db, appId);
   const expected = effectiveRequirements(f.db, f.org, appId);
   const writer = f.store.createApp(f.owner, "Escritora", f.workspace.id, f.bundle.id, "container");
-  f.store.createGrant(f.owner, writer.id, resource, "SINK", ["put", "delete"]);
+  f.store.createGrant(f.owner, writer.id, resource, "SINK", ["put"]);
   assert.deepEqual(effectiveRequirements(f.db, f.org, writer.id), [], "write methods alone read nothing");
 
   const sql = f.store.createResource(f.owner, f.workspace.id, "sqlite");
@@ -289,6 +289,41 @@ test("only a grant with a read method brings a resource's requirements into an A
   const querier = f.store.createApp(f.owner, "Consultora", f.workspace.id, f.bundle.id, "container");
   f.store.createGrant(f.owner, querier.id, sql.id, "DB", ["query"]);
   assert.deepEqual(effectiveRequirements(f.db, f.org, querier.id), expected);
+});
+
+test("an App holding only kv.delete on a sourced resource inherits its requirements", (t) => {
+  const f = fixture(t);
+  const { appId } = sourcedApp(f);
+  const resource = resourceOf(f.db, appId);
+  const expected = effectiveRequirements(f.db, f.org, appId);
+  assert.equal(expected.length, 1);
+  const putter = plainApp(f, "Solo put");
+  f.store.createGrant(f.owner, putter.id, resource, "SINK", ["put"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, putter.id), [], "control: put reveals nothing");
+  const deleter = plainApp(f, "Solo delete");
+  f.store.createGrant(f.owner, deleter.id, resource, "SINK", ["delete"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, deleter.id), expected);
+});
+
+test("a sqlite resource connects no Apps, and keeps its own rows for a reader", (t) => {
+  const f = fixture(t);
+  const { appId: sourced } = sourcedApp(f);
+  const sql = f.store.createResource(f.owner, f.workspace.id, "sqlite");
+  f.store.createGrant(f.owner, sourced, sql.id, "DB", ["exec"]);
+  const clean = plainApp(f, "Limpia");
+  f.store.createGrant(f.owner, clean.id, sql.id, "DB", ["query"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, clean.id), [], "separate databases share no data");
+  assert.deepEqual(resourceRequirements(f.db, f.org, sql.id), []);
+
+  const shared = kvResource(f);
+  f.store.createGrant(f.owner, sourced, shared.id, "OUT", ["put"]);
+  const reader = plainApp(f, "Lectora");
+  f.store.createGrant(f.owner, reader.id, shared.id, "IN", ["get"]);
+  assert.deepEqual(
+    effectiveRequirements(f.db, f.org, reader.id),
+    effectiveRequirements(f.db, f.org, sourced),
+    "control: kv still propagates",
+  );
 });
 
 function plainApp(f: Fixture, name: string) {

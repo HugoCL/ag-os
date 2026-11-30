@@ -102,16 +102,25 @@ export function requirementsOf(db: DatabaseSync, orgId: string, subject: Subject
 
 type Access = { read: boolean; write: boolean };
 
-/** A method the registry marks `write` writes. Every other method reads, and one the registry does not know does both. */
+/**
+ * A method the registry marks `write` writes. Every other method reads, and one the registry does not know does both.
+ * A write marked `discloses` also reads, because its result carries resource data.
+ */
 function access(type: string, methods: readonly string[]): Access {
   const known = resourceType(type)?.methods;
   const found = methods.map((name) => (known && Object.hasOwn(known, name) ? known[name] : undefined));
-  return { read: found.some((method) => !method?.write), write: found.some((method) => !method || !!method.write) };
+  return {
+    read: found.some((method) => !method?.write || !!method.discloses),
+    write: found.some((method) => !method || !!method.write),
+  };
 }
 
 type Edge = { subject: Subject; access: Access };
 
-/** An App reaches the resources it holds or held a grant to. A resource reaches the Apps that hold or held one. Revoked grants count. */
+/**
+ * An App reaches the resources it holds or held a grant to. A resource reaches the Apps that hold or held one. Revoked grants count.
+ * A per-App resource reaches no App, because each App holds its own copy of the data. An App still reaches the resource's own rows.
+ */
 function grantEdges(db: DatabaseSync, orgId: string, from: Subject): Edge[] {
   const byApp = from.kind === "app";
   const rows = db
@@ -121,10 +130,12 @@ function grantEdges(db: DatabaseSync, orgId: string, from: Subject): Edge[] {
        WHERE g.org_id = ? AND ${byApp ? "g.app_id" : "g.resource_id"} = ?`,
     )
     .all(orgId, from.id);
-  return rows.map((row) => ({
-    subject: byApp ? { kind: "resource", id: row.resourceId as string } : { kind: "app", id: row.appId as string },
-    access: access(row.type as string, JSON.parse(row.methods as string) as string[]),
-  }));
+  return rows
+    .filter((row) => byApp || !resourceType(row.type as string)?.perApp)
+    .map((row) => ({
+      subject: byApp ? { kind: "resource", id: row.resourceId as string } : { kind: "app", id: row.appId as string },
+      access: access(row.type as string, JSON.parse(row.methods as string) as string[]),
+    }));
 }
 
 /**
