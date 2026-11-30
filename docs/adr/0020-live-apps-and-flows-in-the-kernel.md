@@ -1,6 +1,6 @@
 # 0020. Live apps and flows run in the kernel
 
-Status. Proposed in the [live apps feature](../../.scratch/live-apps/spec.md).
+Status. Accepted on 2026-11-30 by the maintainer, with presence that shows names and flows that only the owner manages in version 1. The [live apps feature](../../.scratch/live-apps/spec.md) plans the work.
 
 ## Context
 
