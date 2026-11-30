@@ -574,7 +574,7 @@ render(<div style={{width:"100%",height:520,margin:-20,minWidth:"calc(100% + 40p
   ],
   [
     "Rail", S, 470, false,
-    `The Shell's left rail: workspace, Nuevo chat, chats and apps. Pass \`workspace\`, \`chats\` and \`apps\` as \`{id, title, href?}\`, the \`current\` id, \`onNew\`, \`onSelect(item, kind)\`, an optional \`shortcut\` and \`footer\`. The Shell also passes \`logo\` (the preset's), \`workspacePicker\` (a ghost \`Select\` for a person in more than one workspace), \`appsHref\` (the Apps heading links to the app list) and \`onCreateApp\`.
+    `The Shell's left rail: workspace, Nuevo chat, chats and apps. Pass \`workspace\`, \`chats\` and \`apps\` as \`{id, title, href?}\`, the \`current\` id, \`onNew\`, \`onSelect(item, kind)\`, an optional \`shortcut\` and \`footer\`. The Shell also passes \`logo\` (the preset's), \`workspacePicker\` (a ghost \`Select\` for a person in more than one workspace), \`appsHref\` (the Apps heading links to the app list), \`appsCurrent\` (the app list is on screen, so the heading is current) and \`onCreateApp\`.
 
 - It sits directly on the paper (\`sidebar\` is \`background\`), 14.5rem wide, with no border. Use it inside \`ShellFrame\`.
 - Section names are in the system voice. Rows are plain text with no icons; the current one is \`sidebar-accent\`, semibold, and carries \`aria-current\`.

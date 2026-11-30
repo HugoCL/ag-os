@@ -444,6 +444,7 @@ export interface RailProps {
   apps?: RailItem[];
   /** Shell: the app list. The Apps heading links to it. */
   appsHref?: string;
+  appsCurrent?: boolean;
   /** Shell: adds a Crear app button beside the Apps heading. */
   onCreateApp?: () => void;
   /** Id of the chat or app on screen. */

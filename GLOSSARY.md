@@ -31,6 +31,7 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Blueprint | A versioned specification for a source-free app. A named recipient can install an empty copy without access to the original App or Bundle. |
 | Agent | Server-side code in `packages/agent` that connects an operator-configured model to a narrow kernel port. It streams chat replies and invokes bounded tools, and it cannot create an App, issue grants, or reach the database directly. |
 | Shell | The Spanish React web interface in `packages/shell`, served on the kernel's HTTP origin at `/shell`. |
+| Destination | Where a person is in the Shell, read from its URL: a new chat, a chat, Agentes, the app list, or an app. It decides what the panel shows and which place in the rail is current. |
 | Chat | A private conversation in a workspace. It contains ordered turns. |
 | Turn | A user's message and the attempt to produce a reply to it. |
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
