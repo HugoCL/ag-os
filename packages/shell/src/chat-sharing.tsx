@@ -165,8 +165,8 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
               {preview.sources.length > 0 && (
                 <>
                   <p>
-                    Este chat leyó datos de estas fuentes. Solo podrá abrir la copia quien pueda leerlas directamente, y
-                    dejará de verla si pierde ese acceso.
+                    Este chat leyó datos de estas fuentes. Solo podrá abrir la copia quien pueda leerlas directamente.
+                    Si pierde ese acceso, no podrá volver a abrir la copia.
                   </p>
                   <ul aria-label="Fuentes del chat">
                     {preview.sources.map((label) => (
