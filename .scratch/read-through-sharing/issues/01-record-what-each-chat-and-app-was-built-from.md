@@ -6,6 +6,8 @@
 
 **Status:** ready-for-agent
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/44
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel. That covers `packages/kernel/src/migrations.ts`, a new module for the ledger, the effective requirements, and `verifyRequirements`, `chat-sources.ts`, `chat-store.ts`, `app-drafts.ts`, `chat-shares.ts`, `blueprints.ts`, `app-access.ts`, `store.ts`, and `shell-http.ts`. Do not change the Shell. HTTP responses keep their current field names, now derived from the ledger.
 - [ ] Add the `data_requirement` table as [ADR 0017](../../../docs/adr/0017-share-sourced-work-with-readers-of-its-sources.md) defines it. It has the subject kinds `chat`, `app`, and `resource`, the `credential_ref` column, its uniqueness key, and the `mcp_source` and `unverifiable` kinds.

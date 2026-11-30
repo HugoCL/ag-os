@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/49
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel `app-access.ts`, `recipient-grants.ts`, `store.ts`, `server.ts`, `kernel.ts`, and `app-gateway.ts`, the app routes in `shell-http.ts`, and the Shell share dialog in `apps.tsx`. Do not add a migration unless 04 left the `level` column without the `user` value.
 - [ ] The owner can pick `user` when sharing and can change a share between `reader` and `user`. A change of level ends the recipient's sessions on both surfaces, and the next request runs under the new level.

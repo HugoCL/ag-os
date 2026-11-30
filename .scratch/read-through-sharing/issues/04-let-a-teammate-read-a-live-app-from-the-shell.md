@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/47
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel `app-access.ts`, `recipient-grants.ts`, `server.ts` (the app runner), `kernel.ts`, `store.ts`, and the `dispatch` audit, the app routes in `shell-http.ts`, the migration, and the Shell `apps.tsx` and `main.tsx`. Leave the App Gateway on its owner-only path until 05.
 - [ ] Add the kind `app_share` to `recipient_grant`, with a `level` column that accepts `reader` and `user`. That needs a migration that widens the kind check. `blueprint_install` references `recipient_grant` by foreign key, so the migration rebuilds the table without breaking those rows. One share names one same-org user, one App, and one level. This ticket creates only `reader` shares, and the `user` level arrives in [06](./06-let-a-teammate-operate-a-shared-app.md). The recipient cannot reshare and gets no workspace, resource, grant, Bundle, process, publication, or access-policy management.

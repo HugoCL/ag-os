@@ -6,6 +6,8 @@
 
 **Status:** ready-for-agent
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/50
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to a profile schema in `packages/agent`, `packages/agent/profiles/*.json`, the profile loader, the org policy in `packages/kernel/src/policy.ts`, the route in `shell-http.ts`, and the **Agentes** view in the Shell. Do not change replies or chat creation.
 - [ ] The schema has the fields and limits of [ADR 0019](../../../docs/adr/0019-agent-marketplace.md). It is strict and rejects unknown fields and over-limit values.

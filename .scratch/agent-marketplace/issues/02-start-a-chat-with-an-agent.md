@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/51
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/agent/src/reply.ts`, the chat store and its migration, `CreateChat` in `shell-http.ts`, and the Shell chat start, empty state, and source picker in `main.tsx`.
 - [ ] `CreateChat` takes an optional profile id. A chat pins the profile at creation. It stores the profile id and a bounded copy of the profile content. A later operator edit does not change an existing chat.

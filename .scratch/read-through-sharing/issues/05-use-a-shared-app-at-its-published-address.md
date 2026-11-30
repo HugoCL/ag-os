@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/48
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the App Gateway in `packages/kernel/src/app-gateway.ts`, `app-access.ts`, and the App session records. Do not change the Shell.
 - [ ] The App Gateway replaces its owner-only check with `AppAccess.decide` and admits a recipient on every request. A recipient signs in with the deployment's default provider only. Identity links and alternate providers stay owner-only.

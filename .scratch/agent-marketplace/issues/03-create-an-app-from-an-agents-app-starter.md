@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/52
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the Shell **Agentes** view and the draft preview in `main.tsx` and `apps.tsx`, and the draft creation in `app-drafts.ts` and the routes in `shell-http.ts`. Add no new way to create an App.
 - [ ] Choosing an App starter without an open chat makes the server resolve the enabled profile and the starter by id. It then creates or reuses an owned, source-free chat through the existing chat path and creates the draft there. A profile that is turned off, or an unknown starter id, creates neither a chat nor a draft. Confirmation stays on the existing draft path.

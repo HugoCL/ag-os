@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/46
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel `RecipientGrants` and `chat-shares.ts`, the wiring in `store.ts` and `server.ts`, the migration, the route in `shell-http.ts`, and the Shell share dialog in `chat-sharing.tsx` and the recipient view.
 - [ ] Add a migration that gives `recipient_grant` a `requirements` column. Pre-feature rows default to an empty set. That is right, because they were issued only for source-free chats.

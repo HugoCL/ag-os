@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**Tracker:** https://github.com/HugoCL/ag-os/issues/45
+
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel `store.ts` (`listActions` and `decideAction`), the action routes in `server.ts` and `shell-http.ts`, and the audit of a denial. Do not change the Shell.
 - [ ] `listActions` returns the arguments of an action only when its App has no effective requirements or the caller passes `verifyRequirements` against them. The owner of the workspace always passes. An org admin who fails sees the action with its state and method and an empty argument list.
