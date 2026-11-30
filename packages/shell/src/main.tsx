@@ -59,6 +59,7 @@ function appRoute() {
 }
 
 const isAgentsRoute = () => window.location.pathname === "/shell/agents";
+const viewPaths = { createApp: "/shell?createApp=1", agents: "/shell/agents" } as const;
 
 function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states: Record<string, TurnState> } {
   const messages: ShellMessage[] = [];
@@ -624,13 +625,13 @@ function Shell() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  function navigateTo(chatId: string | null, creatingApp = false) {
-    const nextPath = chatId ? `/shell/chats/${chatId}` : creatingApp ? "/shell?createApp=1" : "/shell";
+  function navigateTo(chatId: string | null, view?: keyof typeof viewPaths) {
+    const nextPath = chatId ? `/shell/chats/${chatId}` : view ? viewPaths[view] : "/shell";
     if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
     setActiveApp(null);
-    setAgentsView(false);
-    setAppBrief(creatingApp);
+    setAgentsView(view === "agents");
+    setAppBrief(view === "createApp");
     setThreadKey(chatId ?? `new-${Date.now()}`);
     setRailOpen(false);
   }
@@ -711,7 +712,15 @@ function Shell() {
             <button type="button" className="primary rail-new" onClick={() => navigateTo(null)}>
               Nuevo chat
             </button>
-            <a className="rail-agents" href="/shell/agents" aria-current={agentsView ? "page" : undefined}>
+            <a
+              className="rail-agents"
+              href="/shell/agents"
+              aria-current={agentsView ? "page" : undefined}
+              onClick={(event) => {
+                event.preventDefault();
+                navigateTo(null, "agents");
+              }}
+            >
               Agentes
             </a>
             <nav className="rail-chats" aria-label="Chats">
@@ -743,7 +752,7 @@ function Shell() {
                 Apps
               </a>
               {appDraftEnabled && (
-                <button type="button" onClick={() => navigateTo(null, true)}>
+                <button type="button" onClick={() => navigateTo(null, "createApp")}>
                   Crear app
                 </button>
               )}
@@ -779,7 +788,7 @@ function Shell() {
               <AgentList workspaceId={workspaceId} />
             ) : activeApp === "list" ? (
               apps ? (
-                <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, true) : undefined} />
+                <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, "createApp") : undefined} />
               ) : appsError ? (
                 <p role="alert">No se pudieron cargar las apps.</p>
               ) : (
