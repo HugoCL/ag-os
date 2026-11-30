@@ -5,7 +5,7 @@ import { pipeline } from "node:stream/promises";
 import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply } from "@ag-os/agent";
 import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
-import { normalizeTitle } from "./chat-store.ts";
+import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
@@ -84,11 +84,17 @@ function parseMessageBody(input: Record<string, unknown>) {
   return { prompt, requestId, sourceIds };
 }
 
-function parseCreateChatBody(input: Record<string, unknown>): { workspaceId?: string; title?: string } | undefined {
+function parseCreateChatBody(
+  input: Record<string, unknown>,
+): { workspaceId?: string; title?: string; agentProfileId?: string } | undefined {
   for (const key of Object.keys(input)) {
-    if (key !== "workspaceId" && key !== "title") return undefined;
+    if (key !== "workspaceId" && key !== "title" && key !== "agentProfileId") return undefined;
   }
-  const result: { workspaceId?: string; title?: string } = {};
+  const result: { workspaceId?: string; title?: string; agentProfileId?: string } = {};
+  if ("agentProfileId" in input && input.agentProfileId !== undefined) {
+    if (typeof input.agentProfileId !== "string" || !/^[a-z0-9-]{1,64}$/.test(input.agentProfileId)) return undefined;
+    result.agentProfileId = input.agentProfileId;
+  }
   if ("workspaceId" in input && input.workspaceId !== undefined) {
     if (typeof input.workspaceId !== "string" || !input.workspaceId.trim()) return undefined;
     result.workspaceId = input.workspaceId.trim();
@@ -126,9 +132,24 @@ export function agentListing(profiles: readonly AgentProfile[], held: readonly {
   });
 }
 
+export function chatAgent(profile: PinnedProfile, held: readonly { id: string }[], enabled: boolean) {
+  const ids = new Set(held.map(({ id }) => id));
+  const available = profile.sources.filter((id) => ids.has(id));
+  return {
+    name: profile.name,
+    starters: profile.starters,
+    sources: available.slice(0, 2),
+    unavailableSources: profile.sources.length - available.length,
+    enabled,
+  };
+}
+
 export function createShell(
   origin: string,
-  store: Pick<Store, "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints" | "agentProfiles">,
+  store: Pick<
+    Store,
+    "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints" | "agentProfiles" | "isAgentProfileOff"
+  >,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
@@ -486,7 +507,12 @@ export function createShell(
         if (!oidc.sessionActive(session)) return response.writeHead(401).end();
         const parsed = parseCreateChatBody(body);
         if (!parsed) return response.writeHead(400).end();
-        const chat = chats.createChat(user, parsed);
+        const { agentProfileId, ...input } = parsed;
+        const agentProfile = agentProfileId
+          ? store.agentProfiles(user.orgId).find(({ id }) => id === agentProfileId)
+          : undefined;
+        if (agentProfileId && !agentProfile) return sendJson(response, 404, { error: "Agente no disponible." });
+        const chat = chats.createChat(user, { ...input, agentProfile });
         if (!chat) return sendJson(response, 404, { error: "Workspace no disponible." });
         return sendJson(response, 201, { chat });
       }
@@ -498,7 +524,18 @@ export function createShell(
           const detail = chats.getChat(user, chatId);
           if (!detail) return sendJson(response, 404, { error: "Chat no disponible." });
           const drafts = appDrafts.list(user, chatId, sources.resolveSelection);
-          if (!detail.chat.externallySourced) return sendJson(response, 200, { ...detail, drafts });
+          const profile = chats.pinnedProfile(user, chatId);
+          const agent =
+            profile === "invalid"
+              ? { name: "Asistente", starters: [], sources: [], unavailableSources: 0, enabled: false }
+              : profile
+                ? chatAgent(
+                    profile,
+                    sources.list(user, detail.chat.workspaceId),
+                    !store.isAgentProfileOff(user.orgId, profile.id),
+                  )
+                : null;
+          if (!detail.chat.externallySourced) return sendJson(response, 200, { ...detail, drafts, agent });
           const authorized = sources.authorizeReferences(user, detail.chat.workspaceId);
           const references = Map.groupBy(
             chats.sourceReferences(user, chatId).filter(authorized),
@@ -507,6 +544,7 @@ export function createShell(
           return sendJson(response, 200, {
             chat: detail.chat,
             drafts,
+            agent,
             turns: detail.turns.map((turn) => ({
               ...turn,
               references: references.get(turn.id)?.map(({ id, label }) => ({ id, label })) ?? [],
@@ -554,8 +592,11 @@ export function createShell(
         parsed.prompt,
         parsed.sourceIds,
         canSendSourceHistory,
+        (id) => store.isAgentProfileOff(user.orgId, id),
       );
       if (started.status === "not_found") return sendJson(response, 404, { error: "Chat no disponible." });
+      if (started.status === "agent_disabled")
+        return sendJson(response, 403, { error: "Este agente fue desactivado." });
       if (started.status === "source_history_denied") {
         return sendJson(response, 403, { error: "El modelo no está autorizado para usar el historial de fuentes." });
       }
@@ -640,6 +681,7 @@ export function createShell(
                 if (!draft) throw new Error("Chat no disponible.");
                 return draft;
               },
+          started.profile,
         );
         partialText = stream.partialText;
         for (const [name, value] of stream.response.headers) {

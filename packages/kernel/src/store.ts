@@ -244,16 +244,22 @@ export class Store {
     return this.#agentProfiles.filter(({ id }) => id === defaultAgentProfileId || !disabled.has(id));
   }
 
+  isAgentProfileOff(org: OrgId, id: string) {
+    return id !== defaultAgentProfileId && this.#policy.disabledAgentProfiles(org).has(id);
+  }
+
   setAgentProfile(scope: Scope, id: unknown, enabled: unknown) {
     const { org, actor } = scopeOf(scope);
-    const profile = this.#agentProfiles.find((candidate) => candidate.id === id);
-    if (!profile || typeof enabled !== "boolean") throw new StoreInputError("Agente o estado no válido.");
-    if (profile.id === defaultAgentProfileId && !enabled) {
+    if (typeof id !== "string" || typeof enabled !== "boolean") throw new StoreInputError("Agente o estado no válido.");
+    if (id === defaultAgentProfileId && !enabled) {
       throw new StoreInputError("El agente predeterminado no se puede desactivar.");
     }
-    const detail = { id: profile.id, enabled };
+    const detail = { id, enabled };
     return transaction(this.#db, () => {
-      this.#policy.setAgentProfile(org, detail.id, enabled);
+      if (!this.#agentProfiles.some((profile) => profile.id === id) && !this.chats.pinsProfile(org, id)) {
+        throw new StoreInputError("Agente o estado no válido.");
+      }
+      this.#policy.setAgentProfile(org, id, enabled);
       this.#appendAudit(org, "admin.agent_profile", org, detail, actor ?? undefined);
       return detail;
     });

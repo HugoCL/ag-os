@@ -36,6 +36,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     calls.push(body);
     const prompt = body.messages.at(-1)?.content;
     const slow = prompt === "Respuesta lenta";
+    const guided = body.messages[0]?.content.includes("<indicaciones_de_tarea>");
     const surface = surfaceFor(prompt);
     const spec =
       prompt === "Crea una app de lista para la mudanza" &&
@@ -104,7 +105,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(payload) } }] });
             emit({}, "tool_calls");
           } else {
-            emit({ content: "el modelo local." });
+            emit({ content: guided ? "el modelo local, con las indicaciones del agente." : "el modelo local." });
             emit({}, "stop");
           }
           response.end("data: [DONE]\n\n");

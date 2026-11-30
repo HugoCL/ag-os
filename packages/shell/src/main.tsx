@@ -41,6 +41,14 @@ type ChatTurn = {
   references?: SourceLabel[];
 };
 
+type ChatAgent = {
+  name: string;
+  starters: string[];
+  sources: string[];
+  unavailableSources: number;
+  enabled: boolean;
+};
+
 type ShellMessage = UIMessage<unknown, { sources: SourceParts }>;
 
 const turnStateLabel: Record<Exclude<TurnState, "completed">, string> = {
@@ -94,13 +102,23 @@ type ThreadProps = {
   chatId: string | null;
   workspaceId: string | null;
   appBrief: boolean;
+  focusHeading: boolean;
   onChatCreated: (chat: ChatSummary) => void;
   onRefreshChats: () => void;
   onBackToChats: () => void;
 };
 
-function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshChats, onBackToChats }: ThreadProps) {
+function ChatThread({
+  chatId,
+  workspaceId,
+  appBrief,
+  focusHeading,
+  onChatCreated,
+  onRefreshChats,
+  onBackToChats,
+}: ThreadProps) {
   const conversation = useRef<HTMLDivElement>(null);
+  const headingFocusPending = useRef(focusHeading);
   const composer = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState("");
@@ -109,6 +127,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
   const [appDrafts, setAppDrafts] = useState<AppDraft[]>([]);
   const [externallySourced, setExternallySourced] = useState(false);
+  const [agent, setAgent] = useState<ChatAgent | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const appDraft = appDrafts.findLast(({ state }) => state === "previewed");
   const sourceWorkspaceId = chatId ? null : workspaceId;
@@ -159,7 +178,13 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
         chat: { externallySourced: boolean };
         turns: ChatTurn[];
         drafts: AppDraft[];
+        agent: ChatAgent | null;
       };
+      setAgent(data.agent);
+      if (data.agent?.enabled === false) setNotice("Este agente fue desactivado.");
+      else if (data.agent?.sources.length && data.turns.length === 0) {
+        setSourceSelection({ workspaceId: null, ids: data.agent.sources });
+      }
       setLastTurns(data.turns);
       setAppDrafts(data.drafts);
       setExternallySourced(data.chat.externallySourced);
@@ -252,12 +277,20 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   }, [loadState]);
 
   useEffect(() => {
+    if (loadState === "loading" || !headingFocusPending.current) return;
+    headingFocusPending.current = false;
+    const heading = { ready: "chat-heading", denied: "denied-heading", error: "error-heading" }[loadState];
+    document.getElementById(heading)?.focus({ preventScroll: true });
+  }, [loadState]);
+
+  useEffect(() => {
     if (!draftOpen) return;
     document.getElementById("app-draft-heading")?.focus({ preventScroll: true });
     window.scrollTo(0, 0);
   }, [draftOpen]);
 
   const busy = status === "submitted" || status === "streaming";
+  const agentOff = agent?.enabled === false;
   const lastTurn = lastTurns.at(-1);
   const lastFailedOrStopped =
     lastTurn !== undefined &&
@@ -269,7 +302,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
 
   async function submitPrompt(text: string, sourceIds = scopedSelection.ids ?? []) {
     const prompt = text.trim();
-    if (busy || !prompt) return;
+    if (busy || !prompt || agentOff) return;
     let targetId = activeChatIdRef.current;
     if (!targetId) {
       try {
@@ -302,7 +335,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = draft.trim();
-    if (busy || !prompt) return;
+    if (busy || !prompt || agentOff) return;
     setDraft("");
     void submitPrompt(prompt);
   }
@@ -331,7 +364,9 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
     return (
       <section className="empty" role="alert" aria-labelledby="denied-heading">
         <p className="eyebrow">Acceso denegado</p>
-        <h1 id="denied-heading">Chat no disponible</h1>
+        <h1 id="denied-heading" tabIndex={-1}>
+          Chat no disponible
+        </h1>
         <p className="muted">No tienes permiso para ver este chat o ya no existe.</p>
         <button type="button" className="primary" onClick={onBackToChats}>
           Volver a tus chats
@@ -344,7 +379,9 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
     return (
       <section className="empty" role="alert">
         <p className="eyebrow">Error</p>
-        <h1>No se pudo cargar el chat</h1>
+        <h1 id="error-heading" tabIndex={-1}>
+          No se pudo cargar el chat
+        </h1>
         <button type="button" className="primary" onClick={onBackToChats}>
           Volver a tus chats
         </button>
@@ -358,19 +395,23 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
         <div className="conversation" ref={conversation}>
           {messages.length === 0 ? (
             <section className="empty" aria-labelledby="chat-heading">
-              <p className="eyebrow">Nuevo chat</p>
-              <h1 id="chat-heading">{appBrief ? "¿Qué app quieres crear?" : "¿En qué puedo ayudarte?"}</h1>
+              <p className="eyebrow">{agent?.name ?? "Nuevo chat"}</p>
+              <h1 id="chat-heading" tabIndex={-1}>
+                {appBrief ? "¿Qué app quieres crear?" : "¿En qué puedo ayudarte?"}
+              </h1>
               <p className="muted">
                 {appBrief
                   ? "Describe la lista de tareas que necesitas."
                   : "Escribe una pregunta o empieza con una idea."}
               </p>
               <div className="suggestions">
-                {(appBrief ? ["Crea una app de lista para la mudanza"] : suggestions).map((prompt) => (
-                  <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
-                    {prompt}
-                  </button>
-                ))}
+                {(appBrief ? ["Crea una app de lista para la mudanza"] : (agent?.starters ?? suggestions)).map(
+                  (prompt) => (
+                    <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
+                      {prompt}
+                    </button>
+                  ),
+                )}
               </div>
             </section>
           ) : (
@@ -381,7 +422,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
                 return (
                   <Message key={message.id} from={message.role}>
                     <div className="message-header">
-                      <p className="eyebrow">{message.role === "user" ? "Tú" : "Asistente"}</p>
+                      <p className="eyebrow">{message.role === "user" ? "Tú" : (agent?.name ?? "Asistente")}</p>
                       {state && state !== "completed" && (
                         <span className={`turn-badge is-${state}`}>{turnStateLabel[state]}</span>
                       )}
@@ -440,6 +481,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
               chatId={chatId}
               workspaceId={workspaceId}
               selected={scopedSelection.ids ?? []}
+              unavailable={agent?.unavailableSources ?? 0}
               onSelect={setSelectedSources}
               disabled={busy}
             />
@@ -451,7 +493,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
             <button
               className="primary"
               type={busy ? "button" : "submit"}
-              aria-disabled={!busy && !draft.trim()}
+              aria-disabled={!busy && (!draft.trim() || agentOff)}
               onClick={() => {
                 if (busy) void stop();
               }}
@@ -511,6 +553,8 @@ function Shell() {
   const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
+  const [headingFocusChatId, setHeadingFocusChatId] = useState<string>();
+  const navigation = useRef(0);
 
   useEffect(() => {
     fetch("/shell/session")
@@ -564,8 +608,10 @@ function Shell() {
 
   useEffect(() => {
     const onPopState = () => {
+      navigation.current += 1;
       const id = chatIdFromPath(window.location.pathname);
       setActiveChatId(id);
+      setHeadingFocusChatId(undefined);
       setThreadKey(id ?? `new-${Date.now()}`);
       setActiveApp(appRoute());
       setAgentsView(isAgentsRoute());
@@ -576,14 +622,37 @@ function Shell() {
   }, []);
 
   function navigateTo(chatId: string | null, view?: keyof typeof viewPaths) {
+    navigation.current += 1;
     const nextPath = chatId ? `/shell/chats/${chatId}` : view ? viewPaths[view] : "/shell";
     if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
+    setHeadingFocusChatId(undefined);
     setActiveApp(null);
     setAgentsView(view === "agents");
     setAppBrief(view === "createApp");
     setThreadKey(chatId ?? `new-${Date.now()}`);
     setRailOpen(false);
+  }
+
+  async function startAgentChat(agentProfileId: string) {
+    const started = navigation.current;
+    try {
+      const response = await fetch("/shell/api/chats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(workspaceId ? { workspaceId, agentProfileId } : { agentProfileId }),
+      });
+      if (!response.ok) return false;
+      const { chat } = (await response.json()) as { chat: ChatSummary };
+      // The person moved on while the chat was created, so it waits in its workspace's list.
+      if (navigation.current !== started) return true;
+      setChats((prev) => [chat, ...prev]);
+      navigateTo(chat.id);
+      setHeadingFocusChatId(chat.id);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function signOut() {
@@ -641,6 +710,7 @@ function Shell() {
                   value={workspaceId ?? ""}
                   onChange={(event) => {
                     const next = event.target.value || null;
+                    navigation.current += 1;
                     setWorkspaceId(next);
                     void refreshChats(next);
                   }}
@@ -732,7 +802,7 @@ function Shell() {
               </div>
             )}
             {agentsView ? (
-              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} />
+              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
             ) : activeApp === "list" ? (
               apps ? (
                 <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, "createApp") : undefined} />
@@ -753,6 +823,7 @@ function Shell() {
                 chatId={activeChatId}
                 workspaceId={workspaceId}
                 appBrief={appDraftEnabled && appBrief}
+                focusHeading={headingFocusChatId === activeChatId}
                 onChatCreated={(chat) => {
                   window.history.pushState(null, "", `/shell/chats/${chat.id}`);
                   setActiveChatId(chat.id);

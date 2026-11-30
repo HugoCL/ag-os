@@ -17,7 +17,7 @@ const sourceMigration = `
     ) STRICT;
   `;
 
-const migrations = [
+export const migrations = [
   `
     CREATE TABLE org (
       org_id TEXT PRIMARY KEY NOT NULL
@@ -537,6 +537,10 @@ const migrations = [
   `
     ALTER TABLE recipient_grant ADD COLUMN requirements TEXT NOT NULL DEFAULT '[]'
       CHECK (json_valid(requirements) AND json_type(requirements) = 'array');
+  `,
+  `
+    ALTER TABLE chat ADD COLUMN agent_profile TEXT
+      CHECK (agent_profile IS NULL OR (json_valid(agent_profile) AND length(agent_profile) <= 16384));
   `,
 ];
 

@@ -34,8 +34,9 @@
   gap: var(--space);
 }
 .agent-card {
-  display: grid;
-  align-content: start;
+  position: relative;
+  display: flex;
+  flex-direction: column;
   gap: 0.5rem;
   min-width: 0;
   padding: calc(var(--space) * 1.5);
@@ -43,6 +44,27 @@
   border-radius: var(--radius);
   background: var(--card);
   overflow-wrap: anywhere;
+}
+.agent-card:has(.agent-start:hover) {
+  border-color: var(--ring);
+}
+.agent-card:has(.agent-start:focus-visible) {
+  outline: 3px solid var(--ring);
+  outline-offset: 3px;
+}
+.agent-start {
+  align-self: flex-start;
+  margin-top: auto;
+  font-weight: 650;
+}
+.agent-start::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius);
+}
+.agent-start:focus-visible {
+  outline: none;
 }
 .agent-card-heading {
   display: flex;

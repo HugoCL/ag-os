@@ -14,7 +14,7 @@ import { setTimeout } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { modelConfig } from "@ag-os/agent";
+import { agentProfiles, modelConfig } from "@ag-os/agent";
 import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
@@ -138,6 +138,7 @@ async function kernel(
   modelEndpoint?: string,
   shellAssets?: URL,
   mcp?: { policyFile: string; caFile: string },
+  overrides: Record<string, string> = {},
 ) {
   const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
   const probe = createServer().listen(0, "127.0.0.1");
@@ -175,6 +176,7 @@ async function kernel(
           NODE_EXTRA_CA_CERTS: mcp.caFile,
         }
       : {}),
+    ...overrides,
   };
   let close: (() => Promise<void>) | undefined;
   const sockets: WebSocket[] = [];
@@ -196,7 +198,7 @@ async function kernel(
         allowExternalSourceModel,
         shellAssets,
         sources: sourcePolicy(env),
-        storeOptions: { bounds: policyBounds(env) },
+        storeOptions: { bounds: policyBounds(env), agentProfiles: agentProfiles(env) },
         drivers: { container: () => driver },
       })
     ).close;
@@ -1222,6 +1224,182 @@ test("Agentes lists the org's profiles and an org admin turns one off over RPC",
   const [event] = await admin.listAudit({ kind: "admin.agent_profile" });
   assert.deepEqual(event?.detail, { id: "listas", enabled: false });
   await assert.rejects(async () => admin.setAgentProfile("desconocido", false), /Agente o estado no válido/);
+});
+
+test("a chat started from a profile follows its guidance and tools, and a turned-off profile refuses new turns", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture({ first: 1, second: 1 });
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const adminCookie = await app.signIn(adminEmail);
+  const cookie = await app.signIn("member@example.test");
+  const send = (path: string, body: unknown) =>
+    app.request(path, {
+      method: "POST",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const create = async (body: object) => {
+    const response = await send("/shell/api/chats", body);
+    assert.equal(response.status, 201);
+    return ((await response.json()) as { chat: { id: string } }).chat.id;
+  };
+  const turn = async (chatId: string, prompt: string) => {
+    const response = await send(`/shell/api/chats/${chatId}/messages`, { prompt, requestId: prompt });
+    const text = await response.text();
+    return { status: response.status, text, call: response.ok ? model.calls.at(-1) : undefined };
+  };
+  const detail = async (chatId: string) => {
+    const response = await app.request(`/shell/api/chats/${chatId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    return (await response.json()) as { agent: unknown; turns: unknown[] };
+  };
+  const tools = (call: (typeof model.calls)[number] | undefined) => call?.tools?.map(({ function: f }) => f.name);
+
+  assert.equal((await send("/shell/api/chats", { agentProfileId: "desconocido" })).status, 404);
+  assert.equal((await send("/shell/api/chats", { agentProfileId: "Listas!" })).status, 400);
+  const listas = await create({ agentProfileId: "listas" });
+  const fuentes = await create({ agentProfileId: "fuentes" });
+  const plain = await create({});
+  const listed = await detail(listas);
+  assert.deepEqual(listed.agent, {
+    name: "Listas de tareas",
+    starters: [
+      "Organiza una mudanza",
+      "Prepara la llegada de una persona nueva al equipo",
+      "Planifica un viaje de trabajo",
+    ],
+    sources: [],
+    unavailableSources: 0,
+    enabled: true,
+  });
+  assert.equal(JSON.stringify(listed).includes("convertir un objetivo"), false, "instructions stay on the server");
+  assert.equal((await detail(plain)).agent, null);
+
+  const guided = await turn(listas, "Hola");
+  assert.match(guided.text, /con las indicaciones del agente/);
+  assert.match(
+    String(guided.call?.messages[0]?.content),
+    /^Responde en español\. .*proposeApp.*\n\n<indicaciones_de_tarea>\nAyuda a la persona/s,
+  );
+  assert.deepEqual(tools(guided.call), ["displayUi", "proposeApp"]);
+  const narrowed = await turn(fuentes, "Hola");
+  assert.equal(tools(narrowed.call), undefined, "fuentes lists no plain-turn tool");
+  const control = await turn(plain, "Hola");
+  assert.match(control.text, /"delta":"el modelo local\."/);
+  assert.equal(
+    control.call?.messages[0]?.content,
+    "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+  );
+  assert.deepEqual(tools(control.call), ["displayUi", "proposeApp"]);
+
+  const admin = await (await app.rpc({ cookie: adminCookie })).admin();
+  assert.ok(admin);
+  await admin.setAgentProfile("listas", false);
+  const calls = model.calls.length;
+  const refused = await turn(listas, "Sigue");
+  assert.deepEqual([refused.status, JSON.parse(refused.text)], [403, { error: "Este agente fue desactivado." }]);
+  assert.equal(model.calls.length, calls);
+  const history = await detail(listas);
+  assert.equal(history.turns.length, 1);
+  assert.equal((history.agent as { enabled: boolean }).enabled, false);
+  assert.equal((await send("/shell/api/chats", { agentProfileId: "listas" })).status, 404);
+  assert.equal((await turn(plain, "Sigue")).status, 200, "control");
+  await admin.setAgentProfile("listas", true);
+  assert.equal((await turn(listas, "Sigue")).status, 200);
+
+  const broken = await create({ agentProfileId: "listas" });
+  assert.equal((await turn(broken, "Primera")).status, 200);
+  {
+    using db = new DatabaseSync(app.db);
+    db.prepare("UPDATE chat SET agent_profile = '{}' WHERE id = ?").run(broken);
+  }
+  const unreadable = await detail(broken);
+  assert.equal(unreadable.turns.length, 1, "history stays readable");
+  assert.equal((unreadable.agent as { enabled: boolean }).enabled, false);
+  const before = model.calls.length;
+  const malformed = await turn(broken, "Segunda");
+  assert.deepEqual([malformed.status, JSON.parse(malformed.text)], [403, { error: "Este agente fue desactivado." }]);
+  assert.equal(model.calls.length, before);
+  assert.equal((await turn(plain, "Otra")).status, 200, "control");
+});
+
+test("a profile hint is preselected only in the chat's workspace where the person holds it", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const dir = mkdtempSync(join(homedir(), ".agos-hint-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const profiles = join(dir, "profiles");
+  mkdirSync(profiles);
+  writeFileSync(
+    join(profiles, "inventario.json"),
+    JSON.stringify({
+      id: "inventario",
+      version: 1,
+      name: "Inventario",
+      summary: "Responde sobre el inventario de la bodega.",
+      instructions: "Cita la fuente de cada dato.",
+      tools: ["readApprovedSources"],
+      sources: ["north"],
+      starters: ["¿Cuántas cajas quedan?"],
+      appStarters: [],
+    }),
+  );
+  const policyFile = join(dir, "sources.json");
+  writeFileSync(policyFile, "[]");
+  const app = await kernel(t, issuer.issuer, 3600, undefined, undefined, undefined, undefined, {
+    AGOS_AGENT_PROFILES_DIR: profiles,
+    AGOS_MCP_POLICY_FILE: policyFile,
+    AGOS_MCP_CREDENTIAL_TEST: "fixture-secret",
+  });
+  const cookie = await app.signIn("member@example.test");
+  const create = async (body: object) => {
+    const response = await app.request("/shell/api/chats", {
+      method: "POST",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 201);
+    return ((await response.json()) as { chat: { id: string; workspaceId: string } }).chat;
+  };
+  const agent = async (chatId: string) => {
+    const response = await app.request(`/shell/api/chats/${chatId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    return ((await response.json()) as { agent: { sources: string[]; unavailableSources: number } }).agent;
+  };
+  const personal = await create({ agentProfileId: "inventario" });
+  const bodega = await (await app.rpc({ cookie })).createWorkspace("Bodega");
+  assert.notEqual(personal.workspaceId, bodega.id);
+  const granted = await create({ workspaceId: bodega.id, agentProfileId: "inventario" });
+  {
+    using db = new DatabaseSync(app.db);
+    const member = db.prepare("SELECT org_id AS org, id FROM user WHERE email = ?").get("member@example.test");
+    assert.ok(member);
+    writeFileSync(
+      policyFile,
+      JSON.stringify([
+        {
+          id: "north",
+          label: "Norte",
+          endpoint: "https://north.example/mcp",
+          method: "read_inventory",
+          credentialEnv: "AGOS_MCP_CREDENTIAL_TEST",
+          grants: [{ orgId: member.org, workspaceId: bodega.id, userId: member.id }],
+        },
+      ]),
+    );
+  }
+  assert.deepEqual(
+    [await agent(granted.id), await agent(personal.id)].map(({ sources, unavailableSources }) => ({
+      sources,
+      unavailableSources,
+    })),
+    [
+      { sources: ["north"], unavailableSources: 0 },
+      { sources: [], unavailableSources: 1 },
+    ],
+  );
 });
 
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {

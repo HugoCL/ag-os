@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { SourceReference } from "@ag-os/agent";
+import { type AgentProfile, agentProfileSchema, type SourceReference } from "@ag-os/agent";
 import type { Identity, OrgId, UserId, Workspace, WorkspaceId } from "@ag-os/protocol";
 import { chatIsSourced, mcpSource, recordRequirements } from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
@@ -45,9 +45,31 @@ export type ModelHistoryMessage = {
   content: string;
 };
 
+const pinnedProfileSchema = agentProfileSchema.pick({
+  id: true,
+  version: true,
+  name: true,
+  instructions: true,
+  tools: true,
+  sources: true,
+  starters: true,
+});
+
+export type PinnedProfile = Pick<
+  AgentProfile,
+  "id" | "version" | "name" | "instructions" | "tools" | "sources" | "starters"
+>;
+
 export type BeginTurnResult =
-  | { status: "started"; chat: ChatSummary; turn: ChatTurn; history: ModelHistoryMessage[] }
+  | {
+      status: "started";
+      chat: ChatSummary;
+      turn: ChatTurn;
+      history: ModelHistoryMessage[];
+      profile: PinnedProfile | undefined;
+    }
   | { status: "duplicate"; chat: ChatSummary; turn: ChatTurn }
+  | { status: "agent_disabled" }
   | { status: "in_flight" }
   | { status: "source_history_denied" }
   | { status: "not_found" };
@@ -137,20 +159,28 @@ export class ChatStore {
       .map((row) => ({ id: row.id as WorkspaceId, name: row.name as string }));
   }
 
-  createChat(user: Identity, input: { workspaceId?: string; title?: string } = {}): ChatSummary | undefined {
+  createChat(
+    user: Identity,
+    input: { workspaceId?: string; title?: string; agentProfile?: AgentProfile | undefined } = {},
+  ): ChatSummary | undefined {
     const title = input.title === undefined ? DEFAULT_CHAT_TITLE : normalizeTitle(input.title);
     if (!title) return undefined;
     const workspaceId = input.workspaceId ?? this.ensureWorkspace(user).id;
+    let pinned: string | null = null;
+    if (input.agentProfile) {
+      const { id, version, name, instructions, tools, sources, starters } = input.agentProfile;
+      pinned = JSON.stringify(pinnedProfileSchema.parse({ id, version, name, instructions, tools, sources, starters }));
+    }
     return transaction(this.#db, () => {
       if (!this.ownsWorkspace(user, workspaceId)) return undefined;
       const now = Date.now();
       const id = randomUUID();
       this.#db
         .prepare(
-          `INSERT INTO chat (org_id, id, workspace_id, owner_id, title, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO chat (org_id, id, workspace_id, owner_id, title, created_at, updated_at, agent_profile)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(user.orgId, id, workspaceId, user.id, title, now, now);
+        .run(user.orgId, id, workspaceId, user.id, title, now, now, pinned);
       return {
         id,
         orgId: user.orgId,
@@ -201,6 +231,23 @@ export class ChatStore {
       .all(user.orgId, chatId)
       .map(toTurn);
     return { chat, turns };
+  }
+
+  pinnedProfile(user: Identity, chatId: string): PinnedProfile | "invalid" | undefined {
+    const row = this.#db
+      .prepare("SELECT agent_profile AS profile FROM chat WHERE org_id = ? AND owner_id = ? AND id = ?")
+      .get(user.orgId, user.id, chatId);
+    if (typeof row?.profile !== "string") return undefined;
+    const parsed = pinnedProfileSchema.safeParse(JSON.parse(row.profile));
+    return parsed.success ? parsed.data : "invalid";
+  }
+
+  pinsProfile(org: OrgId, profileId: string) {
+    return (
+      this.#db
+        .prepare("SELECT 1 FROM chat WHERE org_id = ? AND json_extract(agent_profile, '$.id') = ? LIMIT 1")
+        .get(org, profileId) !== undefined
+    );
   }
 
   canReadSource(user: Identity, chatId: string, turnId: string, sourceId: string) {
@@ -319,6 +366,7 @@ export class ChatStore {
     prompt: string,
     sourceIds: string[] = [],
     canSendSourceHistory = true,
+    isProfileOff: (id: string) => boolean = () => true,
   ): BeginTurnResult {
     return transaction(this.#db, () => {
       const chat = this.getChatSummary(user, chatId);
@@ -328,6 +376,8 @@ export class ChatStore {
         .prepare(`SELECT ${TURN_SELECT} FROM chat_turn WHERE org_id = ? AND chat_id = ? AND request_id = ?`)
         .get(user.orgId, chatId, requestId);
       if (existing) return { status: "duplicate", chat, turn: toTurn(existing) };
+      const profile = this.pinnedProfile(user, chatId);
+      if (profile === "invalid" || (profile && isProfileOff(profile.id))) return { status: "agent_disabled" };
       if (chat.externallySourced && !canSendSourceHistory) return { status: "source_history_denied" };
 
       const streaming = this.#db
@@ -401,6 +451,7 @@ export class ChatStore {
           updatedAt: now,
         },
         history,
+        profile,
       };
     });
   }
