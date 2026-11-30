@@ -38,8 +38,19 @@ const optionalRoles = {
   chart5: hex,
 };
 type BaseRole = keyof typeof roles;
-type Role = BaseRole | keyof typeof optionalRoles;
+type DerivedRole = keyof typeof optionalRoles;
+type Role = BaseRole | DerivedRole;
 type Palette = Record<Role, string>;
+type ComputedRole =
+  | "signal"
+  | "signalForeground"
+  | "signalSoft"
+  | "muted"
+  | "input"
+  | "code"
+  | "codeForeground"
+  | "codeMuted"
+  | "chart5";
 type Mode = "light" | "dark";
 const paletteV1 = z.strictObject(roles);
 const paletteV2 = z.strictObject({ ...roles, ...z.strictObject(optionalRoles).partial().shape });
@@ -68,7 +79,7 @@ const presetSchema = z.discriminatedUnion("version", [
 ]);
 
 // Precise's status and chart colours. They read on any light or dark ground that passes the checks below.
-const fixed: Record<Mode, Partial<Palette>> = {
+const fixed: Record<Mode, Record<Exclude<DerivedRole, ComputedRole>, string>> = {
   light: {
     overlay: "#00000080",
     destructive: "#b3261e",
@@ -126,15 +137,17 @@ export function contrast(a: string, b: string) {
   return (light + 0.05) / (dark + 0.05);
 }
 
-type Given = Record<BaseRole, string> & { [role in Role]?: string | undefined };
+type Given = Record<BaseRole, string> & { [role in DerivedRole]?: string | undefined };
+const derivedRoles = Object.keys(optionalRoles) as DerivedRole[];
 
 function derive(mode: Mode, given: Given, dark: Given): Palette {
   const signal = given.signal ?? given.primary;
   let input = given.border;
   for (let step = 1; step <= 20 && Math.min(contrast(input, given.background), contrast(input, given.card)) < 3; step++)
     input = mix(given.foreground, given.border, step / 20);
-  const defaults = {
-    ...(fixed[mode] as Record<keyof typeof fixed.light, string>),
+  const palette: Palette = {
+    ...given,
+    ...fixed[mode],
     signal,
     signalForeground: given.primaryForeground,
     signalSoft: mix(signal, given.card, mode === "light" ? 0.12 : 0.16),
@@ -146,7 +159,8 @@ function derive(mode: Mode, given: Given, dark: Given): Palette {
     codeMuted: dark.mutedForeground,
     chart5: given.mutedForeground,
   };
-  return { ...defaults, ...given } as Palette;
+  for (const role of derivedRoles) palette[role] = given[role] ?? palette[role];
+  return palette;
 }
 
 // [text or mark, grounds it must read on, minimum ratio], as in the prototype's build.mjs.
