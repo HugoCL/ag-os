@@ -20,6 +20,24 @@ export function parseDestination(pathname: string, search: string): Destination 
   return { kind: "new-chat", appBrief: search === "?createApp=1" };
 }
 
+/** What the panel shows. The thread key outlives a draft's promotion to a saved chat, so the thread stays mounted. */
+export type View = { destination: Destination; thread: string };
+
+/** The view after a navigation. A chat's thread is keyed by its id, and a draft's by the navigation that opened it. */
+export function viewAt(pathname: string, search: string, navigation: number): View {
+  const destination = parseDestination(pathname, search);
+  return { destination, thread: destination.kind === "chat" ? destination.chatId : `new-${navigation}` };
+}
+
+/**
+ * The view once a draft's first message has created its chat: that chat, in the same thread. `null` when the person
+ * navigated since the draft opened, because every navigation gives a new thread key and the person keeps their place.
+ */
+export function promoteDraft(view: View, thread: string, chatId: string): View | null {
+  if (view.thread !== thread) return null;
+  return { destination: { kind: "chat", chatId }, thread };
+}
+
 export function destinationPath(destination: Destination): string {
   switch (destination.kind) {
     case "new-chat":

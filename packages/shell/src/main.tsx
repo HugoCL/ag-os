@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
-import { type Destination, destinationPath, destinationTitle, parseDestination, railCurrent } from "./destination.ts";
+import { destinationPath, destinationTitle, promoteDraft, railCurrent, viewAt } from "./destination.ts";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
@@ -61,13 +61,7 @@ const turnStateLabel: Record<Exclude<TurnState, "completed">, string> = {
 const agentsPath = destinationPath({ kind: "agents" });
 const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });
 
-/** What the panel shows. The thread key outlives a draft's promotion to a saved chat, so the thread stays mounted. */
-type View = { destination: Destination; thread: string };
-
-function viewAt(generation: number): View {
-  const destination = parseDestination(window.location.pathname, window.location.search);
-  return { destination, thread: destination.kind === "chat" ? destination.chatId : `new-${generation}` };
-}
+const viewHere = (navigation: number) => viewAt(window.location.pathname, window.location.search, navigation);
 
 function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states: Record<string, TurnState> } {
   const messages: ShellMessage[] = [];
@@ -544,7 +538,7 @@ function Shell() {
   const [apps, setApps] = useState<AppSummary[]>();
   const [appsError, setAppsError] = useState(false);
   const [appDraftEnabled, setAppDraftEnabled] = useState(false);
-  const [view, setView] = useState(() => viewAt(0));
+  const [view, setView] = useState(() => viewHere(0));
   // The latest view, for a chat whose creation returns after the person moved on.
   const viewRef = useRef(view);
   const { destination } = view;
@@ -614,7 +608,7 @@ function Shell() {
 
   const showLocation = useCallback(() => {
     navigation.current += 1;
-    viewRef.current = viewAt(navigation.current);
+    viewRef.current = viewHere(navigation.current);
     setView(viewRef.current);
     setHeadingFocusChatId(undefined);
     setRailOpen(false);
@@ -631,17 +625,13 @@ function Shell() {
     showLocation();
   }
 
-  /**
-   * A new chat's first message created it: its URL replaces the draft's, and the same thread stays mounted. Only while
-   * that draft is still the view. Every navigation gives a new thread key, so a person who moved on keeps their place,
-   * and the chat answers in the background and joins the rail.
-   */
-  function promoteDraft(thread: string, chat: ChatSummary) {
-    if (viewRef.current.thread !== thread) return;
-    const promoted: Destination = { kind: "chat", chatId: chat.id };
-    window.history.pushState(null, "", destinationPath(promoted));
-    viewRef.current = { destination: promoted, thread };
-    setView(viewRef.current);
+  /** A new chat's first message created it. While its draft is still the view, its URL replaces the draft's. */
+  function showCreatedChat(thread: string, chat: ChatSummary) {
+    const promoted = promoteDraft(viewRef.current, thread, chat.id);
+    if (!promoted) return;
+    window.history.pushState(null, "", destinationPath(promoted.destination));
+    viewRef.current = promoted;
+    setView(promoted);
     setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
   }
 
@@ -821,7 +811,7 @@ function Shell() {
             workspaceId={workspaceId}
             appBrief={appDraftEnabled && destination.kind === "new-chat" && destination.appBrief}
             focusHeading={destination.kind === "chat" && headingFocusChatId === destination.chatId}
-            onChatCreated={(chat) => promoteDraft(view.thread, chat)}
+            onChatCreated={(chat) => showCreatedChat(view.thread, chat)}
             onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
             onBackToChats={() => go("/shell")}
           />
