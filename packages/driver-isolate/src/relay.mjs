@@ -19,7 +19,8 @@ const BOUNDARY_DIR = process.env.AGOS_BOUNDARY_DIR ?? "/boundary";
 // request that stalls is closed by the HTTP server, which bounds how long an id stays.
 //
 // The map of a process starts with its first invoke and goes when the driver sends `forget`, which it does when the
-// process stops. A result that arrives after that does not make the map again. A call that names a forgotten process
+// process stops. `forget` also closes the requests of that process to the supervisor that have not ended. Each of them
+// ends with an `invoke_cancelled` frame instead of a result, so no answer arrives after that and the map is not made again. A call that names a forgotten process
 // finds no ids, so the relay forwards it, and the driver refuses it with `unknown_process` because nothing is registered
 // under that name any more. The relay does not decide in that case: the same driver check serves a process that never
 // existed.
@@ -59,8 +60,17 @@ function tokenMatches(actual, expected) {
   return a.byteLength === b.byteLength && timingSafeEqual(a, b);
 }
 
-function askSupervisor(method, pathname, body) {
+/** processId -> (frame id -> the controller that cancels its request to the supervisor). The driver sends `forget` to cancel. */
+const invokes = new Map();
+
+/** `signal` closes the request, and the promise then settles with status 599, as for a supervisor that went away. */
+function askSupervisor(method, pathname, body, signal) {
   return new Promise((resolve) => {
+    const gone = () =>
+      resolve({
+        status: 599,
+        text: JSON.stringify({ status: "error", code: "supervisor_unavailable", message: "Supervisor no disponible." }),
+      });
     const req = http.request(
       {
         socketPath: SUPERVISOR_SOCK,
@@ -77,12 +87,16 @@ function askSupervisor(method, pathname, body) {
         res.on("end", () => resolve({ status: res.statusCode ?? 500, text: Buffer.concat(chunks).toString("utf8") }));
       },
     );
-    req.on("error", () =>
-      resolve({
-        status: 599,
-        text: JSON.stringify({ status: "error", code: "supervisor_unavailable", message: "Supervisor no disponible." }),
-      }),
-    );
+    req.on("error", gone);
+    if (signal) {
+      // `req.destroy` alone leaves the promise open once the response has started, so the abort settles it too.
+      const abort = () => {
+        req.destroy();
+        gone();
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    }
     req.end(body);
   });
 }
@@ -238,15 +252,31 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   }
   if (message.type === "forget") {
     answered.delete(message.processId);
+    // The process stopped, and nobody waits for its invokes. Each request to the supervisor that has not ended is closed,
+    // and the driver is told, so it can stop keeping the id of the invoke.
+    for (const controller of invokes.get(message.processId)?.values() ?? []) controller.abort();
     return;
   }
   if (message.type === "invoke") {
     if (!answered.has(message.processId)) answered.set(message.processId, new Map());
+    const controller = new AbortController();
+    if (!invokes.has(message.processId)) invokes.set(message.processId, new Map());
+    invokes.get(message.processId).set(message.id, controller);
     const res = await askSupervisor(
       "POST",
       `/invoke/${encodeURIComponent(message.processId)}`,
       JSON.stringify({ invocation: message.invocation, method: message.method, args: message.args }),
+      controller.signal,
     );
+    const open = invokes.get(message.processId);
+    open?.delete(message.id);
+    if (open?.size === 0) invokes.delete(message.processId);
+    // One frame ends each invoke, so the driver never waits for an id that the relay will not send. A cancelled invoke
+    // is not an answer: its id is not kept, and the map of the process stays gone.
+    if (controller.signal.aborted) {
+      send({ type: "invoke_cancelled", id: message.id });
+      return;
+    }
     if (res.status === 599) {
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (workerdExited) return;

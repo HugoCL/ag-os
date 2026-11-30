@@ -278,6 +278,15 @@ test("refuses to start an app whose bundle has a file named like the supervisor 
 const RELAY = new URL("./relay.mjs", import.meta.url).pathname;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Polls until `done` holds, so a test never waits for a fixed time that a slow host could overrun. */
+async function until(done: () => boolean, what: string, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await sleep(10);
+  }
+}
+
 /**
  * The real relay and the real WorkspaceChannel, joined by a fake supervisor in place of workerd. The fake plays the
  * supervisor worker of an App: it answers `invoke` by making `call` requests to the kernel socket of the relay, the way
@@ -319,6 +328,8 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, 
   };
 
   const lateAnswers: unknown[] = [];
+  /** The `hang` requests that the supervisor started and the ones that the relay closed before they got an answer. */
+  const hung = { started: 0, closed: 0 };
   /** `gated` invokes answer when the test calls `release`. */
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -352,6 +363,12 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, 
         return reply("returned");
       }
       if (method === "noop") return reply("done");
+      if (method === "hang") {
+        // An App that never returns. The request ends only when the relay gives up on it.
+        hung.started++;
+        response.on("close", () => hung.closed++);
+        return;
+      }
       if (method === "gated") {
         await gate;
         return reply("late");
@@ -424,6 +441,7 @@ async function relayFixture(t: { after(fn: () => void | Promise<void>): void }, 
     kernelCalls,
     otherCalls,
     lateAnswers,
+    hung,
     delayed,
     release,
     kernel,
@@ -553,6 +571,107 @@ test("the relay forgets the answered ids of an unregistered process, and a late 
     });
   }
   assert.deepEqual(kernelCalls, ['inv-a1 NOTES.put(["k","v"])', 'inv-gated NOTES.put(["k","v"])']);
+});
+
+test("stopping a process cancels its invoke at the supervisor, and the channel stops waiting for it (control: a live process still completes)", async (t) => {
+  const { channel, hung, kernel, processId, otherId } = await relayFixture(t);
+  const running = channel.invoke(processId, "inv-hang", "hang", [], 5000, none);
+  const stopped = assert.rejects(running, (error) => error instanceof GuestError && error.code === "process_stopped");
+  await until(() => hung.started === 1, "the supervisor to start the request");
+  channel.unregisterProcess(processId);
+  await stopped;
+  assert.equal(channel.abandonedCount, 1, "the stop settled the invoke and waits for the relay");
+
+  await until(() => channel.abandonedCount === 0, "the relay to cancel the request");
+  assert.equal(hung.closed, 1, "the relay closed the request that never finished");
+  assert.ok(channel.alive, "the cancel did not stop the channel");
+
+  // Control: a process that was not stopped keeps its invoke, even while the stopped process is cancelled.
+  channel.registerProcess(processId, kernel);
+  assert.deepEqual(await channel.invoke(otherId, "inv-live", "noop", [], 5000, none), {
+    status: "done",
+    value: "done",
+  });
+  assert.deepEqual(await channel.invoke(processId, "inv-again", "noop", [], 5000, none), {
+    status: "done",
+    value: "done",
+  });
+});
+
+test("many stops of a process whose invoke never finishes leave nothing behind", async (t) => {
+  const { channel, hung, kernel, processId } = await relayFixture(t);
+  const cycles = 25;
+  let most = 0;
+  for (let cycle = 0; cycle < cycles; cycle++) {
+    channel.registerProcess(processId, kernel);
+    const running = channel.invoke(processId, `inv-hang-${cycle}`, "hang", [], 5000, none);
+    const stopped = assert.rejects(running, (error) => error instanceof GuestError && error.code === "process_stopped");
+    await until(() => hung.started === cycle + 1, "the supervisor to start the request");
+    channel.unregisterProcess(processId);
+    await stopped;
+    most = Math.max(most, channel.abandonedCount);
+  }
+  await until(() => channel.abandonedCount === 0, "the relay to cancel every request");
+  assert.equal(hung.closed, cycles);
+  assert.ok(most <= cycles, "the count never exceeds the stops");
+  assert.ok(channel.alive);
+});
+
+test("a late result for a stopped invoke is ignored, and a restart of the channel forgets the ids it still waited for", async (t) => {
+  // A relay that answers `invoke` after the delay in its method, and never cancels. An older relay would behave so.
+  const script = `
+    process.stdin.on("data", (chunk) => {
+      for (const line of chunk.toString().split("\\n").filter(Boolean)) {
+        const frame = JSON.parse(line);
+        if (frame.type === "init") process.stdout.write('{"type":"ready"}\\n');
+        if (frame.type === "invoke") {
+          const [kind, ms] = frame.method.split("-");
+          if (kind === "after") {
+            setTimeout(() => process.stdout.write(JSON.stringify({ type: "invoke_result", id: frame.id, result: { status: "done", value: frame.method } }) + "\\n"), Number(ms));
+          }
+        }
+      }
+    });
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
+  const channel = new WorkspaceChannel(
+    child,
+    "",
+    { frameBytes: DEFAULT_LIMITS.frameBytes, stderrBytes: 1024 },
+    undefined,
+  );
+  t.after(() => channel.kill("stopped"));
+  await channel.start("supervisor-token", "kernel-token", false);
+  const kernel: GuestCalls = { call: async () => ({ status: "done", value: null }) };
+  const stoppedId = "proc-stopped" as ProcessId;
+  const liveId = "proc-live" as ProcessId;
+  channel.registerProcess(stoppedId, kernel);
+  channel.registerProcess(liveId, kernel);
+
+  const rejected = assert.rejects(
+    channel.invoke(stoppedId, "inv-stopped", "after-100", [], 5000, none),
+    (error) => error instanceof GuestError && error.code === "process_stopped",
+  );
+  const live = channel.invoke(liveId, "inv-live", "after-300", [], 5000, none);
+  await sleep(20);
+  channel.unregisterProcess(stoppedId);
+  await rejected;
+  assert.equal(channel.abandonedCount, 1);
+  await until(() => channel.abandonedCount === 0, "the late result to be ignored");
+  assert.ok(channel.alive, "a late result of a stopped invoke does not stop the channel");
+  assert.deepEqual(await live, { status: "done", value: "after-300" }, "control: the live invoke completes");
+
+  // The relay never answers this one. A restart of the channel ends the wait.
+  const silent = assert.rejects(
+    channel.invoke(liveId, "inv-silent", "never", [], 5000, none),
+    (error) => error instanceof GuestError && error.code === "process_stopped",
+  );
+  channel.unregisterProcess(liveId);
+  await silent;
+  assert.equal(channel.abandonedCount, 1);
+  await channel.kill("stopped");
+  await channel.closed;
+  assert.equal(channel.abandonedCount, 0, "a channel that closed does not keep the ids");
 });
 
 /** A WorkspaceChannel over a node child that plays the relay, and answers each `invoke` with `frames` in one write. */

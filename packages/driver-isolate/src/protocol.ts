@@ -7,6 +7,7 @@ export type SupervisorFrame =
   | { type: "pong"; id: number; ok: boolean }
   | { type: "load_result"; id: number; result: CallResult }
   | { type: "invoke_result"; id: number; result: CallResult }
+  | { type: "invoke_cancelled"; id: number }
   | {
       type: "call";
       id: number;
@@ -76,6 +77,8 @@ export function decodeSupervisorFrame(line: string, maxBytes = MAX_FRAME_BYTES):
       case "load_result":
       case "invoke_result":
         return hasExactly(frame, ["type", "id", "result"]) && isId(frame.id) && callResult(frame.result) !== undefined;
+      case "invoke_cancelled":
+        return hasExactly(frame, ["type", "id"]) && isId(frame.id);
       case "call":
         return (
           hasExactly(frame, ["type", "id", "processId", "invocation", "binding", "method", "args"]) &&

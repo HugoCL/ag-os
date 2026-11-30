@@ -314,6 +314,7 @@ export class WorkspaceChannel {
         }
         this.#loads.clear();
         this.#invokes.clear();
+        this.#abandoned.clear();
         for (const resolvePing of this.#pings.values()) resolvePing(false);
         this.#pings.clear();
         resolve(reason);
@@ -323,6 +324,11 @@ export class WorkspaceChannel {
 
   get alive(): boolean {
     return this.#alive;
+  }
+
+  /** How many settled invokes the channel still waits to hear of from the relay. A test reads it. */
+  get abandonedCount(): number {
+    return this.#abandoned.size;
   }
 
   /** Registers a process's bound GuestCalls on this workspace channel. */
@@ -404,6 +410,11 @@ export class WorkspaceChannel {
       return;
     }
     if (frame.type === "invoke_result" && this.#abandoned.delete(frame.id)) return;
+    // The relay cancelled the request of a process that stopped. The id may be gone already, as for an invoke that timed out.
+    if (frame.type === "invoke_cancelled" && !this.#invokes.has(frame.id)) {
+      this.#abandoned.delete(frame.id);
+      return;
+    }
     if (frame.type === "invoke_result" && this.#invokes.has(frame.id)) {
       const pending = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
