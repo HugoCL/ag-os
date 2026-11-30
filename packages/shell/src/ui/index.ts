@@ -19,5 +19,13 @@ export {
 } from "./field";
 export { Icon, type IconName, type IconProps } from "./icon";
 export { Select, type SelectOption, type SelectProps } from "./select";
+export {
+  Rail,
+  type RailItem,
+  type RailKind,
+  type RailProps,
+  ShellFrame,
+  type ShellFrameProps,
+} from "./shell";
 export { type TabItem, Tabs, type TabsProps } from "./tabs";
 export { ThemeSettings, type ThemeSettingsProps } from "./theme-settings";

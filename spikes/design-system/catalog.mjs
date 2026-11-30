@@ -551,7 +551,7 @@ setTimeout(function(){ var r=document.querySelector(".ag-radio"); if(r) r.click(
 - The panel is the only large surface on \`card\`, with \`radius-xl\` and a hairline. The rail has no edge of its own; the gap of paper around the panel separates them.
 - The title is the name of the open chat or app, in \`text-title\` weight at a smaller size, never the product name.
 - Children sit in a 46rem column. Put the \`Conversation\` first and the \`PromptInput\` last.
-- Under 720px the host hides the rail behind a toggle and the panel takes the full width.`,
+- At 720px and below the frame hides the rail behind a toggle in the bar labelled Navegación, and the panel takes the full width. The rail opens over the panel; Escape or a press outside closes it. Focus moves into the rail when it opens and back to the toggle when it closes. Pass \`railOpen\` and \`onRailOpenChange\`, and close it when the host navigates.`,
     `${chatDemo}
 render(<div style={{width:"100%",height:520,margin:-20,minWidth:"calc(100% + 40px)"}}><A.ShellFrame rail={rail} title="Nuevo chat" actions={<A.Button variant="outline" size="sm">Compartir</A.Button>}>
   <div style={{flex:1,display:"grid",alignContent:"center"}}><A.ConversationEmptyState><A.Suggestions items={["Ayúdame a organizar mis ideas","Crea una app de lista para la mudanza"]} /></A.ConversationEmptyState></div>
@@ -574,12 +574,14 @@ render(<div style={{width:"100%",height:520,margin:-20,minWidth:"calc(100% + 40p
   ],
   [
     "Rail", S, 470, false,
-    `The Shell's left rail: workspace, Nuevo chat, chats and apps. Pass \`workspace\`, \`chats\` and \`apps\` as \`{id, title, href?}\`, the \`current\` id, \`onNew\`, \`onSelect(item, kind)\`, an optional \`shortcut\` and \`footer\`.
+    `The Shell's left rail: workspace, Nuevo chat, chats and apps. Pass \`workspace\`, \`chats\` and \`apps\` as \`{id, title, href?}\`, the \`current\` id, \`onNew\`, \`onSelect(item, kind)\`, an optional \`shortcut\` and \`footer\`. The Shell also passes \`logo\` (the preset's), \`workspacePicker\` (a ghost \`Select\` for a person in more than one workspace), \`appsHref\` (the Apps heading links to the app list) and \`onCreateApp\`.
 
 - It sits directly on the paper (\`sidebar\` is \`background\`), 14.5rem wide, with no border. Use it inside \`ShellFrame\`.
 - Section names are in the system voice. Rows are plain text with no icons; the current one is \`sidebar-accent\`, semibold, and carries \`aria-current\`.
 - Nuevo chat is an outline button, not the primary one: the primary action of the screen is in the panel.
-- Empty lists say so in a sentence ("Aún no tienes chats."), never a blank space.`,
+- Empty lists say so in a sentence ("Aún no tienes chats."), never a blank space. Leave a list \`undefined\` until it loads, so a list that failed to load does not claim to be empty.
+- \`onSelect\` takes only a plain click; a click with a modifier keeps the browser's new tab or window.
+- Show \`shortcut\` only for a shortcut that works.`,
     `${chatDemo}
 render(rail);`,
   ],
