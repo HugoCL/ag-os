@@ -1,7 +1,7 @@
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { FieldControlProps } from "./field";
 import { Icon } from "./icon";
-import { closedListbox, type ListboxState, listboxKey, openListbox } from "./listbox.ts";
+import { closedListbox, type ListboxState, type ListPlacement, listboxKey, openListbox, placeList } from "./listbox.ts";
 import { cx, useControllable } from "./state.ts";
 
 export type SelectOption = { value: string; label: string; description?: string; disabled?: boolean };
@@ -61,7 +61,9 @@ export function Select({
   const [listbox, setListbox] = useState<ListboxState>(() =>
     defaultOpen ? openListbox(items, selected) : closedListbox,
   );
-  const [up, setUp] = useState(false);
+  const [placement, setPlacement] = useState<ListPlacement>();
+  // Set by keyboard moves and opening, so a pointer hovering rows never scrolls the list under it.
+  const reveal = useRef(false);
   const root = useRef<HTMLSpanElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -69,21 +71,36 @@ export function Select({
   const base = id ?? uid;
   const { open, active } = listbox;
 
+  const close = () => setListbox((state) => (state.open ? { ...state, open: false, active: -1 } : state));
   const choose = (index: number) => {
     const item = items[index];
     if (!item || item.disabled) return;
     setCurrent(item.value);
-    setListbox((state) => ({ ...state, open: false, active: -1 }));
+    close();
     trigger.current?.focus();
   };
 
   useLayoutEffect(() => {
-    if (!open || !root.current || !list.current) return;
+    if (!open || !root.current || !list.current) {
+      setPlacement(undefined);
+      return;
+    }
     const box = root.current.getBoundingClientRect();
     const bounds = clipBounds(root.current);
-    const height = list.current.offsetHeight + 8;
-    setUp(bounds.bottom - box.bottom < height && box.top - bounds.top > height);
+    const gap = 8;
+    setPlacement(placeList(list.current.offsetHeight, bounds.bottom - box.bottom - gap, box.top - bounds.top - gap));
   }, [open]);
+
+  useLayoutEffect(() => {
+    const node = list.current;
+    const option = active >= 0 ? (node?.children[active] as HTMLElement | undefined) : undefined;
+    if (!reveal.current || !node || !option || !placement) return;
+    reveal.current = false;
+    if (option.offsetTop < node.scrollTop) node.scrollTop = option.offsetTop;
+    else if (option.offsetTop + option.offsetHeight > node.scrollTop + node.clientHeight) {
+      node.scrollTop = option.offsetTop + option.offsetHeight - node.clientHeight;
+    }
+  }, [active, placement]);
 
   useEffect(() => {
     if (!open) return;
@@ -94,19 +111,13 @@ export function Select({
     return () => document.removeEventListener("pointerdown", outside);
   }, [open]);
 
-  useEffect(() => {
-    const node = open && active >= 0 ? list.current?.children[active] : undefined;
-    if (node && list.current && list.current.scrollHeight > list.current.clientHeight) {
-      node.scrollIntoView({ block: "nearest" });
-    }
-  }, [open, active]);
-
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const modified = event.ctrlKey || event.metaKey || event.altKey;
     const result = listboxKey(items, selected, listbox, event.key, Date.now(), modified);
     // Escape on an open list closes the list only, not a Dialog around it.
     if (result.handled) event.preventDefault();
     if (result.handled && event.key === "Escape") event.stopPropagation();
+    reveal.current = result.state.open && result.state.active !== listbox.active;
     setListbox(result.state);
     if (result.choose !== undefined) {
       const item = items[result.choose];
@@ -132,9 +143,19 @@ export function Select({
         aria-describedby={describedBy}
         aria-label={ariaLabel}
         disabled={disabled}
-        onClick={() =>
-          setListbox((state) => (state.open ? { ...state, open: false } : openListbox(items, selected, state)))
-        }
+        onClick={(event) => {
+          if (open) {
+            close();
+            return;
+          }
+          // Safari does not focus a clicked button, and the keyboard model lives on the trigger.
+          event.currentTarget.focus();
+          reveal.current = true;
+          setListbox((state) => openListbox(items, selected, state));
+        }}
+        onBlur={(event) => {
+          if (!root.current?.contains(event.relatedTarget)) close();
+        }}
         onKeyDown={onKeyDown}
       >
         <span className={cx("ag-select-value", !chosen && "ag-muted")}>{chosen ? chosen.label : placeholder}</span>
@@ -147,8 +168,11 @@ export function Select({
           role="listbox"
           id={`${base}-list`}
           ref={list}
-          data-side={up ? "up" : "down"}
+          data-side={placement?.side ?? "down"}
+          style={placement ? { maxHeight: placement.maxHeight } : undefined}
           aria-label={ariaLabel}
+          // Keeps focus on the trigger for a press anywhere in the list, its padding and scrollbar included.
+          onMouseDown={(event) => event.preventDefault()}
         >
           {items.map((item, index) => (
             // biome-ignore lint/a11y/useFocusableInteractive: focus stays on the combobox, which points here with aria-activedescendant.
@@ -162,7 +186,6 @@ export function Select({
               aria-disabled={item.disabled || undefined}
               data-active={index === active || undefined}
               onPointerEnter={() => !item.disabled && setListbox((state) => ({ ...state, active: index }))}
-              onPointerDown={(event) => event.preventDefault()}
               onClick={() => choose(index)}
             >
               <span className="ag-choice-text">

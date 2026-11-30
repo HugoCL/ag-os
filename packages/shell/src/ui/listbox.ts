@@ -1,4 +1,4 @@
-// The keyboard model of Select, kept free of React and the DOM so node:test can drive it.
+// Select's keyboard model and list placement, kept free of React and the DOM so node:test can drive them.
 
 export type ListboxOption = { label: string; disabled?: boolean };
 export type ListboxState = { open: boolean; active: number; typed: string; typedAt: number };
@@ -78,4 +78,15 @@ export function listboxKey(
     default:
       return { state, handled: false };
   }
+}
+
+export type ListPlacement = { side: "up" | "down"; maxHeight: number };
+
+/**
+ * Below if the list fits, else above if it fits there, else the roomier side.
+ * The list is capped to the room on its side, so it never spills out of a Dialog.
+ */
+export function placeList(height: number, below: number, above: number): ListPlacement {
+  const side = height <= below || (height > above && below >= above) ? "down" : "up";
+  return { side, maxHeight: Math.max(0, Math.min(height, side === "down" ? below : above)) };
 }

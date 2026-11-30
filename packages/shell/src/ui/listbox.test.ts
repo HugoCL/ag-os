@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { closedListbox, type ListboxOption, type ListboxState, listboxKey, openListbox } from "./listbox.ts";
+import { closedListbox, type ListboxOption, type ListboxState, listboxKey, openListbox, placeList } from "./listbox.ts";
 
 const workspaces: ListboxOption[] = [
   { label: "Personal" },
@@ -97,4 +97,14 @@ test("keys held with Ctrl, Meta or Alt belong to the browser and change nothing"
       assert.deepEqual([result.state, result.choose, result.handled], [state, undefined, false], key);
     }
   }
+});
+
+test("the list opens below when it fits, above when only that fits, and on the roomier side capped otherwise", () => {
+  assert.deepEqual(placeList(200, 300, 50), { side: "down", maxHeight: 200 });
+  assert.deepEqual(placeList(200, 300, 400), { side: "down", maxHeight: 200 });
+  assert.deepEqual(placeList(200, 100, 250), { side: "up", maxHeight: 200 });
+  assert.deepEqual(placeList(400, 120, 250), { side: "up", maxHeight: 250 });
+  assert.deepEqual(placeList(400, 250, 120), { side: "down", maxHeight: 250 });
+  assert.deepEqual(placeList(400, 150, 150), { side: "down", maxHeight: 150 });
+  assert.deepEqual(placeList(400, -20, -30), { side: "down", maxHeight: 0 });
 });
