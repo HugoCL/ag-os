@@ -443,9 +443,12 @@
   white-space: nowrap;
   cursor: pointer;
 }
+/* The row the keyboard points at carries a ring, so it reads without colour; the check marks the committed value. */
 .ag-select-option[data-active] {
   background: var(--accent);
   color: var(--accent-foreground);
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
 }
 .ag-select-option[aria-selected="true"] {
   font-weight: 600;
