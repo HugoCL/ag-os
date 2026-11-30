@@ -529,7 +529,7 @@ test("an id that the relay answered on one process does not affect another proce
   assert.deepEqual(kernelCalls, [], "control: the process that was answered is refused");
 });
 
-test("the relay forgets the answered ids of an unregistered process, and a late result does not bring them back (control: a live process refuses its id)", async (t) => {
+test("the relay forgets the answered ids of an unregistered process, and the cancelled invoke does not bring them back (control: a live process refuses its id)", async (t) => {
   const { channel, kernelCalls, kernel, release, processId, otherId } = await relayFixture(t);
   const refused = {
     status: "done",
@@ -558,11 +558,13 @@ test("the relay forgets the answered ids of an unregistered process, and a late 
     },
     "a call for the forgotten process reaches the driver, which refuses it",
   );
+  // The relay drops the request of the stopped invoke and tells the channel. It handled that invoke before this wait ends,
+  // so a result that remembered the id would already have done so. Releasing the gate afterwards changes nothing.
+  await until(() => channel.abandonedCount === 0, "the relay to cancel the stopped invoke");
   release();
-  await sleep(150);
 
   // The id is registered again, as a new kernel under the same name would be. Neither the id of the earlier invoke nor
-  // the id of the late result is remembered, so both calls reach it.
+  // the id of the cancelled one is remembered, so both calls reach it.
   channel.registerProcess(processId, kernel);
   for (const id of ["inv-a1", "inv-gated"]) {
     assert.deepEqual(await channel.invoke(processId, `inv-b-${id}`, "call-with", [id], 5000, none), {
