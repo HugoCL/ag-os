@@ -651,17 +651,17 @@ test("a late result for a stopped invoke is ignored, and a restart of the channe
   channel.registerProcess(liveId, kernel);
 
   const rejected = assert.rejects(
-    channel.invoke(stoppedId, "inv-stopped", "after-100", [], 5000, none),
+    channel.invoke(stoppedId, "inv-stopped", "after-500", [], 5000, none),
     (error) => error instanceof GuestError && error.code === "process_stopped",
   );
-  const live = channel.invoke(liveId, "inv-live", "after-300", [], 5000, none);
+  const live = channel.invoke(liveId, "inv-live", "after-800", [], 5000, none);
   await sleep(20);
   channel.unregisterProcess(stoppedId);
   await rejected;
   assert.equal(channel.abandonedCount, 1);
   await until(() => channel.abandonedCount === 0, "the late result to be ignored");
   assert.ok(channel.alive, "a late result of a stopped invoke does not stop the channel");
-  assert.deepEqual(await live, { status: "done", value: "after-300" }, "control: the live invoke completes");
+  assert.deepEqual(await live, { status: "done", value: "after-800" }, "control: the live invoke completes");
 
   // The relay never answers this one. A restart of the channel ends the wait.
   const silent = assert.rejects(

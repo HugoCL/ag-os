@@ -20,10 +20,10 @@ const BOUNDARY_DIR = process.env.AGOS_BOUNDARY_DIR ?? "/boundary";
 //
 // The map of a process starts with its first invoke and goes when the driver sends `forget`, which it does when the
 // process stops. `forget` also closes the requests of that process to the supervisor that have not ended. Each of them
-// ends with an `invoke_cancelled` frame instead of a result, so no answer arrives after that and the map is not made again. A call that names a forgotten process
-// finds no ids, so the relay forwards it, and the driver refuses it with `unknown_process` because nothing is registered
-// under that name any more. The relay does not decide in that case: the same driver check serves a process that never
-// existed.
+// ends with an `invoke_cancelled` frame instead of a result, so no answer arrives after that and the map is not made
+// again. A call that names a forgotten process finds no ids, so the relay forwards it, and the driver refuses it with
+// `unknown_process` because nothing is registered under that name any more. The relay does not decide in that case:
+// the same driver check serves a process that never existed.
 const MAX_ANSWERED = Number(process.env.AGOS_MAX_ANSWERED_PER_PROCESS ?? 4096);
 /** processId -> (invocation -> number of the next call request when the invoke was answered), oldest first. */
 const answered = new Map();
