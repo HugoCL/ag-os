@@ -81,9 +81,15 @@ export type MessagePartsProps<M extends UIMessage> = {
   renderData?: (part: Part<M>) => ReactNode;
 };
 
-/** A `UIMessage` part by part. Only the assistant's text goes through `Response`; anyone else's stays plain. */
+/**
+ * A `UIMessage` part by part: its text first, then its tool and data parts, each group in arrival order. The stream
+ * sends sources before the text and a reloaded chat lists them after it, so arrival order would move them. Only the
+ * assistant's text goes through `Response`; anyone else's stays plain.
+ */
 export function MessageParts<M extends UIMessage>({ message, renderTool, renderData }: MessagePartsProps<M>) {
-  return message.parts.map((part, index) => {
+  const parts = message.parts.map((part, index) => ({ part, index }));
+  const text = parts.filter(({ part }) => part.type === "text");
+  return [...text, ...parts.filter(({ part }) => part.type !== "text")].map(({ part, index }) => {
     const key = "toolCallId" in part ? part.toolCallId : `${part.type}-${index}`;
     if (part.type === "text") {
       if (!part.text) return null;
