@@ -767,6 +767,7 @@ function Shell() {
             onNew={() => go("/shell")}
             onSelect={(item) => go(item.href ?? "/shell")}
             appsHref="/shell/apps"
+            appsCurrent={current.appList}
             onCreateApp={appDraftEnabled ? () => go(createAppPath) : undefined}
             footer={
               <>

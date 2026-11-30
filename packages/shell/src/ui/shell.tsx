@@ -35,6 +35,8 @@ export type RailProps = {
   onSelect?: (item: RailItem, kind: RailKind) => void;
   /** The app list. The Apps heading links to it. */
   appsHref?: string | undefined;
+  /** The app list is on screen, so the Apps heading is the current place. */
+  appsCurrent?: boolean | undefined;
   /** Adds a Crear app button beside the Apps heading. */
   onCreateApp?: (() => void) | undefined;
   /** A key hint on Nuevo chat. Pass one only for a shortcut that works. */
@@ -55,6 +57,7 @@ export function Rail({
   onNew,
   onSelect,
   appsHref,
+  appsCurrent,
   onCreateApp,
   shortcut,
   footer,
@@ -111,6 +114,7 @@ export function Rail({
                   <a
                     href={listHref}
                     className="ag-rail-link"
+                    aria-current={appsCurrent ? "page" : undefined}
                     onClick={follow({ id: listHref, title: section.label, href: listHref }, section.kind)}
                   >
                     {section.label}
