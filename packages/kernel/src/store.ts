@@ -41,10 +41,11 @@ import { ChatShares } from "./chat-shares.ts";
 import { type PolicySnapshot, policySnapshot } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
 import {
-  effectiveRequirements,
   type Recipient,
+  type RequirementGraph,
   recipientOf,
   recordRequirements,
+  requirementGraph,
   requirementRef,
   SOURCES_DENIED,
   verifyRequirements,
@@ -521,13 +522,16 @@ export class Store {
   /**
    * Answers, for one request, which requirement bars the caller from an App's actions: its opaque reference, or null.
    * The workspace owner always passes. Everyone else needs `verifyRequirements` over the App's effective requirements.
+   * The bar reads the grant graph once, on first use. Ask for a new bar to see what an action changed.
    */
   #actionBar(scope: Scope, snapshot: () => PolicySnapshot) {
     const { org, actor } = scopeOf(scope);
     const verdicts = new Map<string, string | null>();
     let policy: PolicySnapshot | undefined;
+    let graph: RequirementGraph | undefined;
     const unmet = (appId: string) => {
-      const requirements = effectiveRequirements(this.#db, org, appId);
+      graph ??= requirementGraph(this.#db, org);
+      const requirements = graph.effective(appId);
       if (requirements.length === 0) return null;
       policy ??= snapshot();
       const recipient: Recipient =

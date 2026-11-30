@@ -13,6 +13,7 @@ import {
   mcpSource,
   type Recipient,
   type Requirement,
+  requirementGraph,
   requirementsOf,
   resourceRequirements,
   unverifiable,
@@ -421,6 +422,54 @@ test("a revoked write grant still carries the writer's requirements", (t) => {
   f.store.revokeGrant(f.owner, write.id);
   assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), own);
   assert.deepEqual(resourceRequirements(f.db, f.org, shared.id), own);
+});
+
+test("one graph answers every App and resource as a fresh query does, over chains, cycles, revoked grants, discloses, and sqlite", (t) => {
+  const f = fixture(t);
+  const { appId: b } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: b });
+  const first = kvResource(f);
+  const second = kvResource(f);
+  const chainEnd = plainApp(f, "Final");
+  const ring = plainApp(f, "Anillo");
+  f.store.createGrant(f.owner, b, first.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, ring.id, first.id, "IN", ["get"]);
+  f.store.createGrant(f.owner, ring.id, second.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, b, second.id, "BACK", ["get"]);
+  f.store.createGrant(f.owner, chainEnd.id, second.id, "IN", ["list"]);
+
+  const revokedShared = kvResource(f);
+  const revokedReader = plainApp(f, "Lectora revocada");
+  const revokedWrite = f.store.createGrant(f.owner, b, revokedShared.id, "REVOKED", ["put"]);
+  f.store.createGrant(f.owner, revokedReader.id, revokedShared.id, "IN", ["get"]);
+  f.store.revokeGrant(f.owner, revokedWrite.id);
+
+  const disclosed = kvResource(f);
+  const deleter = plainApp(f, "Solo delete");
+  f.store.createGrant(f.owner, b, disclosed.id, "DISCLOSED", ["put"]);
+  f.store.createGrant(f.owner, deleter.id, disclosed.id, "SINK", ["delete"]);
+
+  const sql = f.store.createResource(f.owner, f.workspace.id, "sqlite");
+  const querier = plainApp(f, "Consultora");
+  const executor = plainApp(f, "Ejecutora");
+  f.store.createGrant(f.owner, b, sql.id, "DB", ["exec"]);
+  f.store.createGrant(f.owner, querier.id, sql.id, "DB", ["query"]);
+  f.store.createGrant(f.owner, executor.id, sql.id, "DB", ["exec"]);
+
+  const clean = plainApp(f, "Limpia");
+  const graph = requirementGraph(f.db, f.org);
+  const apps = [b, chainEnd.id, ring.id, revokedReader.id, deleter.id, querier.id, executor.id, clean.id];
+  for (const appId of apps) {
+    assert.deepEqual(graph.effective(appId), effectiveRequirements(f.db, f.org, appId), appId);
+  }
+  for (const resource of [first.id, second.id, revokedShared.id, disclosed.id, sql.id, resourceOf(f.db, b)]) {
+    assert.deepEqual(graph.resource(resource), resourceRequirements(f.db, f.org, resource), resource);
+  }
+  for (const reached of [b, chainEnd.id, ring.id, revokedReader.id, deleter.id]) {
+    assert.deepEqual(graph.effective(reached), own, "control: the graph is not empty where requirements flow");
+  }
+  for (const quiet of [querier.id, executor.id, clean.id]) assert.deepEqual(graph.effective(quiet), []);
+  assert.equal(graph.effective(b), graph.effective(b), "a repeated question reuses the answer");
 });
 
 test("a method the registry does not know counts as both a read and a write", (t) => {
