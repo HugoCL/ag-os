@@ -350,6 +350,7 @@ export async function startOrganization(
     model?: ReturnType<typeof modelConfig>;
     sources?: ReturnType<typeof sourcePolicy>;
     allowExternalSourceModel?: boolean;
+    shellAssets?: URL | undefined;
   },
 ) {
   const hostname = options.model ? new URL(options.model.endpoint).hostname : "";
@@ -372,6 +373,7 @@ export async function startOrganization(
     createChatSources(store.chats, options.sources),
     canSendSourceHistory,
     options.model?.appDraft,
+    options.shellAssets,
   );
   const appServer = createServer();
   async function close() {

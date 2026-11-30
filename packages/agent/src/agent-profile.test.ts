@@ -47,6 +47,27 @@ test("an Agent profile is strict and bounded", () => {
   assert.equal(agentProfileSchema.safeParse(missing).success, false);
 });
 
+test("profile text limits count the raw value, so boundary whitespace cannot hide extra length", () => {
+  const limits = { name: 40, summary: 160, starters: 200, instructions: 4_000 } as const;
+  for (const [field, max] of Object.entries(limits)) {
+    const wrap = (value: string) => ({ [field]: field === "starters" ? [value] : value });
+    const exact = "x".repeat(max);
+    const padded = [` ${exact}`, `${exact} `, ` ${exact} `, `${exact}\u00a0`, `\u3000${exact}`];
+    if (field === "instructions") padded.push(`${exact}\n`, `\n${exact}\n`);
+    const accepted = agentProfileSchema.safeParse({ ...profile, ...wrap(exact) });
+    assert.equal(accepted.success, true, `${field} at the limit`);
+    for (const value of padded) {
+      assert.equal(
+        agentProfileSchema.safeParse({ ...profile, ...wrap(value) }).success,
+        false,
+        `${field} ${JSON.stringify(value.slice(-3))}`,
+      );
+    }
+    const short = agentProfileSchema.parse({ ...profile, ...wrap(" ok ") });
+    assert.equal(field === "starters" ? short.starters[0] : short[field as "name"], "ok");
+  }
+});
+
 test("profile text refuses control and format characters, and instructions keep only newlines", () => {
   const unsafe = ["A\tB", "A\u0007B", "A\u200bB", "A\u202eB", "A\ufeffB", "\tA", "A\ufeff"];
   for (const value of unsafe) {

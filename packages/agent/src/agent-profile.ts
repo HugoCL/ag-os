@@ -14,6 +14,7 @@ const distinct = (items: readonly string[]) => new Set(items).size === items.len
 const plainText = (max: number) =>
   z
     .string()
+    .max(max)
     .refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value))
     .pipe(text(max));
 
@@ -24,9 +25,9 @@ export const agentProfileSchema = z.strictObject({
   summary: plainText(160),
   instructions: z
     .string()
+    .max(4_000)
     .refine((value) => value.isWellFormed() && !/(?!\n)[\p{Cc}\p{Cf}]/u.test(value))
-    .trim()
-    .max(4_000),
+    .trim(),
   tools: z.array(z.enum(["displayUi", "proposeApp", "readApprovedSources"])).refine(distinct),
   sources: z
     .array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/))

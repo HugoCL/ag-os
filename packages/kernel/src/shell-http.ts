@@ -12,8 +12,8 @@ import type { appRunner } from "./server.ts";
 import { parseSourceSelection } from "./source-rows.ts";
 import type { Store } from "./store.ts";
 
-const assets = new URL("../../shell/dist/", import.meta.url);
-const media = { js: "text/javascript", css: "text/css", svg: "image/svg+xml" };
+const builtShell = new URL("../../shell/dist/", import.meta.url);
+const media = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2" };
 const maxBytes = 16_384;
 const maxPromptLength = 2_000;
 const maxRequestIdLength = 128;
@@ -155,6 +155,7 @@ export function createShell(
   sources: ReturnType<typeof createChatSources>,
   canSendSourceHistory: boolean,
   appDraftEnabled = false,
+  assets = builtShell,
 ) {
   const { chats, appDrafts, appAccess, chatShares, blueprints } = store;
   const active = new Map<string, { session: string; controller: AbortController }>();
@@ -163,7 +164,8 @@ export function createShell(
     const file = await readFile(new URL(fileName, assets)).catch(() => undefined);
     if (!file) return response.writeHead(503).end("La interfaz no está disponible.");
     response.setHeader("Content-Security-Policy", csp);
-    response.writeHead(200, { "Content-Type": `${contentType}; charset=utf-8` }).end(file);
+    const charset = contentType.startsWith("font/") ? "" : "; charset=utf-8";
+    response.writeHead(200, { "Content-Type": `${contentType}${charset}` }).end(file);
   }
 
   return {
@@ -197,7 +199,7 @@ export function createShell(
         ) {
           return serveStatic(response, "index.html", "text/html");
         }
-        const asset = path.match(/^\/shell\/(assets\/[\w-]+\.(js|css|svg))$/);
+        const asset = path.match(/^\/shell\/(assets\/[\w-]+\.(js|css|svg|woff2))$/);
         if (asset?.[1]) return serveStatic(response, asset[1], media[asset[2] as keyof typeof media]);
       }
 

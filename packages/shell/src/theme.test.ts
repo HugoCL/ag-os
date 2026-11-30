@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
-import { bootScript, contrast, loadInstallation, type PresetFile, parsePreset, presetCss } from "./preset.ts";
+import { bootScript, contrast, loadInstallation, mix, type PresetFile, parsePreset, presetCss } from "./preset.ts";
 import { restoreTheme, saveTheme } from "./theme.ts";
 
 const file = (id: string): PresetFile => ({
@@ -15,6 +15,7 @@ type Draft = {
   version: unknown;
   css?: unknown;
   radius: unknown;
+  scale: unknown;
   fonts: Record<string, unknown>;
   colors: Record<"light" | "dark", Record<string, unknown>>;
 };
@@ -25,7 +26,7 @@ const edit = (base: PresetFile, change: (preset: Draft) => void) => {
 };
 
 test("shipped presets parse and meet WCAG AA in light and dark", () => {
-  for (const preset of shipped.map(parsePreset)) {
+  for (const preset of shipped.map((file) => parsePreset(file))) {
     assert.notEqual(typeof preset, "string", String(preset));
     if (typeof preset === "string") continue;
     for (const colors of [preset.colors.light, preset.colors.dark]) {
@@ -40,9 +41,11 @@ test("shipped presets parse and meet WCAG AA in light and dark", () => {
 test("presets cannot carry bad tokens, executable or remote content", () => {
   const [base] = shipped;
   const rejected: PresetFile[] = [
-    edit(base, (p) => (p.version = 2)),
+    edit(base, (p) => (p.version = 3)),
     edit(base, (p) => (p.colors.light.primary = "red; background: url(https://evil.test/x)")),
     edit(base, (p) => (p.colors.dark.foreground = "#1f2131")),
+    edit(base, (p) => (p.colors.light.overlay = "rgba(0, 0, 0, 0.5)")),
+    edit(base, (p) => (p.colors.light.unknownRole = "#000000")),
     edit(base, (p) => (p.fonts.body = ['x"; } body { background: url(//evil.test)'])),
     edit(base, (p) => (p.css = "body{}")),
     edit(base, (p) => (p.radius = "1rem")),
@@ -75,6 +78,9 @@ test("installation picks a configured default, skips invalid presets and falls b
   assert.equal(loadInstallation(shipped, "missing", (m) => warnings.push(m)).defaultPreset, "ag-os");
   assert.match(warnings[1] ?? "", /missing is not installed/);
   assert.equal(loadInstallation(shipped, undefined, () => {}).defaultPreset, "ag-os");
+  const clean: string[] = [];
+  loadInstallation(shipped, undefined, (m) => clean.push(m));
+  assert.deepEqual(clean, []);
   assert.throws(() => loadInstallation([broken], undefined, () => {}), /No valid theme preset/);
 });
 
@@ -97,6 +103,148 @@ test("both presets map to the same CSS variables and only the default owns :root
   assert.match(css, /--primary: light-dark\(#0f6b5f, #5fd4bd\)/);
   assert.match(css, /--font-sans: ui-rounded, "Avenir Next", "Segoe UI", system-ui, sans-serif/);
   assert.doesNotMatch(css, /url\(|@import/);
+});
+
+const parsed = (preset: PresetFile) => {
+  const result = parsePreset(preset);
+  assert.notEqual(typeof result, "string", String(result));
+  return result as Exclude<typeof result, string>;
+};
+
+test("a version 1 preset still loads, and signal falls back to primary", () => {
+  const v1 = parsed(edit(shipped[1], (p) => (p.version = 1)));
+  for (const colors of [v1.colors.light, v1.colors.dark]) {
+    assert.equal(colors.signal, colors.primary);
+    assert.equal(colors.signalForeground, colors.primaryForeground);
+  }
+  assert.deepEqual(v1.fonts.mono, ["Geist Mono", "ui-monospace", "Menlo", "Consolas", "monospace"]);
+  const v1WithSignal = edit(shipped[1], (p) => {
+    p.version = 1;
+    p.colors.light.signal = "#0f6b5f";
+  });
+  assert.equal(typeof parsePreset(v1WithSignal), "string");
+});
+
+test("a version 1 preset keeps version 1's contrast checks and only warns on the new pairs", () => {
+  const greyer = (version: number) =>
+    edit(shipped[1], (p) => {
+      p.version = version;
+      p.colors.light.mutedForeground = "#666e6a";
+    });
+  const warnings: string[] = [];
+  const installed = loadInstallation([greyer(1)], undefined, (m) => warnings.push(m));
+  assert.deepEqual(
+    installed.presets.map(({ id }) => id),
+    ["andes"],
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? "", /^Theme preset andes: version 1 .*light mutedForeground\/secondary 4\.39 < 4\.5/);
+  assert.doesNotMatch(warnings[0] ?? "", /skipped/);
+  assert.match(String(parsePreset(greyer(2))), /^light mutedForeground\/secondary 4\.39 < 4\.5$/);
+  const unreadable = edit(shipped[1], (p) => {
+    p.version = 1;
+    p.colors.light.mutedForeground = "#a0a8a4";
+  });
+  assert.match(String(parsePreset(unreadable)), /light mutedForeground\/background \d\.\d\d < 4\.5/);
+});
+
+test("version 2 takes signal and derived overrides, and computes the rest at build time", () => {
+  const andes = parsed(shipped[1]);
+  const { light, dark } = andes.colors;
+  assert.equal(light.muted, mix(light.background, light.secondary, 0.5));
+  assert.equal(light.signalSoft, mix(light.signal, light.card, 0.12));
+  assert.equal(light.code, light.foreground);
+  assert.equal(dark.code, mix(dark.background, "#000000", 0.5));
+  assert.equal(light.codeForeground, dark.foreground);
+  for (const colors of [light, dark]) {
+    assert.ok(contrast(colors.input, colors.background) >= 3 && contrast(colors.input, colors.card) >= 3);
+    assert.equal(colors.chart5, colors.mutedForeground);
+  }
+  const branded = parsed(
+    edit(shipped[1], (p) => {
+      Object.assign(p.colors.light, { signal: "#2548e8", muted: "#efece5" });
+      Object.assign(p.colors.dark, { signal: "#86a3ff", signalForeground: "#0b1026" });
+    }),
+  );
+  assert.equal(branded.colors.light.signal, "#2548e8");
+  assert.equal(branded.colors.light.signalForeground, "#ffffff");
+  assert.equal(branded.colors.light.muted, "#efece5");
+  assert.equal(branded.colors.dark.signalForeground, "#0b1026");
+  assert.equal(branded.colors.light.primary, "#0f6b5f");
+
+  const agOs = parsed(shipped[0]);
+  assert.equal(agOs.colors.light.signal, "#2548e8");
+  assert.equal(agOs.colors.light.primary, agOs.colors.light.foreground);
+  assert.equal(agOs.fonts.body[0], "Instrument Sans");
+  assert.equal(agOs.radius, 0.5625);
+});
+
+test("a low-contrast signal or derived colour skips the preset and names the pair", () => {
+  const warnings: string[] = [];
+  const pale = edit(shipped[1], (p) => (p.colors.light.signal = "#8fd3c5"));
+  const faint = { ...edit(shipped[1], (p) => (p.colors.dark.input = "#26332f")), id: "faint" };
+  const installed = loadInstallation([shipped[0], pale, faint], undefined, (m) => warnings.push(m));
+  assert.deepEqual(
+    installed.presets.map(({ id }) => id),
+    ["ag-os"],
+  );
+  for (const ground of ["background", "card", "secondary", "muted"])
+    assert.match(warnings[0] ?? "", new RegExp(`andes skipped: .*light signal/${ground} \\d\\.\\d\\d < 4\\.5`), ground);
+  assert.match(warnings[0] ?? "", /light signalForeground\/signal/);
+  assert.match(warnings[1] ?? "", /faint skipped: dark input\/background \d\.\d\d < 3/);
+});
+
+test("the build emits the whole token contract per preset, and radius steps scale", () => {
+  const css = presetCss(loadInstallation(shipped, undefined, () => {}));
+  const blocks = css.split("}\n").filter(Boolean);
+  const declared = (block: string) => new Map([...block.matchAll(/(--[\w-]+): ([^;]+);/g)].map((m) => [m[1], m[2]]));
+  const colours =
+    "background foreground card muted-foreground secondary border primary primary-foreground ring signal signal-foreground signal-soft muted input overlay code code-foreground code-muted destructive destructive-foreground destructive-soft success success-foreground success-soft warning warning-foreground warning-soft chart-3 chart-4 chart-5";
+  const aliases =
+    "card-foreground popover popover-foreground secondary-foreground accent accent-foreground sidebar sidebar-foreground sidebar-accent sidebar-border chart-1 chart-2";
+  const rest =
+    "font-sans font-heading font-mono text-base space-1 space-2 space-3 space-4 space-5 space-6 space-8 radius-sm radius radius-lg radius-xl radius-full shadow-float shadow-overlay";
+  for (const block of blocks) {
+    const vars = declared(block);
+    for (const name of colours.split(" "))
+      assert.match(vars.get(`--${name}`) ?? "", /^light-dark\(#[0-9a-f]{6,8}, #[0-9a-f]{6,8}\)$/, name);
+    for (const name of aliases.split(" ")) assert.match(vars.get(`--${name}`) ?? "", /^var\(--[a-z-]+\)$/, name);
+    for (const name of rest.split(" ")) assert.ok(vars.has(`--${name}`), name);
+    assert.equal(vars.size, colours.split(" ").length + aliases.split(" ").length + rest.split(" ").length);
+  }
+  const [agOs, andes] = blocks.map(declared);
+  assert.equal(agOs?.get("--signal"), "light-dark(#2548e8, #86a3ff)");
+  assert.equal(andes?.get("--signal"), andes?.get("--primary"));
+  assert.deepEqual(
+    ["--radius-sm", "--radius", "--radius-lg", "--radius-xl"].map((name) => agOs?.get(name)),
+    ["0.375rem", "0.5625rem", "0.75rem", "1.125rem"],
+  );
+  assert.deepEqual(
+    ["--radius-sm", "--radius", "--radius-lg", "--radius-xl"].map((name) => andes?.get(name)),
+    ["0.1667rem", "0.25rem", "0.3333rem", "0.5rem"],
+  );
+  assert.match(agOs?.get("--shadow-float") ?? "", /light-dark\(rgb\(20 20 15 \/ 0\.06\), transparent\)/);
+  assert.match(agOs?.get("--font-mono") ?? "", /^"Geist Mono", ui-monospace/);
+});
+
+test("both fonts ship as local woff2 files with font-display swap and a licence", () => {
+  const css = readFileSync(new URL("./theme.css", import.meta.url), "utf8");
+  const faces = [...css.matchAll(/@font-face \{([^}]*)\}/g)].map((m) => m[1] ?? "");
+  assert.deepEqual(
+    faces.map((face) => face.match(/font-family: "([^"]+)"/)?.[1]),
+    ["Instrument Sans", "Geist Mono"],
+  );
+  const notice = readFileSync(new URL("../NOTICE", import.meta.url), "utf8");
+  for (const face of faces) {
+    const src = face.match(/src: url\("([^"]+)"\) format\("woff2"\)/)?.[1] ?? "";
+    assert.match(src, /^\.\.\/fonts\/[\w-]+\.woff2$/);
+    assert.ok(readFileSync(new URL(src, import.meta.url)).byteLength > 10_000, src);
+    assert.match(face, /font-display: swap/);
+    const licence = src.replace("-Variable.woff2", "-OFL.txt");
+    assert.match(readFileSync(new URL(licence, import.meta.url), "utf8"), /SIL Open Font License, Version 1\.1/);
+    assert.ok(notice.includes(licence.slice(3)), licence);
+  }
+  assert.doesNotMatch(css, /url\(["']?(https?:)?\/\//);
 });
 
 function boot(stored: string | null | Error) {
