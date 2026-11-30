@@ -67,7 +67,7 @@ export type AuditEvent = {
   at: string;
   kind: AuditKind;
   subjectId: string;
-  actorId?: UserId | "anonymous" | "kernel" | "local-owner";
+  actorId?: UserId | "anonymous" | "kernel" | "local-owner" | `flow:${string}`;
   /** Absent when the event has none, so the hash is the SHA-256 of the event without `hash`. */
   detail?: JsonValue;
   previousHash: string | null;

@@ -58,6 +58,47 @@ import { RecipientGrants } from "./recipient-grants.ts";
 import { kv, type ResourceMethod, resourceType } from "./resources.ts";
 import { type SqlMode, SqlPool } from "./sqlite.ts";
 
+/** The levels of ADR 0018. The App Gateway and the Shell use `user` and `reader` once a teammate can open an App. */
+export type PersonLevel = "owner" | "user" | "reader";
+
+/** Who caused an invocation. The kernel binds one to each invocation, and the App cannot read it. */
+export type InvocationActor =
+  | { kind: "person"; userId: UserId | "local-owner"; level: PersonLevel }
+  | { kind: "flow"; flowId: string; version: number; runId: string; stepId: string }
+  | { kind: "lifecycle" };
+
+/** In local owner mode there is no user row. */
+export const LOCAL_OWNER: InvocationActor = Object.freeze({
+  kind: "person",
+  userId: "local-owner",
+  level: "owner",
+});
+
+/** The actor of an invocation that a person starts today. Only the owner of a workspace starts a process. */
+export function actorOf(scope: Scope): InvocationActor {
+  return typeof scope === "string" ? LOCAL_OWNER : { kind: "person", userId: scope.id, level: "owner" };
+}
+
+function actorId(actor: InvocationActor): NonNullable<AuditEvent["actorId"]> {
+  switch (actor.kind) {
+    case "person":
+      return actor.userId;
+    case "flow":
+      return `flow:${actor.flowId}`;
+    case "lifecycle":
+      return "kernel";
+  }
+}
+
+/** Reads the actor that an action row stores. A row that no longer parses is attributed to the kernel. */
+function storedActor(text: unknown): InvocationActor {
+  try {
+    const actor = JSON.parse(String(text)) as InvocationActor;
+    if (actor.kind === "person" || actor.kind === "flow" || actor.kind === "lifecycle") return actor;
+  } catch {}
+  return { kind: "lifecycle" };
+}
+
 const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_PROPOSED = 100;
 const ACTION_FIELDS = "a.id, a.grant_id AS grantId, a.method, a.args, a.state";
@@ -690,7 +731,7 @@ export class Store {
     to: ActionState,
     actor: NonNullable<AuditEvent["actorId"]>,
     reason: string,
-    proposal?: { grantId: GrantId; processId: ProcessId; method: string; args: JsonValue[] },
+    proposal?: { grantId: GrantId; processId: ProcessId; method: string; args: JsonValue[]; actor: InvocationActor },
   ): ActionState {
     const row = this.#db.prepare("SELECT state FROM action WHERE org_id = ? AND id = ?").get(org, id);
     const from = (row?.state as ActionState | undefined) ?? null;
@@ -698,9 +739,18 @@ export class Store {
     if (proposal && from === null) {
       this.#db
         .prepare(
-          "INSERT INTO action (org_id, id, grant_id, process_id, method, args, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO action (org_id, id, grant_id, process_id, method, args, state, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(org, id, proposal.grantId, proposal.processId, proposal.method, JSON.stringify(proposal.args), state);
+        .run(
+          org,
+          id,
+          proposal.grantId,
+          proposal.processId,
+          proposal.method,
+          JSON.stringify(proposal.args),
+          state,
+          JSON.stringify(proposal.actor),
+        );
     } else {
       this.#db.prepare("UPDATE action SET state = ? WHERE org_id = ? AND id = ?").run(state, org, id);
     }
@@ -826,51 +876,64 @@ export class Store {
     binding: string,
     method: string,
     args: unknown,
+    actor: InvocationActor = LOCAL_OWNER,
   ): Promise<CallResult> {
     try {
       const call = this.#resolveCall(org, processId, binding, method, args);
       if (!("implementation" in call)) {
-        return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call));
+        return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call, { actor }));
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {
           if (!parseJsonValue([{ args: parsed }]).ok) {
-            return this.#recordCall(org, processId, binding, method, refuse("invalid_arguments"));
+            return this.#recordCall(org, processId, binding, method, refuse("invalid_arguments"), { actor });
           }
           const count = this.#db
             .prepare("SELECT count(*) AS count FROM action WHERE org_id = ? AND grant_id = ? AND state = 'proposed'")
             .get(org, grantId)?.count;
           if (Number(count) >= MAX_PROPOSED) {
-            return this.#recordCall(org, processId, binding, method, refuse("action_limit"));
+            return this.#recordCall(org, processId, binding, method, refuse("action_limit"), { actor });
           }
           const actionId = randomUUID() as ActionId;
-          this.#moveAction(org, actionId, "proposed", "kernel", "call", { grantId, processId, method, args: parsed });
-          return this.#recordCall(org, processId, binding, method, { status: "pending", actionId });
+          this.#moveAction(org, actionId, "proposed", "kernel", "call", {
+            grantId,
+            processId,
+            method,
+            args: parsed,
+            actor,
+          });
+          return this.#recordCall(org, processId, binding, method, { status: "pending", actionId }, { actor });
         });
       }
       const refs = { processId, grantId, resourceId };
       if ("sql" in implementation)
-        return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed);
+        return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed, actor);
       return transaction(this.#db, () =>
-        this.#recordCall(
-          org,
-          processId,
-          binding,
-          method,
-          this.#runControl(implementation, org, resourceId, parsed),
-          implementation.read ? refs : undefined,
-        ),
+        this.#recordCall(org, processId, binding, method, this.#runControl(implementation, org, resourceId, parsed), {
+          actor,
+          read: implementation.read ? refs : undefined,
+        }),
       );
     } catch {
       return refuse("internal");
     }
   }
 
-  recordCapabilityRefusal(org: OrgId, processId: ProcessId, binding: string, method: string, code: string): void {
+  /** Audits a call that the kernel refused before `dispatch`. With no actor, the event names none. */
+  recordCapabilityRefusal(
+    org: OrgId,
+    processId: ProcessId,
+    binding: string,
+    method: string,
+    code: string,
+    actor?: InvocationActor,
+  ): void {
     if (this.#freeDiskFraction() < this.#limits.minFreeDiskFraction) return;
     transaction(this.#db, () => {
-      this.#appendAudit(org, "capability.call", processId, { binding, method, status: "error", code });
+      const detail: Record<string, JsonValue> = { binding, method, status: "error", code };
+      if (actor) detail.actor = actor;
+      this.#appendAudit(org, "capability.call", processId, detail, actor && actorId(actor));
     });
   }
 
@@ -880,9 +943,17 @@ export class Store {
     binding: string,
     method: string,
     result: CallResult,
-    read?: ReadRefs,
-    callId?: string,
-    actionId?: ActionId,
+    {
+      actor,
+      read,
+      callId,
+      actionId,
+    }: {
+      actor: InvocationActor;
+      read?: ReadRefs | undefined;
+      callId?: string | undefined;
+      actionId?: ActionId | undefined;
+    },
   ) {
     const detail: Record<string, JsonValue> = { binding, method, status: result.status };
     if (callId) detail.callId = callId;
@@ -892,7 +963,8 @@ export class Store {
       detail.code = result.code;
       if (isUnknownOutcome(result.code, callId)) detail.status = "unknown";
     }
-    const sequence = this.#appendAudit(org, "capability.call", process, detail);
+    detail.actor = actor;
+    const sequence = this.#appendAudit(org, "capability.call", process, detail, actorId(actor));
     if (read && result.status === "done") {
       this.#db
         .prepare("INSERT INTO observation (org_id, sequence, process_id, grant_id, resource_id) VALUES (?, ?, ?, ?, ?)")
@@ -901,16 +973,34 @@ export class Store {
     return result;
   }
 
-  async #dispatchSql(org: OrgId, refs: ReadRefs, binding: string, mode: SqlMode, app: AppId, args: JsonValue[]) {
+  async #dispatchSql(
+    org: OrgId,
+    refs: ReadRefs,
+    binding: string,
+    mode: SqlMode,
+    app: AppId,
+    args: JsonValue[],
+    actor: InvocationActor,
+  ) {
     const callId = mode === "exec" ? randomUUID() : undefined;
     if (callId) {
       this.#durable(() =>
-        this.#appendAudit(org, "capability.effect.start", refs.processId, { binding, method: mode, callId }),
+        this.#appendAudit(
+          org,
+          "capability.effect.start",
+          refs.processId,
+          { binding, method: mode, callId, actor },
+          actorId(actor),
+        ),
       );
     }
     const result = await this.#runSql(org, app, mode, args);
     return transaction(this.#db, () =>
-      this.#recordCall(org, refs.processId, binding, mode, result, mode === "query" ? refs : undefined, callId),
+      this.#recordCall(org, refs.processId, binding, mode, result, {
+        actor,
+        read: mode === "query" ? refs : undefined,
+        callId,
+      }),
     );
   }
 
@@ -930,7 +1020,7 @@ export class Store {
   async #applyAction(org: OrgId, action: Action): Promise<Action> {
     const effect = this.#durable(() => {
       const row = this.#db
-        .prepare(`SELECT g.app_id, g.resource_id, g.binding, g.methods, r.type, a.process_id
+        .prepare(`SELECT g.app_id, g.resource_id, g.binding, g.methods, r.type, a.process_id, a.actor
           FROM action a
           JOIN capability_grant g ON g.org_id = a.org_id AND g.id = a.grant_id AND g.revoked_at IS NULL
           JOIN app ON app.org_id = g.org_id AND app.id = g.app_id
@@ -955,20 +1045,31 @@ export class Store {
       const process = row.process_id as ProcessId;
       const binding = row.binding as string;
       const callId = "sql" in method ? randomUUID() : undefined;
+      // The apply is the effect of the invocation that proposed it, not of the person who approved it.
+      const actor = storedActor(row.actor);
       if (callId) {
-        this.#appendAudit(org, "capability.effect.start", process, {
-          binding,
-          method: action.method,
-          callId,
-          actionId: action.id,
-        });
+        this.#appendAudit(
+          org,
+          "capability.effect.start",
+          process,
+          { binding, method: action.method, callId, actionId: action.id, actor },
+          actorId(actor),
+        );
       }
-      return { method, process, binding, callId, app: row.app_id as AppId, resource: row.resource_id as string };
+      return {
+        method,
+        process,
+        binding,
+        callId,
+        actor,
+        app: row.app_id as AppId,
+        resource: row.resource_id as string,
+      };
     });
     if (!effect) return action;
-    const { method, process, binding, callId, app, resource } = effect;
+    const { method, process, binding, callId, actor, app, resource } = effect;
     const recordOutcome = (result: CallResult) => {
-      this.#recordCall(org, process, binding, action.method, result, undefined, callId, action.id);
+      this.#recordCall(org, process, binding, action.method, result, { actor, callId, actionId: action.id });
       if (result.status !== "error") return this.#moveAction(org, action.id, "applied", "kernel", "done");
       const state = isUnknownOutcome(result.code, callId) ? "unknown" : "failed";
       return this.#moveAction(org, action.id, state, "kernel", result.code);

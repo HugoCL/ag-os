@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { SqlPool } from "./sqlite.ts";
-import { Store } from "./store.ts";
+import { LOCAL_OWNER, Store } from "./store.ts";
 
 const create = "CREATE TABLE notes (text TEXT NOT NULL)";
 const insert = "INSERT INTO notes VALUES ('durable')";
@@ -124,7 +124,10 @@ test("closing the store records why it discarded a queued SQL write", async (t) 
       status: "error",
       callId: queuedStart.callId,
       code: "sql_cancelled",
+      actor: LOCAL_OWNER,
     });
+    assert.deepEqual(queuedStart.actor, LOCAL_OWNER, "the start of the effect names the actor too");
+    assert.equal(starts.at(-1)?.actorId, "local-owner");
     assert.equal(result.status === "error" && result.code, "sql_cancelled");
     const rows = await reopened.dispatch(org, process.id, "DB", "query", [
       "SELECT text FROM notes WHERE text = 'discarded'",
