@@ -188,6 +188,24 @@ test("unsafe schemes and Markdown the Shell does not support come out exactly as
   }
 });
 
+test("a link's URL keeps balanced parentheses and ends at the one that closes the link", () => {
+  const link = (markdown: string) => parseInline(markdown).flatMap((node) => (node.kind === "link" ? [node.href] : []));
+  assert.deepEqual(link("[Mercurio](https://es.wikipedia.org/wiki/Mercurio_(planeta))"), [
+    "https://es.wikipedia.org/wiki/Mercurio_(planeta)",
+  ]);
+  assert.deepEqual(link("[a](https://x.example/a((b))c) y [b](https://x.example/b)"), [
+    "https://x.example/a((b))c",
+    "https://x.example/b",
+  ]);
+  assert.deepEqual(parseInline("[a](https://x.example/a)b)"), [
+    { kind: "link", href: "https://x.example/a", children: [{ kind: "text", text: "a" }] },
+    { kind: "text", text: "b)" },
+  ]);
+  for (const open of ["[a](https://x.example/(b)", "[a](https://x.example/(b c))"]) {
+    assert.deepEqual(parseInline(open), [{ kind: "text", text: open }], open);
+  }
+});
+
 test("a link is only http or https, opens apart, and carries noopener noreferrer", () => {
   const links = elements(html("[uno](https://ok.example/a?b=1) y [dos](http://ok.example) y [tres](ftp://x.example)"))
     .filter(({ tag }) => tag === "a")
@@ -321,6 +339,9 @@ test("long runs of unmatched delimiters parse in linear time", () => {
     "[".repeat(size),
     "[a](".repeat(size / 4),
     "![".repeat(size / 2),
+    `[a](${"(".repeat(size)}`,
+    "[a](x(".repeat(size / 6),
+    "[a](x)".repeat(size / 6),
     "![a](".repeat(size / 5),
     "**".repeat(size / 2),
     "*a".repeat(size / 2),

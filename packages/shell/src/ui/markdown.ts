@@ -293,11 +293,23 @@ function closingStar(text: string, from: number): number {
   return i;
 }
 
-/** For each index, where the nearest `)` or whitespace at or after it is: a URL ends there. */
+/**
+ * For each index, where a URL that starts there ends: at the next whitespace, or at the `)` that closes the URL's
+ * own parentheses, so `https://x.example/a_(b)` keeps its `(b)`. That `)` is the first one after the start with as
+ * many `(` before it as the start has. Two passes make every link attempt a lookup.
+ */
 function urlStops(text: string): Int32Array {
-  const stops = new Int32Array(text.length + 1).fill(text.length);
-  for (let i = text.length - 1; i >= 0; i--) {
-    stops[i] = text[i] === ")" || /\s/u.test(text[i] ?? "") ? i : (stops[i + 1] ?? text.length);
+  const n = text.length;
+  const depth = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) depth[i + 1] = (depth[i] ?? 0) + (text[i] === "(" ? 1 : text[i] === ")" ? -1 : 0);
+  const closeByDepth = new Int32Array(2 * n + 1).fill(n);
+  const stops = new Int32Array(n + 1).fill(n);
+  let space = n;
+  for (let i = n - 1; i >= 0; i--) {
+    const level = (depth[i] ?? 0) + n;
+    if (text[i] === ")") closeByDepth[level] = i;
+    if (/\s/u.test(text[i] ?? "")) space = i;
+    stops[i] = Math.min(space, closeByDepth[level] ?? n);
   }
   return stops;
 }
