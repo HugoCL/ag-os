@@ -615,18 +615,24 @@ export class Store {
         return null;
       }
       if (decision === "approve" && ["approved", "applying", "applied", "failed"].includes(action.state)) {
-        return { action, apply: false, appId, ownerId };
+        return { action, apply: false, appId };
       }
       const expected = decision === "retry" || decision === "drop" ? "unknown" : "proposed";
       if (action.state !== expected) throw new StoreInputError("Transición de acción no permitida.");
       const apply = decision === "approve" || decision === "retry";
       action.state = this.#moveAction(org, action.id, apply ? "approved" : "denied", actor ?? "local-owner", decision);
-      return { action, apply, appId, ownerId };
+      return { action, apply, appId };
     });
     if (!outcome) throw new StoreInputError(SOURCES_DENIED);
     if (!outcome.apply) return outcome.action;
     const applied = await this.#applyAction(org, outcome.action);
-    const stillBarred = this.#actionBar(scope, snapshot)(outcome.appId, outcome.ownerId) !== null;
+    const owner = this.#db
+      .prepare(`SELECT w.owner_id AS ownerId FROM app a
+        JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
+        WHERE a.org_id = ? AND a.id = ?`)
+      .get(org, outcome.appId);
+    const stillBarred =
+      !owner || this.#actionBar(scope, snapshot)(outcome.appId, owner.ownerId as string | null) !== null;
     return stillBarred ? { ...applied, args: [] } : applied;
   }
 

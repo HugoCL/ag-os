@@ -7,7 +7,13 @@ import { type TestContext, test } from "node:test";
 import type { AppId, Identity, JsonValue, ProcessId } from "@ag-os/protocol";
 import type { AppDrafts } from "./app-drafts.ts";
 import { key, type PolicySnapshot, type Source } from "./chat-sources.ts";
-import { effectiveRequirements, mcpSource, requirementRef, SOURCES_DENIED } from "./data-requirements.ts";
+import {
+  effectiveRequirements,
+  mcpSource,
+  recordRequirements,
+  requirementRef,
+  SOURCES_DENIED,
+} from "./data-requirements.ts";
 import { Store } from "./store.ts";
 
 const ref = "AGOS_MCP_CREDENTIAL_NORTH";
@@ -215,6 +221,44 @@ test("an approval that applies after the admin loses the policy grant returns no
   assert.deepEqual(decided.args, []);
   assert.equal(reads, 2, "the check ran again once the apply finished");
   assert.deepEqual(f.store.listActions(f.owner, undefined, f.snapshot)[0]?.args, ["items", items], "control: owner");
+  assert.deepEqual((await f.store.decideAction(f.owner, actionId, "approve", f.snapshot)).args, ["items", items]);
+});
+
+test("an approval whose workspace changes owner while it applies returns no arguments to the former owner", async (t) => {
+  const f = fixture(t);
+  const { actionId } = await pendingChecklistWrite(f);
+  const decision = f.store.decideAction(f.owner, actionId, "approve", f.snapshot);
+  f.db.prepare("UPDATE workspace SET owner_id = ? WHERE org_id = ? AND id = ?").run(f.admin.id, f.org, f.workspace.id);
+  const decided = await decision;
+  assert.equal(decided.state, "applied", "the decision was authorized when made");
+  assert.deepEqual(decided.args, []);
+  assert.deepEqual(f.store.listActions(f.owner, undefined, f.snapshot), [], "the former owner no longer lists it");
+  assert.deepEqual(
+    f.store.listActions(f.admin, undefined, f.snapshot)[0]?.args,
+    ["items", items],
+    "control: new owner",
+  );
+});
+
+test("an approval returns no arguments when a new source requirement becomes reachable while it applies", async (t) => {
+  const f = fixture(t);
+  const { appId, actionId } = await pendingChecklistWrite(f);
+  const extra = f.store.createResource(f.owner, f.workspace.id, "kv");
+  const south = mcpSource({
+    sourceId: "south",
+    sourceKey: "south-key",
+    credentialRef: "AGOS_MCP_CREDENTIAL_SOUTH",
+    label: "Sur",
+  });
+  recordRequirements(f.db, f.org, { kind: "resource", id: extra.id }, [south]);
+  assert.equal(effectiveRequirements(f.db, f.org, appId).length, 1, "before: the App reaches only north");
+
+  const decision = f.store.decideAction(f.entitled, actionId, "approve", f.snapshot);
+  f.store.createGrant(f.owner, appId, extra.id, "EXTRA", ["get"], "manual");
+  const decided = await decision;
+  assert.equal(effectiveRequirements(f.db, f.org, appId).length, 2, "after: it also reaches south");
+  assert.equal(decided.state, "applied", "the decision was authorized when made");
+  assert.deepEqual(decided.args, []);
   assert.deepEqual((await f.store.decideAction(f.owner, actionId, "approve", f.snapshot)).args, ["items", items]);
 });
 
