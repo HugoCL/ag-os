@@ -551,3 +551,105 @@ test("a call frame that precedes the result in the same chunk reaches the kernel
   await channel.invoke("proc-chunk" as ProcessId, "inv-same", "go", [], 5000, () => void events.push("ended"));
   assert.deepEqual(events, ["call:inv-same", "ended"]);
 });
+
+/**
+ * A driver over a fake `docker` on PATH. `docker run` starts a node script that plays the relay: it answers `load`, `ping`
+ * and `invoke` as the method of the invoke says, and logs each `docker run` so a test can count the container starts.
+ */
+async function fakeDockerDriver(t: { after(fn: () => void | Promise<void>): void }) {
+  const dir = mkdtempSync(join(tmpdir(), "agos-fake-docker-"));
+  const log = join(dir, "runs.log");
+  writeFileSync(log, "");
+  const relay = join(dir, "relay.cjs");
+  writeFileSync(
+    relay,
+    `
+    const readline = require("node:readline");
+    const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const frame = JSON.parse(line);
+      if (frame.type === "init") send({ type: "ready" });
+      if (frame.type === "ping") send({ type: "pong", id: frame.id, ok: true });
+      if (frame.type === "load") send({ type: "load_result", id: frame.id, result: { status: "done", value: null } });
+      if (frame.type === "invoke") {
+        // "after-<ms>" answers after that many milliseconds; "never" does not answer.
+        const [kind, ms] = frame.method.split("-");
+        if (kind === "after") {
+          setTimeout(() => send({ type: "invoke_result", id: frame.id, result: { status: "done", value: frame.method } }), Number(ms));
+        }
+      }
+    });
+    setInterval(() => {}, 1000);`,
+  );
+  const docker = join(dir, "docker");
+  writeFileSync(
+    docker,
+    `#!/bin/sh
+case "$1" in
+  run) echo run >> ${JSON.stringify(log)}; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(relay)} ;;
+  *) exit 0 ;;
+esac
+`,
+  );
+  chmodSync(docker, 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  const driver = createIsolateDriver({ runtime: "runsc", workDir: dir });
+  t.after(async () => {
+    process.env.PATH = path;
+    await driver.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const specOf = (name: string, invokeMs: number) => ({
+    processId: `proc-${name}` as ProcessId,
+    appId: `app-${name}` as AppId,
+    workspaceId: wsA,
+    runtime: "isolate" as const,
+    bundle: {
+      id: `bundle-${name}` as BundleId,
+      entry: "main.js",
+      files: new Map([["main.js", new TextEncoder().encode("export default class App {}")]]),
+    },
+    bindings: [],
+    limits: { ...DEFAULT_LIMITS, invokeMs },
+  });
+  const kernel: GuestCalls = { call: async () => ({ status: "done", value: null }) };
+  const runs = () => readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+  return { driver, specOf, kernel, runs };
+}
+
+test("a stopped process settles its pending invoke, so its timeout never restarts the workspace (control: a live one does)", async (t) => {
+  const { driver, specOf, kernel, runs } = await fakeDockerDriver(t);
+  const stopped = await driver.spawn(specOf("stopped", 300), kernel);
+  const sibling = await driver.spawn(specOf("sibling", 5000), kernel);
+  assert.equal(runs(), 1);
+
+  const ended: string[] = [];
+  const pending = stopped.invoke("inv-stopped", "after-500", [], () => ended.push("stopped"));
+  const rejected = assert.rejects(
+    pending,
+    (error) => error instanceof GuestError && error.code === "process_stopped",
+    "the pending invoke of a stopped process is rejected",
+  );
+  const live = sibling.invoke("inv-sibling", "after-900", [], () => ended.push("sibling"));
+  await sleep(50);
+  await stopped.stop();
+  await rejected;
+  assert.deepEqual(ended, ["stopped"], "its admission closed once");
+
+  // Past the timeout of the stopped invoke, and past the late result that the relay sends for it.
+  assert.deepEqual(await live, "after-900", "the sibling invoke was not interrupted");
+  assert.deepEqual(ended, ["stopped", "sibling"]);
+  assert.equal(runs(), 1, "the workspace was not restarted");
+  assert.deepEqual(await sibling.invoke("inv-sibling-2", "after-0", [], none), "after-0", "the channel still works");
+
+  // Control: the timeout of a process that is still alive stops it and restarts the workspace, as before.
+  const doomed = await driver.spawn(specOf("doomed", 300), kernel);
+  await assert.rejects(
+    doomed.invoke("inv-doomed", "never", [], none),
+    (error) => error instanceof GuestError && error.code === "timeout",
+  );
+  assert.equal(await doomed.exited, "timeout");
+  assert.deepEqual(await sibling.invoke("inv-sibling-3", "after-0", [], none), "after-0");
+  assert.equal(runs(), 2, "control: the live process's timeout restarted the workspace");
+});
