@@ -215,6 +215,10 @@ export class Store {
     return this.#agentProfiles.filter(({ id }) => id === defaultAgentProfileId || !disabled.has(id));
   }
 
+  isAgentProfileOff(org: OrgId, id: string) {
+    return id !== defaultAgentProfileId && this.#policy.disabledAgentProfiles(org).has(id);
+  }
+
   setAgentProfile(scope: Scope, id: unknown, enabled: unknown) {
     const { org, actor } = scopeOf(scope);
     const profile = this.#agentProfiles.find((candidate) => candidate.id === id);

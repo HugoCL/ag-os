@@ -17,7 +17,7 @@ const sourceMigration = `
     ) STRICT;
   `;
 
-const migrations = [
+export const migrations = [
   `
     CREATE TABLE org (
       org_id TEXT PRIMARY KEY NOT NULL
@@ -449,6 +449,10 @@ const migrations = [
       UNION ALL
       SELECT org_id, app_id, spec, 0, installed_at
       FROM blueprint_install;
+  `,
+  `
+    ALTER TABLE chat ADD COLUMN agent_profile TEXT
+      CHECK (agent_profile IS NULL OR (json_valid(agent_profile) AND length(agent_profile) <= 16384));
   `,
 ];
 

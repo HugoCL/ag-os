@@ -1019,6 +1019,90 @@ test("Agentes lists the org's profiles and an org admin turns one off over RPC",
   await assert.rejects(async () => admin.setAgentProfile("desconocido", false), /Agente o estado no válido/);
 });
 
+test("a chat started from a profile follows its guidance and tools, and a turned-off profile refuses new turns", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture({ first: 1, second: 1 });
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const adminCookie = await app.signIn(adminEmail);
+  const cookie = await app.signIn("member@example.test");
+  const send = (path: string, body: unknown) =>
+    app.request(path, {
+      method: "POST",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const create = async (body: object) => {
+    const response = await send("/shell/api/chats", body);
+    assert.equal(response.status, 201);
+    return ((await response.json()) as { chat: { id: string } }).chat.id;
+  };
+  const turn = async (chatId: string, prompt: string) => {
+    const response = await send(`/shell/api/chats/${chatId}/messages`, { prompt, requestId: prompt });
+    const text = await response.text();
+    return { status: response.status, text, call: response.ok ? model.calls.at(-1) : undefined };
+  };
+  const detail = async (chatId: string) => {
+    const response = await app.request(`/shell/api/chats/${chatId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    return (await response.json()) as { agent: unknown; turns: unknown[] };
+  };
+  const tools = (call: (typeof model.calls)[number] | undefined) => call?.tools?.map(({ function: f }) => f.name);
+
+  assert.equal((await send("/shell/api/chats", { agentProfileId: "desconocido" })).status, 404);
+  assert.equal((await send("/shell/api/chats", { agentProfileId: "Listas!" })).status, 400);
+  const listas = await create({ agentProfileId: "listas" });
+  const fuentes = await create({ agentProfileId: "fuentes" });
+  const plain = await create({});
+  const listed = await detail(listas);
+  assert.deepEqual(listed.agent, {
+    name: "Listas de tareas",
+    starters: [
+      "Organiza una mudanza",
+      "Prepara la llegada de una persona nueva al equipo",
+      "Planifica un viaje de trabajo",
+    ],
+    sources: [],
+    unavailableSources: 0,
+    enabled: true,
+  });
+  assert.equal(JSON.stringify(listed).includes("convertir un objetivo"), false, "instructions stay on the server");
+  assert.equal((await detail(plain)).agent, null);
+
+  const guided = await turn(listas, "Hola");
+  assert.match(guided.text, /con las indicaciones del agente/);
+  assert.match(
+    String(guided.call?.messages[0]?.content),
+    /^Responde en español\. .*proposeApp.*\n\n<indicaciones_de_tarea>\nAyuda a la persona/s,
+  );
+  assert.deepEqual(tools(guided.call), ["displayUi", "proposeApp"]);
+  const narrowed = await turn(fuentes, "Hola");
+  assert.equal(tools(narrowed.call), undefined, "fuentes lists no plain-turn tool");
+  const control = await turn(plain, "Hola");
+  assert.match(control.text, /"delta":"el modelo local\."/);
+  assert.equal(
+    control.call?.messages[0]?.content,
+    "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+  );
+  assert.deepEqual(tools(control.call), ["displayUi", "proposeApp"]);
+
+  const admin = await (await app.rpc({ cookie: adminCookie })).admin();
+  assert.ok(admin);
+  await admin.setAgentProfile("listas", false);
+  const calls = model.calls.length;
+  const refused = await turn(listas, "Sigue");
+  assert.deepEqual([refused.status, JSON.parse(refused.text)], [403, { error: "Este agente fue desactivado." }]);
+  assert.equal(model.calls.length, calls);
+  const history = await detail(listas);
+  assert.equal(history.turns.length, 1);
+  assert.equal((history.agent as { enabled: boolean }).enabled, false);
+  assert.equal((await send("/shell/api/chats", { agentProfileId: "listas" })).status, 404);
+  assert.equal((await turn(plain, "Sigue")).status, 200, "control");
+  await admin.setAgentProfile("listas", true);
+  assert.equal((await turn(listas, "Sigue")).status, 200);
+});
+
 test("admin policy respects environment bounds and role changes take effect on open sockets", async (t) => {
   const issuer = await startIssuer();
   t.after(() => issuer.close());
