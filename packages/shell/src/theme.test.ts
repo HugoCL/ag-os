@@ -26,7 +26,7 @@ const edit = (base: PresetFile, change: (preset: Draft) => void) => {
 };
 
 test("shipped presets parse and meet WCAG AA in light and dark", () => {
-  for (const preset of shipped.map(parsePreset)) {
+  for (const preset of shipped.map((file) => parsePreset(file))) {
     assert.notEqual(typeof preset, "string", String(preset));
     if (typeof preset === "string") continue;
     for (const colors of [preset.colors.light, preset.colors.dark]) {
@@ -123,6 +123,29 @@ test("a version 1 preset still loads, and signal falls back to primary", () => {
     p.colors.light.signal = "#0f6b5f";
   });
   assert.equal(typeof parsePreset(v1WithSignal), "string");
+});
+
+test("a version 1 preset keeps version 1's contrast checks and only warns on the new pairs", () => {
+  const greyer = (version: number) =>
+    edit(shipped[1], (p) => {
+      p.version = version;
+      p.colors.light.mutedForeground = "#666e6a";
+    });
+  const warnings: string[] = [];
+  const installed = loadInstallation([greyer(1)], undefined, (m) => warnings.push(m));
+  assert.deepEqual(
+    installed.presets.map(({ id }) => id),
+    ["andes"],
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? "", /^Theme preset andes: version 1 .*light mutedForeground\/secondary 4\.39 < 4\.5/);
+  assert.doesNotMatch(warnings[0] ?? "", /skipped/);
+  assert.match(String(parsePreset(greyer(2))), /^light mutedForeground\/secondary 4\.39 < 4\.5$/);
+  const unreadable = edit(shipped[1], (p) => {
+    p.version = 1;
+    p.colors.light.mutedForeground = "#a0a8a4";
+  });
+  assert.match(String(parsePreset(unreadable)), /light mutedForeground\/background \d\.\d\d < 4\.5/);
 });
 
 test("version 2 takes signal and derived overrides, and computes the rest at build time", () => {

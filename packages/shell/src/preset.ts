@@ -186,6 +186,20 @@ const pairs: [Role, Role[], number][] = [
     3,
   ]),
 ];
+// The pairs version 1 checked. A version 1 file cannot set the derived colours, so the other pairs only warn for it.
+const versionOnePairs = new Set([
+  "foreground/background",
+  "foreground/card",
+  "foreground/secondary",
+  "mutedForeground/background",
+  "mutedForeground/card",
+  "primary/background",
+  "primary/card",
+  "primary/secondary",
+  "primaryForeground/primary",
+  "ring/background",
+  "ring/card",
+]);
 
 export type ThemePreset = {
   id: string;
@@ -200,7 +214,7 @@ export type Installation = { defaultPreset: string; presets: [ThemePreset, ...Th
 
 const activeLogo = /<script|<foreignObject|\bon[a-z]+\s*=|(?:href|src)\s*=\s*(?!["']?#)|url\(\s*(?!["']?#)/i;
 
-export function parsePreset({ id, json, logo }: PresetFile): ThemePreset | string {
+export function parsePreset({ id, json, logo }: PresetFile, warn?: (message: string) => void): ThemePreset | string {
   if (!/^[a-z0-9-]{1,32}$/.test(id)) return "invalid id";
   if (logo === undefined) return `missing ${id}.svg`;
   if (activeLogo.test(logo)) return `${id}.svg has scripts or external references`;
@@ -212,7 +226,7 @@ export function parsePreset({ id, json, logo }: PresetFile): ThemePreset | strin
   }
   const result = presetSchema.safeParse(input);
   if (!result.success) return result.error.issues.map((issue) => issue.message).join("; ");
-  const { name, fonts, scale, radius, colors } = result.data;
+  const { version, name, fonts, scale, radius, colors } = result.data;
   const preset: ThemePreset = {
     id,
     name,
@@ -225,17 +239,22 @@ export function parsePreset({ id, json, logo }: PresetFile): ThemePreset | strin
     pairs.flatMap(([fg, backgrounds, minimum]) =>
       backgrounds.flatMap((bg) => {
         const ratio = contrast(preset.colors[mode][fg], preset.colors[mode][bg]);
-        return ratio < minimum ? [`${mode} ${fg}/${bg} ${ratio.toFixed(2)} < ${minimum}`] : [];
+        const pair = `${fg}/${bg}`;
+        return ratio < minimum ? [{ pair, message: `${mode} ${pair} ${ratio.toFixed(2)} < ${minimum}` }] : [];
       }),
     ),
   );
-  return failures.length ? failures.join("; ") : preset;
+  const rejected = version === 1 ? failures.filter(({ pair }) => versionOnePairs.has(pair)) : failures;
+  if (rejected.length) return rejected.map(({ message }) => message).join("; ");
+  if (failures.length)
+    warn?.(`version 1 loads, but version 2 would reject ${failures.map(({ message }) => message).join("; ")}`);
+  return preset;
 }
 
 export function loadInstallation(files: PresetFile[], wanted: string | undefined, warn: (message: string) => void) {
   const presets: ThemePreset[] = [];
   for (const file of files) {
-    const preset = parsePreset(file);
+    const preset = parsePreset(file, (message) => warn(`Theme preset ${file.id}: ${message}`));
     if (typeof preset === "string") warn(`Theme preset ${file.id} skipped: ${preset}`);
     else presets.push(preset);
   }
