@@ -113,7 +113,8 @@ type CallResult =
 
 interface GuestCalls {
   // Bound by the kernel to one process. The driver cannot pass a process id.
-  call(binding: string, method: string, args: JsonValue[]): Promise<CallResult>;
+  // `invocation` is the id that the kernel minted for the `invoke` that caused the call.
+  call(invocation: string, binding: string, method: string, args: JsonValue[]): Promise<CallResult>;
 }
 
 interface Bundle {
@@ -138,7 +139,8 @@ interface RuntimeDriver {
 }
 
 interface ProcessHandle {
-  invoke(method: string, args: JsonValue[]): Promise<JsonValue>;
+  // `invocation` is the random id that the kernel minted. Every capability call of this invoke names it.
+  invoke(invocation: string, method: string, args: JsonValue[]): Promise<JsonValue>;
   stop(): Promise<void>;
   readonly exited: Promise<ExitReason>;
 }
