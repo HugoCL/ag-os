@@ -40,6 +40,14 @@ type ChatTurn = {
   references?: SourceLabel[];
 };
 
+type ChatAgent = {
+  name: string;
+  starters: string[];
+  sources: string[];
+  unavailableSources: number;
+  enabled: boolean;
+};
+
 type ShellMessage = UIMessage<unknown, { sources: SourceParts }>;
 
 const turnStateLabel: Record<Exclude<TurnState, "completed">, string> = {
@@ -108,6 +116,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
   const [appDrafts, setAppDrafts] = useState<AppDraft[]>([]);
   const [externallySourced, setExternallySourced] = useState(false);
+  const [agent, setAgent] = useState<ChatAgent | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const appDraft = appDrafts.findLast(({ state }) => state === "previewed");
   const sourceWorkspaceId = chatId ? null : workspaceId;
@@ -158,7 +167,13 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
         chat: { externallySourced: boolean };
         turns: ChatTurn[];
         drafts: AppDraft[];
+        agent: ChatAgent | null;
       };
+      setAgent(data.agent);
+      if (data.agent?.enabled === false) setNotice("Este agente fue desactivado.");
+      else if (data.agent?.sources.length && data.turns.length === 0) {
+        setSourceSelection({ workspaceId: null, ids: data.agent.sources });
+      }
       setLastTurns(data.turns);
       setAppDrafts(data.drafts);
       setExternallySourced(data.chat.externallySourced);
@@ -257,6 +272,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   }, [draftOpen]);
 
   const busy = status === "submitted" || status === "streaming";
+  const agentOff = agent?.enabled === false;
   const lastTurn = lastTurns.at(-1);
   const lastFailedOrStopped =
     lastTurn !== undefined &&
@@ -268,7 +284,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
 
   async function submitPrompt(text: string, sourceIds = scopedSelection.ids ?? []) {
     const prompt = text.trim();
-    if (busy || !prompt) return;
+    if (busy || !prompt || agentOff) return;
     let targetId = activeChatIdRef.current;
     if (!targetId) {
       try {
@@ -301,7 +317,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = draft.trim();
-    if (busy || !prompt) return;
+    if (busy || !prompt || agentOff) return;
     setDraft("");
     void submitPrompt(prompt);
   }
@@ -357,7 +373,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
         <div className="conversation" ref={conversation}>
           {messages.length === 0 ? (
             <section className="empty" aria-labelledby="chat-heading">
-              <p className="eyebrow">Nuevo chat</p>
+              <p className="eyebrow">{agent?.name ?? "Nuevo chat"}</p>
               <h1 id="chat-heading">{appBrief ? "¿Qué app quieres crear?" : "¿En qué puedo ayudarte?"}</h1>
               <p className="muted">
                 {appBrief
@@ -365,11 +381,13 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
                   : "Escribe una pregunta o empieza con una idea."}
               </p>
               <div className="suggestions">
-                {(appBrief ? ["Crea una app de lista para la mudanza"] : suggestions).map((prompt) => (
-                  <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
-                    {prompt}
-                  </button>
-                ))}
+                {(appBrief ? ["Crea una app de lista para la mudanza"] : (agent?.starters ?? suggestions)).map(
+                  (prompt) => (
+                    <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
+                      {prompt}
+                    </button>
+                  ),
+                )}
               </div>
             </section>
           ) : (
@@ -380,7 +398,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
                 return (
                   <Message key={message.id} from={message.role}>
                     <div className="message-header">
-                      <p className="eyebrow">{message.role === "user" ? "Tú" : "Asistente"}</p>
+                      <p className="eyebrow">{message.role === "user" ? "Tú" : (agent?.name ?? "Asistente")}</p>
                       {state && state !== "completed" && (
                         <span className={`turn-badge is-${state}`}>{turnStateLabel[state]}</span>
                       )}
@@ -439,6 +457,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
               chatId={chatId}
               workspaceId={workspaceId}
               selected={scopedSelection.ids ?? []}
+              unavailable={agent?.unavailableSources ?? 0}
               onSelect={setSelectedSources}
               disabled={busy}
             />
@@ -450,7 +469,7 @@ function ChatThread({ chatId, workspaceId, appBrief, onChatCreated, onRefreshCha
             <button
               className="primary"
               type={busy ? "button" : "submit"}
-              aria-disabled={!busy && !draft.trim()}
+              aria-disabled={!busy && (!draft.trim() || agentOff)}
               onClick={() => {
                 if (busy) void stop();
               }}
@@ -637,6 +656,23 @@ function Shell() {
     setRailOpen(false);
   }
 
+  async function startAgentChat(agentProfileId: string) {
+    try {
+      const response = await fetch("/shell/api/chats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(workspaceId ? { workspaceId, agentProfileId } : { agentProfileId }),
+      });
+      if (!response.ok) return false;
+      const { chat } = (await response.json()) as { chat: ChatSummary };
+      setChats((prev) => [chat, ...prev]);
+      navigateTo(chat.id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function signOut() {
     try {
       const response = await fetch("/auth/logout", { method: "POST" });
@@ -787,7 +823,7 @@ function Shell() {
               </div>
             )}
             {agentsView ? (
-              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} />
+              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
             ) : activeApp === "list" ? (
               apps ? (
                 <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, "createApp") : undefined} />

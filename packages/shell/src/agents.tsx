@@ -16,8 +16,24 @@ function unavailableLabel(count: number) {
 
 type Listing = { agents: AgentCard[] } | { failed: true };
 
-export function AgentList({ workspaceId }: { workspaceId: string | null }) {
+export function AgentList({
+  workspaceId,
+  onStart,
+}: {
+  workspaceId: string | null;
+  onStart: (agentId: string) => Promise<boolean>;
+}) {
   const [listing, setListing] = useState<Listing>();
+  const [starting, setStarting] = useState<string>();
+  const [startFailed, setStartFailed] = useState(false);
+
+  async function start(agentId: string) {
+    setStarting(agentId);
+    setStartFailed(false);
+    const started = await onStart(agentId);
+    setStarting(undefined);
+    setStartFailed(!started);
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -40,6 +56,7 @@ export function AgentList({ workspaceId }: { workspaceId: string | null }) {
     <section className="agents" aria-labelledby="agents-heading">
       <h1 id="agents-heading">Agentes</h1>
       <p className="muted">Cada agente está pensado para un propósito. Tu organización elige cuáles puedes usar.</p>
+      {startFailed && <p role="alert">No se pudo iniciar el chat.</p>}
       {listing && "failed" in listing ? (
         <p role="alert">No se pudieron cargar los agentes.</p>
       ) : !agents ? (
@@ -63,6 +80,17 @@ export function AgentList({ workspaceId }: { workspaceId: string | null }) {
                   {agent.unavailableSources > 0 && `${unavailableLabel(agent.unavailableSources)}.`}
                 </p>
               )}
+              <button
+                type="button"
+                className="agent-start"
+                aria-label={`Iniciar chat con ${agent.name}`}
+                aria-disabled={starting !== undefined}
+                onClick={() => {
+                  if (starting === undefined) void start(agent.id);
+                }}
+              >
+                {starting === agent.id ? "Iniciando…" : "Iniciar chat"}
+              </button>
             </li>
           ))}
         </ul>

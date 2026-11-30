@@ -9,12 +9,14 @@ export function SourcePicker({
   chatId,
   workspaceId,
   selected,
+  unavailable,
   onSelect,
   disabled,
 }: {
   chatId: string | null;
   workspaceId: string | null;
   selected: string[];
+  unavailable: number;
   onSelect: (ids: string[]) => void;
   disabled: boolean;
 }) {
@@ -62,6 +64,12 @@ export function SourcePicker({
                 }
               />
               {label}
+            </label>
+          ))}
+          {Array.from({ length: unavailable }, (_, index) => `hidden-${index}`).map((key) => (
+            <label key={key} className="muted">
+              <input type="checkbox" disabled />
+              No disponible para ti
             </label>
           ))}
         </div>
