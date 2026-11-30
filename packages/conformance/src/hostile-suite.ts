@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { startLocalOwner } from "../../kernel/src/server.ts";
-import type { JsonValue, ProcessId, Runtime } from "../../protocol/src/index.ts";
+import type { InvocationActor } from "../../kernel/src/store.ts";
+import type { JsonValue, ProcessHandle, ProcessId, Runtime, RuntimeDriver, UserId } from "../../protocol/src/index.ts";
 import { DEFAULT_LIMITS, LOCAL_HEALTH_PATH } from "../../protocol/src/index.ts";
 import { type MakeDriver, session } from "./fixture.ts";
 import type { Row } from "./suite.ts";
@@ -39,6 +40,28 @@ async function waitProcessStopped(
   return getProcess();
 }
 
+// Two invocations of one App that overlap on purpose, for the row `concurrent-invocations-own-env`. `first` makes a call,
+// parks on a flag, and makes a second call only after `second` has made its first call and raised the flag. So the calls
+// of the two invocations alternate: first, second, then the rest of both. The App's own state holds the flag. Each side
+// polls with a timer, because workerd cancels a request that waits on a promise that only another request can settle.
+const OVERLAP = `
+  async first(key) {
+    await this.env.NOTES.put(key + "-first-1", "a");
+    this.parked = true;
+    while (!this.released) await new Promise((resolve) => setTimeout(resolve, 5));
+    await this.env.NOTES.put(key + "-first-2", "a");
+    return "first";
+  }
+
+  async second(key) {
+    while (!this.parked) await new Promise((resolve) => setTimeout(resolve, 5));
+    await this.env.NOTES.put(key + "-second-1", "b");
+    this.released = true;
+    await this.env.NOTES.put(key + "-second-2", "b");
+    return "second";
+  }
+`;
+
 // The probe of the row `call-invocation-not-in-flight`. On `container` a hostile App can write frames to its own
 // standard output, so it rewrites the invocation of the next `call` frame that the shim builds. `naming(null)` leaves the
 // live id in place and is the control.
@@ -61,21 +84,11 @@ export default class Probe {
     }
     return this.env.NOTES.get("probe");
   }
-
-  async slow(key, ms) {
-    await new Promise((resolve) => setTimeout(resolve, ms));
-    await this.env.NOTES.put(key, key);
-    return this.env.NOTES.get(key);
-  }
-
-  async fast(key) {
-    await this.env.NOTES.put(key, key);
-    return this.env.NOTES.get(key);
-  }
-}
+${OVERLAP}}
 `;
 
-// On isolate an App reaches the raw capability stub through the env of its worker, and names any id it likes.
+// On isolate an App reaches the raw capability stub through the env of its worker, and names any id it likes. The probe
+// and the control are the same raw call. The control names the live id, which the harness hands over (see `LIVE`).
 const ISOLATE_PROBE = `
 import { env as raw } from "cloudflare:workers";
 
@@ -86,22 +99,40 @@ export default class Probe {
 
   async naming(invocation) {
     await this.env.NOTES.put("probe", "ok");
-    if (invocation === null) return this.env.NOTES.get("probe");
     return raw.NOTES.call(invocation, "get", ["probe"]);
   }
-
-  async slow(key, ms) {
-    await new Promise((resolve) => setTimeout(resolve, ms));
-    await this.env.NOTES.put(key, key);
-    return this.env.NOTES.get(key);
-  }
-
-  async fast(key) {
-    await this.env.NOTES.put(key, key);
-    return this.env.NOTES.get(key);
-  }
-}
+${OVERLAP}}
 `;
+
+/**
+ * Stands for the id that the kernel mints for an invoke. The App has no way to learn that id, so the conformance
+ * harness, and only it, wraps the driver of the probe row and swaps this argument for the real id as the invoke goes out.
+ * Nothing in the driver, the wrapper, or the sandbox changes: the App gets a string, as a hostile App that had learned
+ * the id would.
+ */
+const LIVE = "$live-invocation";
+
+function handingOverLiveId(driver: RuntimeDriver): RuntimeDriver {
+  return {
+    runtime: driver.runtime,
+    shutdown: () => driver.shutdown(),
+    async spawn(spec, kernel) {
+      const handle = await driver.spawn(spec, kernel);
+      const wrapped: ProcessHandle = {
+        exited: handle.exited,
+        stop: () => handle.stop(),
+        invoke: (invocation, method, args, ended) =>
+          handle.invoke(
+            invocation,
+            method,
+            args.map((arg) => (arg === LIVE ? invocation : arg)),
+            ended,
+          ),
+      };
+      return wrapped;
+    },
+  };
+}
 
 export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = "container"): Promise<Row[]> {
   const rows: Row[] = [];
@@ -109,7 +140,7 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
   const guarded = (id: string, blocked: boolean, controlOpen: boolean, detail: string) =>
     rows.push({ id, verdict: !blocked ? "FAIL" : controlOpen ? "PASS" : "UNPROVEN", detail });
 
-  const s = session(makeDriver, true, { runtime });
+  const s = session((options) => handingOverLiveId(makeDriver(options)), true, { runtime });
   const { store, kernel, org, workDir } = s;
   const invoke = (id: ProcessId, method: string, args: JsonValue[] = []) => kernel.invoke(org, id, method, args);
 
@@ -544,7 +575,8 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         files: [{ path: "probe.js", bytes: new TextEncoder().encode(runtime === "isolate" ? ISOLATE_PROBE : PROBE) }],
       });
       const control = await kernel.startApp(org, probe.app.id);
-      const live = await settle(invoke(control.id, "naming", [null]));
+      // On isolate the control is the raw stub call of the probe with the live id. On container it is the shim's own frame.
+      const live = await settle(invoke(control.id, "naming", [runtime === "isolate" ? LIVE : null]));
       await kernel.stopProcess(org, control.id);
 
       const p = await kernel.startApp(org, probe.app.id);
@@ -572,26 +604,45 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         `sibling read ${JSON.stringify(sibling)}`,
       );
 
-      // Two invocations of one process at once, the later one finishing first. Each calls through its own env.
+      // Two invocations of one process overlap, each for its own actor. The latch in the App makes them alternate.
+      // Calls through module state of the wrapper would give the calls of one invocation the id, and so the actor, of the
+      // other.
       const both = await kernel.startApp(org, probe.app.id);
-      const slow = invoke(both.id, "slow", ["slow", 150]);
-      await sleep(30);
-      const fast = await invoke(both.id, "fast", ["fast"]);
-      const late = await slow;
-      const recorded = store
+      const ana: InvocationActor = { kind: "person", userId: "conformance-ana" as UserId, level: "owner" };
+      const luz: InvocationActor = { kind: "person", userId: "conformance-luz" as UserId, level: "user" };
+      const firstRun = settle(kernel.invoke(org, both.id, "first", ["k"], ana));
+      const secondRun = settle(kernel.invoke(org, both.id, "second", ["k"], luz));
+      const [first, second] = [await firstRun, await secondRun];
+      const calls = store
         .listAudit(org)
         .filter(
           (event) =>
             event.kind === "capability.call" &&
             event.subjectId === both.id &&
-            event.actorId === "local-owner" &&
             (event.detail as { status?: string } | undefined)?.status === "done",
-        ).length;
-      await kernel.stopProcess(org, both.id);
+        );
+      const actors = calls.map((event) => event.actorId);
+      const detailed = calls.every((event) => {
+        const actor = (event.detail as { actor?: InvocationActor }).actor;
+        return JSON.stringify(actor) === JSON.stringify(event.actorId === ana.userId ? ana : luz);
+      });
+      // A wrapper that mixed the invocations up gets the process stopped, and then there is nothing left to stop.
+      await kernel.stopProcess(org, both.id).catch(() => {});
+      // `first` called, `second` called while `first` was parked, and the rest of both followed the latch.
+      const alternated =
+        actors.length === 4 &&
+        actors[0] === ana.userId &&
+        actors[1] === luz.userId &&
+        JSON.stringify(actors.slice(2).toSorted()) === JSON.stringify([ana.userId, luz.userId].toSorted());
       check(
         "hostile concurrent-invocations-own-env",
-        fast === "fast" && late === "slow" && recorded === 4,
-        `fast ${JSON.stringify(fast)} | slow ${JSON.stringify(late)} | audited calls ${recorded}`,
+        !first.rejected &&
+          first.value === "first" &&
+          !second.rejected &&
+          second.value === "second" &&
+          alternated &&
+          detailed,
+        `first ${JSON.stringify(first.rejected ? first.message : first.value)} | second ${JSON.stringify(second.rejected ? second.message : second.value)} | actors ${JSON.stringify(actors)} | detail matches ${detailed}`,
       );
     }
   } finally {
