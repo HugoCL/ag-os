@@ -8,11 +8,10 @@ import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } fr
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
-import { isPlainClick } from "./ui/plain-click.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeSelection, themeStorageKey } from "./theme.ts";
-import { Dialog, ThemeSettings } from "./ui";
+import { Button, Dialog, Rail, type RailItem, Select, ShellFrame, ThemeSettings } from "./ui";
 import { UiSurfacePart } from "./ui-surface-part";
 import "virtual:ag-os-theme.css";
 import "./legacy.css";
@@ -606,32 +605,26 @@ function Shell() {
     return () => controller.abort();
   }, [session]);
 
-  useEffect(() => {
-    const onPopState = () => {
-      navigation.current += 1;
-      const id = chatIdFromPath(window.location.pathname);
-      setActiveChatId(id);
-      setHeadingFocusChatId(undefined);
-      setThreadKey(id ?? `new-${Date.now()}`);
-      setActiveApp(appRoute());
-      setAgentsView(isAgentsRoute());
-      setAppBrief(window.location.search === "?createApp=1");
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+  const showLocation = useCallback(() => {
+    navigation.current += 1;
+    const id = chatIdFromPath(window.location.pathname);
+    setActiveChatId(id);
+    setHeadingFocusChatId(undefined);
+    setThreadKey(id ?? `new-${Date.now()}`);
+    setActiveApp(appRoute());
+    setAgentsView(isAgentsRoute());
+    setAppBrief(window.location.search === "?createApp=1");
+    setRailOpen(false);
   }, []);
 
-  function navigateTo(chatId: string | null, view?: keyof typeof viewPaths) {
-    navigation.current += 1;
-    const nextPath = chatId ? `/shell/chats/${chatId}` : view ? viewPaths[view] : "/shell";
-    if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
-    setActiveChatId(chatId);
-    setHeadingFocusChatId(undefined);
-    setActiveApp(null);
-    setAgentsView(view === "agents");
-    setAppBrief(view === "createApp");
-    setThreadKey(chatId ?? `new-${Date.now()}`);
-    setRailOpen(false);
+  useEffect(() => {
+    window.addEventListener("popstate", showLocation);
+    return () => window.removeEventListener("popstate", showLocation);
+  }, [showLocation]);
+
+  function go(path: string) {
+    if (window.location.pathname + window.location.search !== path) window.history.pushState(null, "", path);
+    showLocation();
   }
 
   async function startAgentChat(agentProfileId: string) {
@@ -647,7 +640,7 @@ function Shell() {
       // The person moved on while the chat was created, so it waits in its workspace's list.
       if (navigation.current !== started) return true;
       setChats((prev) => [chat, ...prev]);
-      navigateTo(chat.id);
+      go(`/shell/chats/${chat.id}`);
       setHeadingFocusChatId(chat.id);
       return true;
     } catch {
@@ -655,190 +648,62 @@ function Shell() {
     }
   }
 
+  // The alert renders in the panel, which is inert under the open narrow rail.
+  function failSignOut() {
+    setLogoutError(true);
+    setRailOpen(false);
+  }
+
   async function signOut() {
     try {
       const response = await fetch("/auth/logout", { method: "POST" });
       if (response.ok || response.status === 401) window.location.replace("/shell");
-      else setLogoutError(true);
+      else failSignOut();
     } catch {
-      setLogoutError(true);
+      failSignOut();
     }
   }
 
-  return (
-    <>
-      <header className="header">
-        <div className="header-left">
-          {session === "signed-in" && (
-            <button
-              type="button"
-              className="rail-toggle"
-              aria-expanded={railOpen}
-              aria-controls="chat-rail"
-              onClick={() => setRailOpen((open) => !open)}
-            >
-              Chats
-            </button>
-          )}
-          <span className="brand">
-            <img src={brand.logo} alt="" width="32" height="32" />
-            {brand.name}
-          </span>
-        </div>
-        <div className="header-actions">
-          <button type="button" onClick={() => setSettingsOpen(true)}>
-            Configuración
-          </button>
-          {session === "signed-in" && (
-            <button type="button" onClick={() => void signOut()}>
-              Cerrar sesión
-            </button>
-          )}
-        </div>
-      </header>
-      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen} title="Configuración" size="sm">
-        <ThemeSettings presets={presets} preset={theme.preset} mode={theme.mode} onChange={changeTheme} />
-      </Dialog>
-      {session === "signed-in" ? (
-        <div className="workspace-shell">
-          <aside id="chat-rail" className={`rail ${railOpen ? "is-open" : ""}`} aria-label="Navegación">
-            <div className="rail-section">
-              <p className="eyebrow">Workspace</p>
-              {workspaces.length > 1 ? (
-                <select
-                  aria-label="Workspace"
-                  value={workspaceId ?? ""}
-                  onChange={(event) => {
-                    const next = event.target.value || null;
-                    navigation.current += 1;
-                    setWorkspaceId(next);
-                    void refreshChats(next);
-                  }}
-                >
-                  {workspaces.map((ws) => (
-                    <option key={ws.id} value={ws.id}>
-                      {ws.name}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <p className="workspace-name">{workspaces[0]?.name ?? "Personal"}</p>
-              )}
-            </div>
-            <button type="button" className="primary rail-new" onClick={() => navigateTo(null)}>
-              Nuevo chat
-            </button>
-            <a
-              className="rail-agents"
-              href="/shell/agents"
-              aria-current={agentsView ? "page" : undefined}
-              onClick={(event) => {
-                if (!isPlainClick(event)) return;
-                event.preventDefault();
-                navigateTo(null, "agents");
-              }}
-            >
-              Agentes
-            </a>
-            <nav className="rail-chats" aria-label="Chats">
-              <p className="eyebrow">Chats</p>
-              {chats.length === 0 ? (
-                <p className="muted rail-empty">Aún no tienes chats.</p>
-              ) : (
-                <ul>
-                  {chats.map((chat) => (
-                    <li key={chat.id}>
-                      <a
-                        href={`/shell/chats/${chat.id}`}
-                        className={chat.id === activeChatId ? "is-active" : undefined}
-                        aria-current={chat.id === activeChatId ? "page" : undefined}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          navigateTo(chat.id);
-                        }}
-                      >
-                        {chat.title}
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </nav>
-            <nav className="rail-apps" aria-label="Apps">
-              <a className="eyebrow" href="/shell/apps">
-                Apps
-              </a>
-              {appDraftEnabled && (
-                <button type="button" onClick={() => navigateTo(null, "createApp")}>
-                  Crear app
-                </button>
-              )}
-              {apps?.length ? (
-                <ul>
-                  {apps.map((app) => (
-                    <li key={app.id}>
-                      <a href={`/shell/apps/${app.id}`} aria-current={activeApp === app.id ? "page" : undefined}>
-                        {app.name}
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </nav>
-            <button type="button" onClick={() => setShareDialog({ kind: "chat" })}>
-              Accesos compartidos
-            </button>
-            <button type="button" onClick={() => setShareDialog({ kind: "blueprint" })}>
-              Accesos a Blueprints
-            </button>
-          </aside>
-          <main>
-            {logoutError && <p role="alert">No se pudo cerrar la sesión.</p>}
-            {!activeApp && activeChatId && (
-              <div className="share-actions">
-                <button type="button" onClick={() => setShareDialog({ kind: "chat", id: activeChatId })}>
-                  Compartir
-                </button>
-              </div>
-            )}
-            {agentsView ? (
-              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
-            ) : activeApp === "list" ? (
-              apps ? (
-                <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, "createApp") : undefined} />
-              ) : appsError ? (
-                <p role="alert">No se pudieron cargar las apps.</p>
-              ) : (
-                <p role="status">Cargando apps…</p>
-              )
-            ) : activeApp ? (
-              <RunningApp
-                key={activeApp}
-                id={activeApp}
-                onShare={() => setShareDialog({ kind: "blueprint", id: activeApp })}
-              />
-            ) : (
-              <ChatThread
-                key={threadKey}
-                chatId={activeChatId}
-                workspaceId={workspaceId}
-                appBrief={appDraftEnabled && appBrief}
-                focusHeading={headingFocusChatId === activeChatId}
-                onChatCreated={(chat) => {
-                  window.history.pushState(null, "", `/shell/chats/${chat.id}`);
-                  setActiveChatId(chat.id);
-                  setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
-                }}
-                onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
-                onBackToChats={() => navigateTo(null)}
-              />
-            )}
-          </main>
-          {shareDialog && <ShareDialog target={shareDialog} onClose={() => setShareDialog(undefined)} />}
-        </div>
-      ) : (
-        <main>
-          {logoutError && <p role="alert">No se pudo cerrar la sesión.</p>}
+  const workspaceName = workspaces.find(({ id }) => id === workspaceId)?.name ?? workspaces[0]?.name ?? "Personal";
+  const railChats: RailItem[] = chats.map(({ id, title }) => ({ id, title, href: `/shell/chats/${id}` }));
+  const railApps: RailItem[] | undefined = apps?.map(({ id, name }) => ({
+    id,
+    title: name,
+    href: `/shell/apps/${id}`,
+  }));
+  const title = agentsView
+    ? "Agentes"
+    : activeApp === "list"
+      ? "Apps"
+      : activeApp
+        ? (apps?.find(({ id }) => id === activeApp)?.name ?? "App")
+        : activeChatId
+          ? (chats.find(({ id }) => id === activeChatId)?.title ?? "Chat")
+          : "Nuevo chat";
+  const settings = (
+    <Dialog open={settingsOpen} onOpenChange={setSettingsOpen} title="Configuración" size="sm">
+      <ThemeSettings presets={presets} preset={theme.preset} mode={theme.mode} onChange={changeTheme} />
+    </Dialog>
+  );
+  const logoutAlert = logoutError && <p role="alert">No se pudo cerrar la sesión.</p>;
+
+  if (session !== "signed-in") {
+    return (
+      <>
+        <ShellFrame
+          title={
+            <>
+              <img className="ag-shell-logo" src={brand.logo} alt="" />
+              {brand.name}
+            </>
+          }
+          actions={
+            <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
+              Configuración
+            </Button>
+          }
+        >
+          {logoutAlert}
           <section className="empty" aria-labelledby="welcome-heading">
             <p className="eyebrow">Chat</p>
             <h1 id="welcome-heading">Te damos la bienvenida</h1>
@@ -853,8 +718,109 @@ function Shell() {
               </>
             )}
           </section>
-        </main>
-      )}
+        </ShellFrame>
+        {settings}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <ShellFrame
+        railOpen={railOpen}
+        onRailOpenChange={setRailOpen}
+        title={title}
+        actions={
+          !activeApp &&
+          !agentsView &&
+          activeChatId && (
+            <Button variant="outline" size="sm" onClick={() => setShareDialog({ kind: "chat", id: activeChatId })}>
+              Compartir
+            </Button>
+          )
+        }
+        rail={
+          <Rail
+            workspace={workspaceName}
+            workspacePicker={
+              workspaces.length > 1 ? (
+                <Select
+                  variant="ghost"
+                  aria-label="Workspace"
+                  value={workspaceId ?? undefined}
+                  options={workspaces.map(({ id, name }) => ({ value: id, label: name }))}
+                  onValueChange={(next) => {
+                    navigation.current += 1;
+                    setWorkspaceId(next);
+                    void refreshChats(next);
+                  }}
+                />
+              ) : undefined
+            }
+            logo={brand.logo}
+            views={[{ id: "agents", title: "Agentes", href: viewPaths.agents }]}
+            chats={railChats}
+            apps={railApps}
+            current={agentsView ? "agents" : (activeApp ?? activeChatId ?? undefined)}
+            onNew={() => go("/shell")}
+            onSelect={(item) => go(item.href ?? "/shell")}
+            appsHref="/shell/apps"
+            onCreateApp={appDraftEnabled ? () => go(viewPaths.createApp) : undefined}
+            footer={
+              <>
+                <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
+                  Configuración
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setShareDialog({ kind: "chat" })}>
+                  Accesos compartidos
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setShareDialog({ kind: "blueprint" })}>
+                  Accesos a Blueprints
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => void signOut()}>
+                  Cerrar sesión
+                </Button>
+              </>
+            }
+          />
+        }
+      >
+        {logoutAlert}
+        {agentsView ? (
+          <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
+        ) : activeApp === "list" ? (
+          apps ? (
+            <AppList apps={apps} onCreate={appDraftEnabled ? () => go(viewPaths.createApp) : undefined} />
+          ) : appsError ? (
+            <p role="alert">No se pudieron cargar las apps.</p>
+          ) : (
+            <p role="status">Cargando apps…</p>
+          )
+        ) : activeApp ? (
+          <RunningApp
+            key={activeApp}
+            id={activeApp}
+            onShare={() => setShareDialog({ kind: "blueprint", id: activeApp })}
+          />
+        ) : (
+          <ChatThread
+            key={threadKey}
+            chatId={activeChatId}
+            workspaceId={workspaceId}
+            appBrief={appDraftEnabled && appBrief}
+            focusHeading={headingFocusChatId === activeChatId}
+            onChatCreated={(chat) => {
+              window.history.pushState(null, "", `/shell/chats/${chat.id}`);
+              setActiveChatId(chat.id);
+              setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
+            }}
+            onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
+            onBackToChats={() => go("/shell")}
+          />
+        )}
+      </ShellFrame>
+      {settings}
+      {shareDialog && <ShareDialog target={shareDialog} onClose={() => setShareDialog(undefined)} />}
     </>
   );
 }

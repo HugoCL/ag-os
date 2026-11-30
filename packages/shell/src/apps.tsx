@@ -110,8 +110,7 @@ export function AppDraftPanel({
 
 export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() => void) | undefined }) {
   return (
-    <section className="empty" aria-labelledby="apps-heading">
-      <h1 id="apps-heading">Apps</h1>
+    <section className="empty" aria-label="Apps">
       {apps.length === 0 ? (
         <p className="muted">Aún no tienes apps.</p>
       ) : (
