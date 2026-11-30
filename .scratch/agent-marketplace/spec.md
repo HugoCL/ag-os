@@ -20,11 +20,13 @@ Every PR changes a user flow. The operator reviews the screenshot or recording b
 
 ## Rules for every ticket
 
-- A profile only narrows the Agent. It adds no tool, no source, and no grant. The effective tools are the profile's tools intersected with the tools the server enables. `AGOS_MODEL_TOOLS` enables `displayUi` (`display-ui`) and `proposeApp` (`app-draft`). The operator's source policy and the person's chosen sources enable `readApprovedSources`, as they do today. The mode exclusions in `packages/agent/src/reply.ts` still apply.
-- Append profile instructions after the fixed system prompt. They cannot remove the untrusted-excerpt warning or the Spanish instruction.
+- A profile only narrows the Agent. It adds no tool, no source, and no grant, and it cannot change the mode of a turn. `reply.ts` picks the mode from server inputs first. Then the mode's tool set is intersected with the profile's tools. The effective tools never exceed the tools the server enables. `AGOS_MODEL_TOOLS` enables `displayUi` (`display-ui`) and `proposeApp` (`app-draft`). The operator's source policy and the person's chosen sources enable `readApprovedSources`, as they do today. The mode exclusions in `packages/agent/src/reply.ts` still apply.
+- The fixed safety instructions stay authoritative. Put profile instructions in a delimited, bounded section labeled as task guidance, after the fixed system prompt. The fixed prompt says that guidance cannot override it. Profile text cannot remove the untrusted-excerpt warning or the Spanish instruction, and on a sourced turn it cannot weaken the warning.
+- Intersect a profile's source hints with the sources the person holds a grant for in the chat's actual workspace, and preselect at most two, because the turn parser accepts at most two.
+- `GET /shell/api/agents` returns a projection for the caller. For each source hint it returns only a label and `available: true` for a source the caller holds, plus a count of unavailable hints with no ids and no labels.
 - Parse every profile at the boundary with a strict schema. Reject unknown fields and values over the limits. A malformed operator file fails closed and no profile from that file is listed.
 - Show a source the person has no policy grant for as "No disponible para ti", with no other detail.
-- Choosing a profile creates no App. An App starter opens an **App en borrador** preview, and the person confirms through the existing kernel path.
+- Choosing a profile creates no App. An App starter opens an **App en borrador** preview, and the person confirms through the existing kernel path. With no open chat, the server resolves the enabled profile and the starter by id, creates or reuses an owned, source-free chat through the existing chat path, and creates the draft there.
 - Add a migration by appending an entry to the `migrations` array in `packages/kernel/src/migrations.ts`. Do not edit an earlier entry.
 - A change to the kernel or the Agent needs a unit test that fails without the change.
 - Interface text is Spanish. Names of features and components are English. The marketplace label is **Agentes**.

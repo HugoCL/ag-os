@@ -25,10 +25,13 @@ Starting should be easier. A person should pick an agent made for a purpose, see
 	| `appStarters` | Up to 4 AppSpecs. |
 2. The **Agent marketplace** is the set of Agent profiles that one org can use. The Shell label is **Agentes**. The words avoid two existing terms, "catalog", which is the generative UI catalog, and "Blueprint", which is a shared app spec. An **App starter** is an AppSpec inside a profile.
 3. Using a profile grants nothing.
-	- The effective tools are the profile's tools intersected with the tools the server enables. `AGOS_MODEL_TOOLS` enables `displayUi` and `proposeApp`. The operator's source policy and the person's chosen sources enable `readApprovedSources`, as they do today. The mode exclusions in `packages/agent/src/reply.ts` still apply, so a source read still disables `proposeApp` and `displayUi`.
-	- Profile instructions are appended after the fixed system prompt. They cannot remove the untrusted-excerpt warning or the Spanish instruction.
-	- `sources` only preselects sources that the person already holds a policy grant for. The others show as "No disponible para ti" with no detail.
+	- The mode comes first. `reply.ts` picks its mode from server inputs, which are whether the turn reads sources or not. The profile cannot change the mode. The server then intersects the mode's tool set with the profile's `tools`.
+	- The effective tools are therefore the profile's tools intersected with the tools the server enables and with the tools of the mode. `AGOS_MODEL_TOOLS` enables `displayUi` and `proposeApp`. The operator's source policy and the person's chosen sources enable `readApprovedSources`, as they do today. The mode exclusions in `packages/agent/src/reply.ts` still apply, so a source read still disables `proposeApp` and `displayUi`.
+	- The fixed safety instructions stay authoritative. They keep the Spanish instruction and the untrusted-excerpt warning. Profile instructions go in a delimited, bounded section labeled as task guidance, after the fixed prompt. The fixed prompt says that guidance cannot override it. On a sourced turn the profile text sits in the same section and cannot weaken the untrusted-excerpt warning.
+	- `sources` only preselects sources that the person already holds a policy grant for in the chat's actual workspace. The turn parser accepts at most two source ids, so at most two are preselected. The others show as "No disponible para ti" with no detail.
 	- An App starter opens an AppDraft preview. The person confirms through the existing kernel path. Choosing a profile creates no App.
+	- Choosing an App starter without an open chat makes the server resolve the enabled profile and the starter by id. It then creates or reuses an owned, source-free chat through the existing chat path and creates the draft there. Confirmation stays on the existing draft path.
+	- `GET /shell/api/agents` returns a projection for the caller. For `sources` it returns, per hint, only a label and `available: true` for sources the caller holds. It adds a count of unavailable hints with no ids and no labels.
 4. In this plan the operator is the only publisher. That fits closed environments.
 	- Built-in profiles ship in `packages/agent/profiles/*.json`. One of them, `asistente`, reproduces today's behavior and is the default.
 	- The operator adds profiles in a directory named by `AGOS_AGENT_PROFILES_DIR`. The server reads it with the same bounds and the same fail-closed parsing as `AGOS_MCP_POLICY_FILE`.
@@ -46,7 +49,7 @@ Nothing. The [Chat Shell spec](../../.scratch/chat-shell/spec.md) lists "an app 
 
 ## Consequences
 
-- A profile can only narrow the Agent. It cannot add a tool, a source, or a grant. The untrusted-excerpt warning still holds when sources are read.
+- A profile can only narrow the Agent. It cannot add a tool, a source, or a grant, and it cannot change the mode of a turn. The untrusted-excerpt warning still holds when sources are read, and profile text cannot override it.
 - The kernel stores a pinned profile copy on each chat, which needs a migration. It also stores the org's turned-off profile ids in org policy.
 - A new operator setting, `AGOS_AGENT_PROFILES_DIR`, joins `AGOS_MCP_POLICY_FILE`. A malformed file fails the load and no profile from that file is listed.
 - Until app kinds grow, an App starter always makes a checklist. The marketplace helps a person start. It does not yet widen what the Agent can build.

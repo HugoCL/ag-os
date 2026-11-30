@@ -12,7 +12,7 @@
 - [ ] Built-in profiles ship in `packages/agent/profiles/*.json`. One of them, `asistente`, reproduces today's behavior and is the default.
 - [ ] `AGOS_AGENT_PROFILES_DIR` names a directory of operator profiles. The loader applies the same bounds and fail-closed parsing as `AGOS_MCP_POLICY_FILE`.
 - [ ] An org admin can turn a profile off through org policy. The kernel audits the change. A profile that is off is not listed.
-- [ ] `GET /shell/api/agents` returns the profiles the caller's org can use. The Shell shows them in **Agentes** in the rail, one card for each, with its name and summary.
-- [ ] Unit. Cover the behavior above and run `pnpm check`. The schema rejects unknown fields and over-limit values. A malformed operator file fails closed. A profile that is turned off is not listed. Add a control in which a valid operator file lists its profiles.
+- [ ] `GET /shell/api/agents` returns the profiles the caller's org can use, as a projection for the caller. For `sources` it returns, per hint, only a label and `available: true` for a source the caller holds, plus a count of unavailable hints with no ids and no labels. The Shell shows the profiles in **Agentes** in the rail, one card for each, with its name and summary.
+- [ ] Unit. Cover the behavior above and run `pnpm check`. The schema rejects unknown fields and over-limit values. A malformed operator file fails closed. A profile that is turned off is not listed. A caller without a grant for a source hint gets no id and no label for it, only the count. Add a control in which a valid operator file lists its profiles.
 - [ ] Live. Open **Agentes** and see the built-in profiles and one operator profile. Turn one off and see it disappear. Record a screenshot or video for operator review.
 - [ ] Perf. Measure p95 of `GET /shell/api/agents` with 50 profiles. Fail above 20 ms.

@@ -14,34 +14,52 @@ ag-os does not copy `containsRestrictedData`, `ownerInvitesOnly`, share links, t
 
 ## Decision
 
-1. A **data requirement** records that a chat or an App holds content derived from a source. One ledger table holds them.
+1. A **data requirement** records that a chat, an App, or a resource holds content derived from a source. One ledger table holds them.
 
 	```sql
 	data_requirement(
-	  org_id, subject_kind TEXT CHECK IN ('chat', 'app'), subject_id,
-	  kind TEXT, source_id, source_key, label, recorded_at
+	  org_id, subject_kind TEXT CHECK IN ('chat', 'app', 'resource'), subject_id,
+	  kind TEXT, source_id, source_key, credential_ref, label, recorded_at
 	)
-	-- primary key (org_id, subject_kind, subject_id, kind, source_id, source_key)
+	-- unique per (org_id, subject_kind, subject_id, kind, source_id, source_key, credential_ref),
+	-- where a NULL credential_ref counts as one value
 	```
 
-	- `kind` is a registry. This plan has two kinds. `mcp_source` names a `(source_id, source_key)`. `unverifiable` is a sentinel that no person satisfies.
+	- `kind` is a registry. This plan has two kinds. `mcp_source` names a `(source_id, source_key, credential_ref)`. `unverifiable` is a sentinel that no person satisfies.
 	- The kernel writes a chat's requirement in the same transaction as `ChatStore.recordSource`. It writes an App's requirements in the same transaction as App creation from a draft. The App copies every requirement of the draft's chat at confirm time. This is conservative, because the draft was produced in that context.
+	- Seeding a resource from source rows writes the same requirements on the resource, in the same transaction. `provisionChecklist` in `store.ts` seeds a `kv` resource this way, and the owner can grant that resource to another App with `createGrant`.
 	- The set only grows. Clearing a selection, deleting a source, or removing a source from the policy never removes a requirement. A requirement whose source left the policy is unsatisfiable, so only the owner keeps access.
-2. The identity of an `mcp_source` requirement is `(source_id, source_key)`, as `authorizeReferences` already matches. Two policy entries with the same endpoint and method but different ids stay distinct. An operator who changes the endpoint or method of an id changes its key, which makes old requirements unsatisfiable. That fails closed. An operator who repoints the credential variable of an id asserts that it is the same dataset. That is the operator's responsibility.
-3. The check is a pure function, `verifyRequirements(recipient, requirements, policySnapshot) -> boolean`. An `mcp_source` requirement passes when the current policy has an enabled source with that id and key, its credential is present, and it has a grant to the recipient's org and user for a workspace that the recipient owns. `unverifiable` and any unknown kind fail. The owner of the subject is never checked against their own work.
-4. A policy grant is a valid proof of access only because one server credential serves every granted user of that source, as the [chat-shell spec](../../.scratch/chat-shell/spec.md#mcp-and-apps) already requires. A source with user-delegated credentials (MCP OAuth) needs a verifier that the connector answers, like Cloudflare OS `verifyObserverAccess(observers, subresources)`, which returns an allow-list. That verifier is the extension point of the `kind` registry. This plan does not build it.
-5. Each way of reading shared work has one enforcement point. `RecipientGrants` stores the requirement set of an immutable payload, such as a chat snapshot, in the `recipient_grant` row at issue time. It checks that set inside `RecipientGrants.read`, so no caller can skip it. Each read checks against the current policy. Nothing is cached across requests.
-6. Disclosure follows the allow-list rule.
+2. The **effective requirements** of an App are the union of its own requirements and those of every resource it holds a live grant to with at least one read method. One function computes them. `verifyRequirements` for an App always takes the effective set, and every App decision uses that function. That covers the Shell routes, the App Gateway, and the action routes. Revoking a grant removes the resource's requirements from the effective set, and it removes no row.
+3. The identity of an `mcp_source` requirement is `(source_id, source_key, credential_ref)`.
+	- `source_id` and `source_key` are what `authorizeReferences` already matches. Two policy entries with the same endpoint and method but different ids stay distinct. An operator who changes the endpoint or method of an id changes its key.
+	- `credential_ref` is the `credentialEnv` name of the policy entry at read time. An operator who repoints the variable of an id changes the reference.
+	- Either change makes old requirements unsatisfiable. That fails closed.
+	- The operator rule is that changing which dataset a credential reads needs a new source id. ag-os cannot detect a changed secret value behind the same variable.
+4. The check is a pure function, `verifyRequirements(recipient, requirements, policySnapshot) -> boolean`. An `mcp_source` requirement passes when all of these hold.
+	- The current policy has an entry with the same id, the same key, and a `credentialEnv` equal to `credential_ref`.
+	- The source is enabled and its credential is present.
+	- The recipient holds a grant, for the recipient's org and user, for a workspace that the recipient owns.
+
+	The function reuses the predicates `granted`, `enabled`, and `key` of `chat-sources.ts`. It does not reimplement them. A NULL `credential_ref`, an `unverifiable` requirement, and any unknown kind fail. The owner of the subject is never checked against their own work.
+5. A policy grant is a valid proof of access only because one server credential serves every granted user of that source, as the [chat-shell spec](../../.scratch/chat-shell/spec.md#mcp-and-apps) already requires. A source with user-delegated credentials (MCP OAuth) needs a verifier that the connector answers, like Cloudflare OS `verifyObserverAccess(observers, subresources)`, which returns an allow-list. That verifier is the extension point of the `kind` registry. This plan does not build it.
+6. Each way of reading shared work has one enforcement point. `RecipientGrants` stores the requirement set of an immutable payload, such as a chat snapshot, in the `recipient_grant` row at issue time. It checks that set inside `RecipientGrants.read`, so no caller can skip it. Each read checks against the current policy. Nothing is cached across requests.
+7. Action payloads are source-derived content. The checklist app writes its whole item list through `put`, a manual grant persists its arguments, and `listActions` shows them to an org admin.
+	- An action whose App has effective requirements is listed with its arguments, and can be decided, only by a person who passes `verifyRequirements`. The owner always passes.
+	- An org admin who fails the check sees the action without its arguments and cannot decide it.
+	- This closes an existing gap. It is not only a sharing rule.
+8. Disclosure follows the allow-list rule.
 	- The owner's share preview lists the labels of the sources that the chat read. The owner can already see them.
 	- When the recipient fails the check, the owner sees "Esta persona no puede leer todas las fuentes de este chat" and the issue is refused. No source is named.
 	- A recipient whose access lapsed sees "No tienes acceso a las fuentes de este contenido". No source is named.
-	- The audit log records a denial with the requirement keys. It never records excerpts or credentials.
-7. A backfill migration makes the change safe for existing data, and it fails closed.
-	- It writes `mcp_source` requirements for every chat from its `chat_source_result` rows. It writes them for every App created from a draft from that draft's chat requirements and its `source_seed`.
-	- A chat with `externally_sourced = 1` and no usable result row gets an `unverifiable` requirement. An App whose `source_seed` does not parse gets `unverifiable`.
-	- After the backfill, every reader of `externally_sourced` and of `shell_app_spec.sourced` reads the ledger instead. The old column and the view column are removed in the same wave, so callers migrate and the legacy path is deleted together. A test fails without the sentinel.
-8. Observations stay what they are, which is guest reads of kernel resources by a process. Sharing checks read data requirements, not observations. The `observation` row note in `docs/architecture.md` changes to say so.
-9. Three things do not change. The model egress gate for sourced history stays. A Blueprint carries no source data. A sourced App's seed lives in its own state.
+	- A denied recipient sees no App title, chat title, or source name in a listing or an error.
+	- The audit log records a denial with an opaque requirement reference, the sha256 of the requirement row. It never records a source id, a label, an excerpt, or a credential.
+9. A backfill migration makes the change safe for existing data, and it fails closed.
+	- It writes `mcp_source` requirements for every chat from its `chat_source_result` rows. It writes them for every App created from a draft from that draft's chat requirements and its `source_seed`. Backfilled rows have a NULL `credential_ref`, so no recipient passes them. The owner keeps the labels.
+	- A chat with `externally_sourced = 1` and no usable result row gets an `unverifiable` requirement.
+	- Every non-null `app_draft.source_seed` is proof that its App is sourced. If the seed does not carry a usable `sourceId` and `sourceKey`, the App gets `unverifiable`. SQLite `json_valid` accepts `{}`, so the check reads the fields. The App gets it even when the draft's chat was deleted, because chat deletion cascades away `chat_source_result`. It gets it even when the chat's ledger holds other valid rows.
+	- After the backfill, every access decision reads the ledger instead of `externally_sourced` and `shell_app_spec.sourced`. The old column and the view column are removed in the same wave, so callers migrate and the legacy path is deleted together. `source_seed` stays, because it is the validated row selection for preview and confirmation. A test fails without the sentinel.
+10. Observations stay what they are, which is guest reads of kernel resources by a process. Sharing checks read data requirements, not observations. The `observation` row note in `docs/architecture.md` changes to say so.
+11. Three things do not change. The model egress gate for sourced history stays. A Blueprint carries no source data. A sourced App's seed lives in its own state.
 
 ## Supersedes
 
@@ -56,8 +74,9 @@ ag-os does not copy `containsRestrictedData`, `ownerInvitesOnly`, share links, t
 
 ## Consequences
 
-- The kernel gains one table, one pure function, and one backfill. Sourced chats and Apps are still refused for sharing when ticket 01 lands. Tickets 02 to 04 then open them to entitled readers.
+- The kernel gains one table, one pure function, and one backfill. Sourced chats and Apps are still refused for sharing when ticket 01 lands. Ticket 02 closes the gap on action arguments. Tickets 03 to 05 then open sourced work to entitled readers.
+- Work that was sourced before this change is never shareable. Its backfilled requirements have a NULL `credential_ref`, so no recipient passes them. The owner can read the source again in a new chat.
 - A policy edit takes effect on the next read. An operator who removes a grant ends access for every recipient who relied on it, and the recipient sees the lapse message.
 - Soundness rests on the shared server credential. A source with user-delegated credentials stays unshareable until a connector verifier exists. A requirement of an unknown kind fails, so a future kind cannot widen access by accident.
 - An App that copied the requirements of a chat that read more sources than the App needs is stricter than it must be. That is the conservative choice, and a later record can narrow it.
-- The audit log gains denial events that name requirement keys. Tests need two users and the MCP fixture from `packages/kernel/src/chat-sources.test.ts`.
+- The audit log gains denial events that carry an opaque requirement reference. Tests need two users and the MCP fixture from `packages/kernel/src/chat-sources.test.ts`.
