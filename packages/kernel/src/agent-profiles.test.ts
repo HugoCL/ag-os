@@ -145,7 +145,10 @@ test("the default profile cannot be turned off, and the refusal writes no policy
       .map(({ key }) => key),
     audit: store.listAudit(org, { kind: "admin.agent_profile" }),
   });
-  assert.throws(() => store.setAgentProfile(org, "asistente", false), /El agente predeterminado no se puede desactivar\./);
+  assert.throws(
+    () => store.setAgentProfile(org, "asistente", false),
+    /El agente predeterminado no se puede desactivar\./,
+  );
   assert.deepEqual(rows(), { policy: [], audit: [] });
   assert.ok(store.agentProfiles(org).some(({ id }) => id === "asistente"));
   store.setAgentProfile(org, "listas", false);

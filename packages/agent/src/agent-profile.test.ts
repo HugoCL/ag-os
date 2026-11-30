@@ -57,7 +57,10 @@ test("profile text refuses control and format characters, and instructions keep 
   for (const changes of [{ name: "A\nB" }, { summary: "A\nB" }, { starters: ["A\nB"] }, { instructions: "A\rB" }]) {
     assert.equal(agentProfileSchema.safeParse({ ...profile, ...changes }).success, false, JSON.stringify(changes));
   }
-  assert.equal(agentProfileSchema.safeParse({ ...profile, instructions: "Cita la fuente.\nNo inventes datos." }).success, true);
+  assert.equal(
+    agentProfileSchema.safeParse({ ...profile, instructions: "Cita la fuente.\nNo inventes datos." }).success,
+    true,
+  );
 });
 
 test("built-in profiles include the default asistente, which adds no guidance and keeps every tool", () => {
