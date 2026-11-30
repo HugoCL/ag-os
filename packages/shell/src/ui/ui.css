@@ -1422,7 +1422,7 @@
   max-height: 12rem;
   padding: 0 0.125rem;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   outline: 0;
   background: none;
   color: var(--foreground);
@@ -1433,9 +1433,6 @@
 .ag-prompt-text::placeholder {
   color: var(--muted-foreground);
   opacity: 1;
-}
-.ag-prompt-text:focus-visible {
-  outline: 0;
 }
 .ag-prompt-bar {
   display: flex;
