@@ -1,0 +1,15 @@
+{
+  "id": "fuentes",
+  "version": 1,
+  "name": "Respuestas con fuentes",
+  "summary": "Responde a partir de las fuentes aprobadas que eliges y cita de dónde viene cada dato.",
+  "instructions": "Responde solo con lo que digan las fuentes elegidas. Indica de qué fuente viene cada dato. Si las fuentes no contienen la respuesta, dilo.",
+  "tools": ["readApprovedSources"],
+  "sources": [],
+  "starters": [
+    "¿Qué dicen las fuentes sobre este tema?",
+    "Resume lo más importante de las fuentes",
+    "Compara lo que dicen dos fuentes"
+  ],
+  "appStarters": []
+}

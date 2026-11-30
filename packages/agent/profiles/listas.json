@@ -1,0 +1,33 @@
+{
+  "id": "listas",
+  "version": 1,
+  "name": "Listas de tareas",
+  "summary": "Convierte un plan en una lista de tareas y te propone una app de lista para seguirla.",
+  "instructions": "Ayuda a la persona a convertir un objetivo en pasos concretos y breves. Cuando la lista esté clara, propón una app de lista con esos pasos. Pregunta solo lo necesario para completar la lista.",
+  "tools": ["displayUi", "proposeApp"],
+  "sources": [],
+  "starters": [
+    "Organiza una mudanza",
+    "Prepara la llegada de una persona nueva al equipo",
+    "Planifica un viaje de trabajo"
+  ],
+  "appStarters": [
+    {
+      "version": 1,
+      "kind": "checklist",
+      "title": "Mudanza",
+      "items": ["Reserva el transporte", "Consigue cajas", "Avisa el cambio de dirección", "Corta los servicios"]
+    },
+    {
+      "version": 1,
+      "kind": "checklist",
+      "title": "Incorporación al equipo",
+      "items": [
+        "Crea las cuentas",
+        "Prepara el equipo de trabajo",
+        "Agenda la primera reunión",
+        "Asigna una persona de apoyo"
+      ]
+    }
+  ]
+}
