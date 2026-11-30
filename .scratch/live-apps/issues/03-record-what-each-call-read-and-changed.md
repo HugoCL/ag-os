@@ -1,0 +1,23 @@
+# 03: Record what each call read and changed
+
+**What to build:** The kernel knows which keys and tables each write changed and which ones each invocation read. Nothing changes for a person yet. The next tickets use it to refresh open Apps and to start flows.
+
+**Blocked by:** [01](./01-attribute-each-capability-call-to-its-invocation.md), and [`spikes/live-state/`](../../../spikes/live-state/README.md) on `main`
+
+**Status:** open
+
+**Tracker:** https://github.com/HugoCL/ag-os/issues/62
+
+- [ ] Confirm prerequisites are on `main`, and read `spikes/live-state/README.md`.
+- [ ] Limit edits to `packages/kernel/src/store.ts`, `resources.ts`, `sqlite.ts`, `sqlite-worker.js`, `kernel.ts`, `migrations.ts`, and a new `change-sets.ts`.
+- [ ] A set entry names a `kv` key of one resource, a table of one App's `sqlite` database, a whole `kv` resource, or a whole App. `change-sets.ts` owns the type and the one function that tests whether a write set meets a read set.
+- [ ] Each key and each table name is a keyed hash, with a key that only the kernel holds. Generate the key once and keep it in the kernel's data directory, never in memory only, so a change trigger matches hashes written before a restart. A `kv` key hash is scoped by org and resource, so the same key in two resources gets two hashes. A table hash is scoped by org and App, because two `sqlite` resources can address the same App database. `change-sets.ts` owns one canonicalizer, used for authorizer output and for the tables of a `trigger.change`. It lowercases ASCII and maps `sqlite_master`, `sqlite_temp_master`, and `sqlite_temp_schema` to `sqlite_schema`, as `spikes/live-state/probe.mjs` does. Hash a table under that name. No key or table name appears in clear in an audit event, an error, or a log line.
+- [ ] `kv`. A `get` adds its key to the read set. A `list` adds the whole resource. A `put` and a `delete` add their key to the write set.
+- [ ] `sqlite`. The SQL worker reports the tables of its authorizer callbacks with each result. A `query` adds the tables of `SQLITE_READ`. An `exec` adds the tables of `SQLITE_INSERT`, `SQLITE_UPDATE`, and `SQLITE_DELETE`. A schema change in an `exec` adds the whole App. Apply the four rules for misses of decision 4 in ADR 0020. Do not build a cascade rule, and keep the cascade cases of the spike as tests.
+- [ ] A new Bundle for the App, a grant change, and a process restart write an audit event whose write set is the whole App. Mark these events and the writes of the `init` invocation of 02 as lifecycle events, so live views refresh and change triggers ignore them. No API updates a Bundle today, so the Bundle test waits for one.
+- [ ] The write set goes into the audit event of the write. A write that waited for approval records its write set in the event of the apply. Every `exec` that reached the SQL worker records its write set, success or error, because `UPDATE OR FAIL` can commit some rows and then fail. When the worker was killed or the write set is unknown, the write set is the whole App. A call that `dispatch` refused records none.
+- [ ] A change sequence exists for each App and for each `kv` resource, as a counter in a new column added by a migration. In the same transaction as the write, the kernel adds one to the change sequence of each App and each `kv` resource that the write touches. A change sequence never reaches a browser. Ticket 04 reads it to detect a write that raced a render.
+- [ ] Each invocation context keeps its read set in memory. The kernel seals the read set when the wait of 01 for the accepted calls ends. Nothing stores a read set. A read set or a write set with more than 1,000 entries collapses to the whole resource or the whole App.
+- [ ] Unit. For each method of `kv` and `sqlite`, assert the read set or the write set. Cover each case of the spike that the rules fix, the `ON DELETE CASCADE` and `REPLACE INTO` cases, a statement that reads through a view, an approved write, an `UPDATE OR FAIL` that commits some rows and then fails, a killed worker, an unknown outcome, a `put` to a shared `kv` resource that moves that resource's change sequence, one key in two `kv` resources with two hashes, one table reached through two `sqlite` resources of one App with one hash, the collapse at 1,000 entries, and an audit event that holds no key in clear. A test for a refused write asserts that it records no write set, with a control in which the same write succeeds and records one. Run `pnpm check` on Linux.
+- [ ] Live. Run a checklist App, toggle an item through `agos app invoke`, and show the write set in `agos audit list` with `$control-cli`.
+- [ ] Perf. Measure p95 of a `kv` `put` and of a `sqlite` `exec` on the parent and on this change. Fail above a 10% regression.
