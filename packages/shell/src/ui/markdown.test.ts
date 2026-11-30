@@ -373,6 +373,15 @@ test("an image stays literal text, its alt and URL included, and never becomes a
   ]);
 });
 
+test("a line without a pipe, such as a --- rule, ends a table and keeps the text after it", () => {
+  for (const rule of ["---", "***", "___", "- - -"]) {
+    const after = `${rule}\nEjecuta \`ls | sort\`.`;
+    const blocks = parseBlocks(`| Paso |\n|---|\n| Listar |\n${after}`);
+    assert.deepEqual(blocks[0], { kind: "table", head: ["Paso"], rows: [["Listar"]] }, rule);
+    assert.ok(JSON.stringify(blocks.slice(1)).includes("Ejecuta `ls | sort`."), `the line after ${rule} stays whole`);
+  }
+});
+
 test("a table needs a rule as wide as its header and renders at most maxTableCells cells", () => {
   assert.deepEqual(parseBlocks("| a | b |\n|---|\n| 1 | 2 |"), [
     { kind: "paragraph", text: "| a | b |\n|---|\n| 1 | 2 |" },
@@ -386,9 +395,9 @@ test("a table needs a rule as wide as its header and renders at most maxTableCel
       rows: [
         ["Cajas", "Lunes"],
         ["Banco", "Martes"],
-        ["solo", ""],
       ],
     },
+    { kind: "paragraph", text: "solo" },
     { kind: "paragraph", text: "fuera" },
   ]);
   assert.deepEqual(parseBlocks("Tarea | Día\n--- | :---:\nCajas | Lunes\n- lista"), [
@@ -405,7 +414,7 @@ test("a table needs a rule as wide as its header and renders at most maxTableCel
 
   const cellsIn = (markup: string) => markup.match(/<t[hd][\s>]/gu)?.length ?? 0;
   assert.equal(cellsIn(html(table(columns, fits))), maxTableCells);
-  const bare = [" h |".repeat(1000), "-|".repeat(1000), ...Array.from({ length: 1000 }, () => "x")].join("\n");
+  const bare = [" h |".repeat(1000), "-|".repeat(1000), ...Array.from({ length: 1000 }, () => "x |")].join("\n");
   for (const markdown of [table(1000, 1000), table(maxTableCells, 0), bare]) {
     const markup = html(markdown);
     assert.ok(cellsIn(markup) <= maxTableCells, `${cellsIn(markup)} cells from ${markdown.length} characters`);

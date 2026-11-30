@@ -133,8 +133,8 @@ export function parseBlocks(markdown: string): Block[] {
     if (head) {
       const start = i;
       i += 2;
-      // As in GFM, the body runs to a blank line or another block, so a row may drop its outer pipes.
-      while (i < lines.length && (lines[i] ?? "").trim() && !startsOtherBlock(lines[i] ?? "")) i++;
+      // A row may drop its outer pipes, as in GFM, but needs one: a line without, such as a `---` rule, ends the table.
+      while (hasPipe(lines[i]) && !startsOtherBlock(lines[i] ?? "")) i++;
       const rows = lines.slice(start + 2, i);
       if (head.length * (rows.length + 1) > maxTableCells) {
         blocks.push({ kind: "paragraph", text: lines.slice(start, i).join("\n") });
