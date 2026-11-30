@@ -139,7 +139,7 @@ Convex is a reactive backend with a sync protocol. It runs developer-pushed quer
 
 ADR 0018 says that `dispatch` needs the level of the invocation and leaves the tie between a call and its invocation to the tickets. Decisions 2 and 3 are that tie. Tickets 01 and 02 of this feature land before tickets 04 and 06 of read-through sharing, which use the invocation context and the refusal code `read_only_caller` from the Shell and from the App Gateway.
 
-ADR 0017, as amended in read-through sharing ticket 01, carries requirements through write grants. The amendment is on `feat/data-requirements` and not yet on `main`. An App that reads a resource inherits the requirements of every App that writes it. A flow step writes through the grants of its App, so flows inherit that rule. The flow links of decision 7 add the paths that a flow creates between Apps, and the one function that computes effective requirements follows them.
+ADR 0017, as amended in read-through sharing ticket 01, carries requirements through write grants. The amendment reached `main` with PR #53. An App that reads a resource inherits the requirements of every App that writes it. A flow step writes through the grants of its App, so flows inherit that rule. The flow links of decision 7 add the paths that a flow creates between Apps, and the one function that computes effective requirements follows them.
 
 ## Alternatives rejected
 
