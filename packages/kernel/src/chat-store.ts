@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { type AgentProfile, agentProfileSchema, type SourceReference } from "@ag-os/agent";
 import type { Identity, OrgId, UserId, Workspace, WorkspaceId } from "@ag-os/protocol";
+import { chatIsSourced, mcpSource, recordRequirements } from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
 
 export type TurnState = "streaming" | "completed" | "cancelled" | "failed" | "interrupted";
@@ -32,6 +33,7 @@ export type ChatTurn = {
 };
 
 type SourceRecord = SourceReference & { sourceId: string; sourceKey: string; excerpt: string };
+type SourceResult = Omit<SourceRecord, "id"> & { credentialRef: string; rows?: string[] };
 
 export type ChatDetail = {
   chat: ChatSummary;
@@ -119,7 +121,7 @@ function autoTitle(prompt: string): string {
   return clean.length <= AUTO_TITLE_LENGTH ? clean : `${clean.slice(0, AUTO_TITLE_LENGTH - 1).trimEnd()}…`;
 }
 
-const CHAT_SELECT = `id, org_id AS orgId, workspace_id AS workspaceId, owner_id AS ownerId, title, externally_sourced AS externallySourced, created_at AS createdAt, updated_at AS updatedAt`;
+const CHAT_SELECT = `id, org_id AS orgId, workspace_id AS workspaceId, owner_id AS ownerId, title, ${chatIsSourced("chat")} AS externallySourced, created_at AS createdAt, updated_at AS updatedAt`;
 const TURN_SELECT = `id, chat_id AS chatId, sequence, request_id AS requestId, state, user_message AS userMessage, assistant_message AS assistantMessage, source_ids AS sourceIds, created_at AS createdAt, updated_at AS updatedAt`;
 
 export class ChatStore {
@@ -259,7 +261,7 @@ export class ChatStore {
     return !!turn?.sourceIds && (JSON.parse(turn.sourceIds as string) as string[]).includes(sourceId);
   }
 
-  recordSource(user: Identity, chatId: string, turnId: string, result: Omit<SourceRecord, "id"> & { rows?: string[] }) {
+  recordSource(user: Identity, chatId: string, turnId: string, result: SourceResult) {
     return transaction(this.#db, () => {
       if (!this.canReadSource(user, chatId, turnId, result.sourceId)) return undefined;
       const id = randomUUID();
@@ -278,7 +280,7 @@ export class ChatStore {
           result.excerpt,
           result.rows ? JSON.stringify(result.rows) : null,
         );
-      this.#db.prepare("UPDATE chat SET externally_sourced = 1 WHERE org_id = ? AND id = ?").run(user.orgId, chatId);
+      recordRequirements(this.#db, user.orgId, { kind: "chat", id: chatId }, [mcpSource(result)]);
       return { id, label: result.label };
     });
   }

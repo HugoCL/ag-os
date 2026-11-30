@@ -41,6 +41,7 @@ export type AuditKind =
   | "grant.create"
   | "grant.revoke"
   | "action.transition"
+  | "action.refused"
   | "process.start"
   | "process.stop"
   | "capability.effect.start"
@@ -55,8 +56,10 @@ export type AuditKind =
   | "app_access.unlink"
   | "chat_share.create"
   | "chat_share.revoke"
+  | "chat_share.refused"
   | "blueprint_share.create"
   | "blueprint_share.revoke"
+  | "blueprint_share.refused"
   | "blueprint_share.install";
 export type AuditEvent = {
   orgId: OrgId;

@@ -12,3 +12,8 @@ Geist Mono (fonts/GeistMono-Variable.woff2), Latin subset.
 Copyright 2024 The Geist Project Authors. Licensed under the SIL Open Font License, Version 1.1.
 The licence text is in fonts/GeistMono-OFL.txt.
 https://github.com/vercel/geist-font
+
+Lucide icons (src/ui/icons.ts), v0.544.0, the child elements of 48 icons.
+Copyright Lucide Contributors, with portions copyright Cole Bemis as part of Feather. Licensed under the ISC License,
+and the Feather portions under the MIT License. The licence text is in src/ui/lucide-license.txt.
+https://github.com/lucide-icons/lucide

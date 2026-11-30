@@ -6,6 +6,8 @@ import { bootScript, loadInstallation, presetCss } from "./src/preset.ts";
 const presetDir = new URL("./presets/", import.meta.url);
 const moduleId = "virtual:ag-os-theme";
 const cssId = "virtual:ag-os-theme.css";
+// The colours a preset card in Configuración shows, so a person recognises it before choosing.
+const swatchRoles = ["background", "secondary", "primary", "signal"] as const;
 
 function theme(): Plugin {
   const files = readdirSync(presetDir)
@@ -36,7 +38,10 @@ function theme(): Plugin {
           `import logo${i} from ${JSON.stringify(`${fileURLToPath(new URL(`${id}.svg`, presetDir))}?url`)};`,
       );
       const brands = presets.map(
-        ({ id, name }, i) => `{ id: ${JSON.stringify(id)}, name: ${JSON.stringify(name)}, logo: logo${i} }`,
+        ({ id, name, colors }, i) =>
+          `{ id: ${JSON.stringify(id)}, name: ${JSON.stringify(name)}, logo: logo${i}, swatches: ${JSON.stringify(
+            swatchRoles.map((role) => `light-dark(${colors.light[role]}, ${colors.dark[role]})`),
+          )} }`,
       );
       return `${logos.join("\n")}\nexport const defaultPreset = ${JSON.stringify(defaultPreset)};\nexport const presets = [${brands.join(", ")}];\n`;
     },

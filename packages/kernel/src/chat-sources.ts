@@ -11,7 +11,7 @@ const sourceId = /^[A-Za-z0-9_-]{1,64}$/;
 const unavailable = "Fuente no disponible.";
 
 type Grant = { orgId: string; workspaceId: string; userId: string };
-type Source = {
+export type Source = {
   id: string;
   label: string;
   endpoint: string;
@@ -29,10 +29,28 @@ export function parseSourceIds(value: unknown): string[] | undefined {
   return value;
 }
 
-function key(source: Source) {
+export type PolicySnapshot = { sources: readonly Source[]; credential(source: Source): string | undefined };
+
+export function key(source: Source) {
   return createHash("sha256")
     .update(JSON.stringify([source.endpoint, source.method]))
     .digest("hex");
+}
+
+export function granted(
+  snapshot: Pick<PolicySnapshot, "sources">,
+  user: Pick<Identity, "orgId" | "id">,
+  workspaceId: string,
+) {
+  return snapshot.sources.filter((source) =>
+    source.grants.some(
+      (grant) => grant.orgId === user.orgId && grant.workspaceId === workspaceId && grant.userId === user.id,
+    ),
+  );
+}
+
+export function enabled(credentials: Pick<PolicySnapshot, "credential">, source: Source) {
+  return source.disabled ? undefined : credentials.credential(source);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,28 +128,29 @@ export function sourcePolicy(env: NodeJS.ProcessEnv = process.env) {
   };
 }
 
+export function policySnapshot(policy: ReturnType<typeof sourcePolicy>): PolicySnapshot {
+  return policy
+    ? { sources: policy.sources(), credential: (source) => policy.credential(source) }
+    : { sources: [], credential: () => undefined };
+}
+
 export function createChatSources(
   chats: ChatStore,
   policy: ReturnType<typeof sourcePolicy>,
   read: ReadConnector = readConnector,
 ) {
-  function granted(user: Identity, workspaceId: string) {
-    if (!policy || !chats.ownsWorkspace(user, workspaceId)) return [];
-    return policy
-      .sources()
-      .filter((source) =>
-        source.grants.some(
-          (grant) => grant.orgId === user.orgId && grant.workspaceId === workspaceId && grant.userId === user.id,
-        ),
-      );
+  const credentials = { credential: (source: Source) => policy?.credential(source) };
+
+  function grantedNow(user: Identity, workspaceId: string) {
+    return chats.ownsWorkspace(user, workspaceId) ? granted(policySnapshot(policy), user, workspaceId) : [];
   }
 
-  const enabled = (source: Source) => !source.disabled && policy?.credential(source);
+  const enabledNow = (source: Source) => enabled(credentials, source);
 
   function authorizeReferences(user: Identity, workspaceId: string) {
     const keys = new Map(
-      granted(user, workspaceId)
-        .filter(enabled)
+      grantedNow(user, workspaceId)
+        .filter(enabledNow)
         .map((source) => [source.id, key(source)]),
     );
     return (record: { sourceId: string; sourceKey: string }) => keys.get(record.sourceId) === record.sourceKey;
@@ -139,8 +158,8 @@ export function createChatSources(
 
   return {
     list(user: Identity, workspaceId: string) {
-      return granted(user, workspaceId)
-        .filter(enabled)
+      return grantedNow(user, workspaceId)
+        .filter(enabledNow)
         .map(({ id, label }) => ({ id, label }));
     },
     authorizeReferences,
@@ -167,17 +186,17 @@ export function createChatSources(
       if (!parseSourceIds(ids) || !query || query.length > 2_000 || !query.isWellFormed()) return [];
       const reads = await Promise.all(
         ids.map(async (id) => {
-          const source = granted(user, chat.workspaceId).find((candidate) => candidate.id === id);
+          const source = grantedNow(user, chat.workspaceId).find((candidate) => candidate.id === id);
           const label = source?.label;
           const failure = { error: label ? `${label}: ${unavailable}` : unavailable };
           if (!source || !policy) return { failure };
-          const credential = enabled(source);
+          const credential = enabledNow(source);
           if (!credential) return { failure };
           const sourceKey = key(source);
           const allowed = () => {
             if (signal.aborted || !sessionActive() || !chats.canReadSource(user, chat.id, turnId, id)) return false;
-            const current = granted(user, chat.workspaceId).find((candidate) => candidate.id === id);
-            return !!current && key(current) === sourceKey && enabled(current) === credential;
+            const current = grantedNow(user, chat.workspaceId).find((candidate) => candidate.id === id);
+            return !!current && key(current) === sourceKey && enabledNow(current) === credential;
           };
           if (!allowed()) return { failure };
           try {
@@ -191,7 +210,16 @@ export function createChatSources(
             });
             return {
               failure,
-              completed: { allowed, result: { sourceId: id, sourceKey, label: source.label, ...result } },
+              completed: {
+                allowed,
+                result: {
+                  sourceId: id,
+                  sourceKey,
+                  credentialRef: source.credentialEnv,
+                  label: source.label,
+                  ...result,
+                },
+              },
             };
           } catch {
             return { failure };

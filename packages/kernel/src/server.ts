@@ -35,7 +35,7 @@ import {
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
-import { createChatSources, type sourcePolicy } from "./chat-sources.ts";
+import { createChatSources, type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -103,13 +103,21 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   #kernel: Kernel;
   #scope: () => Scope;
   #kind: Credential["kind"] | undefined;
+  #snapshot: (() => PolicySnapshot) | undefined;
 
-  constructor(store: Store, kernel: Kernel, scope: () => Scope, kind?: Credential["kind"]) {
+  constructor(
+    store: Store,
+    kernel: Kernel,
+    scope: () => Scope,
+    kind?: Credential["kind"],
+    snapshot?: () => PolicySnapshot,
+  ) {
     super();
     this.#store = store;
     this.#kernel = kernel;
     this.#scope = scope;
     this.#kind = kind;
+    this.#snapshot = snapshot;
   }
 
   createWorkspace(name: unknown) {
@@ -137,10 +145,10 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
     return this.#store.revokeGrant(this.#scope(), grantId);
   }
   listActions(workspaceId?: unknown) {
-    return this.#store.listActions(this.#scope(), workspaceId);
+    return this.#store.listActions(this.#scope(), workspaceId, this.#snapshot);
   }
   decideAction(id: unknown, decision: unknown) {
-    return this.#store.decideAction(this.#scope(), id, decision);
+    return this.#store.decideAction(this.#scope(), id, decision, this.#snapshot);
   }
   startApp(appId: unknown) {
     return this.#kernel.startApp(this.#scope(), appId);
@@ -363,7 +371,8 @@ export async function startOrganization(
   if (options.sources && !canSendSourceHistory) {
     throw new Error("Configura AGOS_MCP_ALLOW_EXTERNAL_MODEL=1 para enviar datos de fuentes a un modelo externo.");
   }
-  const { store, kernel, server, sockets, close: closeControl, listen, maintain } = createControl(options);
+  const control = createControl({ ...options, storeOptions: { ...options.storeOptions, sources: options.sources } });
+  const { store, kernel, server, sockets, close: closeControl, listen, maintain } = control;
   const run = appRunner(kernel);
   const shell = createShell(
     options.identity.redirect.origin,
@@ -426,6 +435,7 @@ export async function startOrganization(
           return user;
         },
         credential.kind,
+        () => policySnapshot(options.sources),
       );
       sockets.handleUpgrade(request, socket, head, (webSocket) => connect(webSocket, api));
     });
