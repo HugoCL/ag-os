@@ -202,6 +202,38 @@ test("an unclosed fence mid-stream renders as code, and unclosed inline Markdown
   assert.deepEqual(parseBlocks("| a | b |"), [{ kind: "paragraph", text: "| a | b |" }], "a table needs its rule");
 });
 
+test("a fence closes only on a run of its own marker, as long or longer, alone on its line", () => {
+  const body = ["```ts", "```", "````` y más", "~~~~", "    ````", "``"];
+  assert.deepEqual(parseBlocks(["````md", ...body, "````  ", "después"].join("\n")), [
+    { kind: "code", language: "md", code: body.join("\n") },
+    { kind: "paragraph", text: "después" },
+  ]);
+  assert.deepEqual(parseBlocks("~~~\n```\n   ~~~~\nfuera\n```\nb\n`````"), [
+    { kind: "code", language: "", code: "```" },
+    { kind: "paragraph", text: "fuera" },
+    { kind: "code", language: "", code: "b" },
+  ]);
+  assert.deepEqual(parseBlocks("```\n```js sigue abierto"), [
+    { kind: "code", language: "", code: "```js sigue abierto" },
+  ]);
+});
+
+test("an image stays literal text, its alt and URL included, and never becomes a link", () => {
+  for (const markdown of [
+    "![plano](https://ok.example/plano.png)",
+    "![**negrita**](https://ok.example/a.png)",
+    "![x](javascript:alert(1))",
+    "[![x](https://a.example/i.png)](https://b.example)",
+  ]) {
+    assert.deepEqual(parseInline(markdown), [{ kind: "text", text: markdown }], markdown);
+  }
+  assert.deepEqual(parseInline("! [a](https://ok.example) y ![b"), [
+    { kind: "text", text: "! " },
+    { kind: "link", href: "https://ok.example/", children: [{ kind: "text", text: "a" }] },
+    { kind: "text", text: " y ![b" },
+  ]);
+});
+
 test("a table needs a rule as wide as its header and renders at most maxTableCells cells", () => {
   assert.deepEqual(parseBlocks("| a | b |\n|---|\n| 1 | 2 |"), [
     { kind: "paragraph", text: "| a | b |\n|---|\n| 1 | 2 |" },
@@ -229,6 +261,8 @@ test("long runs of unmatched delimiters parse in linear time", () => {
   for (const markdown of [
     "[".repeat(size),
     "[a](".repeat(size / 4),
+    "![".repeat(size / 2),
+    "![a](".repeat(size / 5),
     "**".repeat(size / 2),
     "*a".repeat(size / 2),
     "` ``".repeat(size / 4),

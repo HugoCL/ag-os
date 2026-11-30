@@ -31,9 +31,16 @@ export function safeHref(raw: string): string | undefined {
 }
 
 const fenceOpen = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/u;
+const fenceClose = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
 const headingLine = /^ {0,3}(#{1,6})[ \t]+(.*)$/u;
 const listItem = /^\s*(?:[-*+]|(\d{1,9})[.)])\s+(.*)$/u;
 const quoteLine = /^ {0,3}>\s?(.*)$/u;
+
+/** A run of the opener's character, at least as long, alone on its line: a line that only starts with it is code. */
+function closesFence(line: string, marker: string): boolean {
+  const run = fenceClose.exec(line)?.[1];
+  return run !== undefined && run[0] === marker[0] && run.length >= marker.length;
+}
 
 function isRow(line: string | undefined): line is string {
   const row = line?.trim() ?? "";
@@ -93,7 +100,7 @@ export function parseBlocks(markdown: string): Block[] {
       const body: string[] = [];
       i++;
       // A fence still open when the text ends is code, so a reply mid-stream already reads as code.
-      while (i < lines.length && !(lines[i] ?? "").trimStart().startsWith(marker)) body.push(lines[i++] ?? "");
+      while (i < lines.length && !closesFence(lines[i] ?? "", marker)) body.push(lines[i++] ?? "");
       i++;
       blocks.push({ kind: "code", language: (fence[2] ?? "").slice(0, 32), code: body.join("\n") });
       continue;
@@ -164,9 +171,9 @@ export function parseBlocks(markdown: string): Block[] {
 }
 
 /**
- * Code spans, `**strong**`, `*em*` and `[text](http…)`, nested in any order. A delimiter with no partner, and a
- * link whose URL fails `safeHref`, stay literal. Searches for a closing delimiter either consume up to it or fail at
- * the next candidate, so a long run of unmatched delimiters stays near linear.
+ * Code spans, `**strong**`, `*em*` and `[text](http…)`, nested in any order. A delimiter with no partner, a link
+ * whose URL fails `safeHref`, and an image `![alt](url)` stay literal. Searches for a closing delimiter either
+ * consume up to it or fail at the next candidate, so a long run of unmatched delimiters stays near linear.
  */
 export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
@@ -176,6 +183,10 @@ export function parseInline(text: string): Inline[] {
   const flush = () => {
     if (plain) out.push({ kind: "text", text: plain });
     plain = "";
+  };
+  const urlEnds = () => {
+    stops ??= urlStops(text);
+    return stops;
   };
   let i = 0;
   while (i < text.length) {
@@ -220,14 +231,20 @@ export function parseInline(text: string): Inline[] {
       i++;
       continue;
     }
+    if (char === "!" && text[i + 1] === "[") {
+      const image = linkSyntaxAt(text, i + 1, urlEnds);
+      if (image) {
+        plain += text.slice(i, image.end);
+        i = image.end;
+        continue;
+      }
+    }
     if (char === "[") {
-      const link = linkAt(text, i, () => {
-        stops ??= urlStops(text);
-        return stops;
-      });
-      if (link) {
+      const link = linkSyntaxAt(text, i, urlEnds);
+      const href = link && safeHref(link.url);
+      if (link && href) {
         flush();
-        out.push({ kind: "link", href: link.href, children: parseInline(link.label) });
+        out.push({ kind: "link", href, children: parseInline(link.label) });
         i = link.end;
         continue;
       }
@@ -285,15 +302,14 @@ function urlStops(text: string): Int32Array {
   return stops;
 }
 
-/** `[label](url)` at `open`. The label scan stops at the next bracket, so failed links stay linear overall. */
-function linkAt(text: string, open: number, stops: () => Int32Array) {
+/** `[label](url)` at `open`, whatever the URL. The label scan stops at the next bracket, so failures stay linear. */
+function linkSyntaxAt(text: string, open: number, stops: () => Int32Array) {
   let close = open + 1;
   while (close < text.length && text[close] !== "]" && text[close] !== "[") close++;
   if (close === open + 1 || text[close] !== "]" || text[close + 1] !== "(") return undefined;
   const end = stops()[close + 2] ?? text.length;
   if (text[end] !== ")") return undefined;
-  const href = safeHref(text.slice(close + 2, end));
-  return href ? { label: text.slice(open + 1, close), href, end: end + 1 } : undefined;
+  return { label: text.slice(open + 1, close), url: text.slice(close + 2, end), end: end + 1 };
 }
 
 export type CodeRenderer = (props: { key: string; code: string; language: string }) => ReactNode;
