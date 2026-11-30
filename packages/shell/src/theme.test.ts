@@ -188,7 +188,8 @@ test("a low-contrast signal or derived colour skips the preset and names the pai
     installed.presets.map(({ id }) => id),
     ["ag-os"],
   );
-  assert.match(warnings[0] ?? "", /andes skipped: .*light signal\/background \d\.\d\d < 4\.5/);
+  for (const ground of ["background", "card", "secondary", "muted"])
+    assert.match(warnings[0] ?? "", new RegExp(`andes skipped: .*light signal/${ground} \\d\\.\\d\\d < 4\\.5`), ground);
   assert.match(warnings[0] ?? "", /light signalForeground\/signal/);
   assert.match(warnings[1] ?? "", /faint skipped: dark input\/background \d\.\d\d < 3/);
 });
