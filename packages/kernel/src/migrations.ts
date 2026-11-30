@@ -530,6 +530,10 @@ const migrations = [
       FROM blueprint_install;
     ALTER TABLE chat DROP COLUMN externally_sourced;
   `,
+  `
+    CREATE INDEX capability_grant_by_app ON capability_grant (org_id, app_id);
+    CREATE INDEX capability_grant_by_resource ON capability_grant (org_id, resource_id);
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

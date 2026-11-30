@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { Identity } from "@ag-os/protocol";
 import { enabled, granted, key, type PolicySnapshot } from "./chat-sources.ts";
 import { resourceType } from "./resources.ts";
@@ -103,12 +103,25 @@ export function recordRequirements(
   }
 }
 
+const statements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+/** The graph walk runs these queries once per App and per resource it reaches, so each is prepared once per database. */
+function prepared(db: DatabaseSync, sql: string): StatementSync {
+  const byText = statements.get(db) ?? new Map<string, StatementSync>();
+  statements.set(db, byText);
+  const known = byText.get(sql);
+  if (known) return known;
+  const statement = db.prepare(sql);
+  byText.set(sql, statement);
+  return statement;
+}
+
 export function requirementsOf(db: DatabaseSync, orgId: string, subject: Subject) {
-  return db
-    .prepare(
-      `SELECT ${COLUMNS} FROM data_requirement
+  return prepared(
+    db,
+    `SELECT ${COLUMNS} FROM data_requirement
        WHERE org_id = ? AND subject_kind = ? AND subject_id = ? ORDER BY recorded_at, rowid`,
-    )
+  )
     .all(orgId, subject.kind, subject.id)
     .map((row) => ({ ...row }) as Requirement);
 }
@@ -136,13 +149,12 @@ type Edge = { subject: Subject; access: Access };
  */
 function grantEdges(db: DatabaseSync, orgId: string, from: Subject): Edge[] {
   const byApp = from.kind === "app";
-  const rows = db
-    .prepare(
-      `SELECT g.app_id AS appId, g.resource_id AS resourceId, g.methods, r.type FROM capability_grant g
+  const rows = prepared(
+    db,
+    `SELECT g.app_id AS appId, g.resource_id AS resourceId, g.methods, r.type FROM capability_grant g
        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
        WHERE g.org_id = ? AND ${byApp ? "g.app_id" : "g.resource_id"} = ?`,
-    )
-    .all(orgId, from.id);
+  ).all(orgId, from.id);
   return rows
     .filter((row) => byApp || !resourceType(row.type as string)?.perApp)
     .map((row) => ({

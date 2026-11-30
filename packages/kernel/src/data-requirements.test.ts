@@ -21,6 +21,8 @@ import {
 import { migrate } from "./migrations.ts";
 import { Store } from "./store.ts";
 
+const BEFORE_REQUIREMENTS = 15;
+const BEFORE_GRANT_INDEXES = 16;
 const ref = "AGOS_MCP_CREDENTIAL_NORTH";
 const orgId = "org-1";
 const grant = { orgId, workspaceId: "ws-1", userId: "user-1" };
@@ -532,14 +534,10 @@ test("upgrading backfills requirements and fails closed for flagged chats and se
   const dir = mkdtempSync(join(homedir(), ".agos-requirements-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "control.sqlite");
-  const probe = new DatabaseSync(":memory:");
-  migrate(probe);
-  const latest = Number(probe.prepare("PRAGMA user_version").get()?.user_version);
-  probe.close();
 
   const legacy = new DatabaseSync(file);
-  migrate(legacy, latest - 1);
-  assert.equal(Number(legacy.prepare("PRAGMA user_version").get()?.user_version), latest - 1);
+  migrate(legacy, BEFORE_REQUIREMENTS);
+  assert.equal(Number(legacy.prepare("PRAGMA user_version").get()?.user_version), BEFORE_REQUIREMENTS);
   const run = (sql: string, ...args: (string | number | null)[]) => legacy.prepare(sql).run(...args);
   const org = "org-1";
   run("INSERT INTO org (org_id) VALUES (?)", org);
@@ -703,13 +701,9 @@ test("upgrading backfills requirements and fails closed for flagged chats and se
 });
 
 function legacyDatabase(t: TestContext): DatabaseSync {
-  const probe = new DatabaseSync(":memory:");
-  migrate(probe);
-  const latest = Number(probe.prepare("PRAGMA user_version").get()?.user_version);
-  probe.close();
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  migrate(db, latest - 1);
+  migrate(db, BEFORE_REQUIREMENTS);
   db.exec(`
     INSERT INTO org (org_id) VALUES ('org');
     INSERT INTO user (org_id, id, issuer, subject, email, role) VALUES ('org', 'owner', 'iss', 'sub', 'o@example.test', 'member');
@@ -763,4 +757,40 @@ test("upgrading gives a flagged chat whose only result has an empty source the u
     ["mcp_source:north"],
     "control: a complete result still records its source",
   );
+});
+
+test("upgrading adds the grant lookup indexes without touching existing grants", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  migrate(db, BEFORE_GRANT_INDEXES);
+  db.exec(`
+    INSERT INTO org (org_id) VALUES ('org');
+    INSERT INTO user (org_id, id, issuer, subject, email, role) VALUES ('org', 'owner', 'iss', 'sub', 'o@example.test', 'member');
+    INSERT INTO workspace (org_id, id, name, owner_id) VALUES ('org', 'ws', 'Taller', 'owner');
+    INSERT INTO bundle (org_id, id, manifest, local_owner) VALUES ('org', 'bundle', '{}', 0);
+    INSERT INTO app (org_id, id, name, workspace_id, bundle_id, runtime) VALUES ('org', 'app', 'App', 'ws', 'bundle', 'container');
+    INSERT INTO resource (org_id, id, workspace_id, type) VALUES ('org', 'res', 'ws', 'kv');
+    INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, revoked_at, approval) VALUES
+      ('org', 'live', 'app', 'res', 'NOTES', '["get"]', NULL, 'auto'),
+      ('org', 'old', 'app', 'res', 'NOTES', '["get","put"]', '2026-11-28', 'auto');
+  `);
+  const indexes = () =>
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'capability_grant' ORDER BY name")
+      .all()
+      .map(({ name }) => name as string);
+  assert.ok(!indexes().includes("capability_grant_by_app"), "control: the old database has no such index");
+  migrate(db);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get()?.user_version), BEFORE_GRANT_INDEXES + 1);
+  assert.ok(indexes().includes("capability_grant_by_app"));
+  assert.ok(indexes().includes("capability_grant_by_resource"));
+  assert.equal(Number(db.prepare("SELECT count(*) AS n FROM capability_grant").get()?.n), 2);
+  const plan = (column: string) =>
+    db
+      .prepare(`EXPLAIN QUERY PLAN SELECT methods FROM capability_grant WHERE org_id = ? AND ${column} = ?`)
+      .all("org", "x")
+      .map(({ detail }) => detail as string)
+      .join(" ");
+  assert.match(plan("app_id"), /capability_grant_by_app \(org_id=\? AND app_id=\?\)/);
+  assert.match(plan("resource_id"), /capability_grant_by_resource \(org_id=\? AND resource_id=\?\)/);
 });
