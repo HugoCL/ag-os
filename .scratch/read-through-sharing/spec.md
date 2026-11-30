@@ -22,7 +22,7 @@ Every PR is checked through a user flow. The operator reviews the screenshot or 
 
 ## How the check works
 
-A **data requirement** is one row in a ledger. It says that a chat, an App, or a resource holds content derived from a source. The set only grows. The **effective requirements** of an App are its own plus those of every resource it holds a live grant to with at least one read method. [ADR 0017](../../docs/adr/0017-share-sourced-work-with-readers-of-its-sources.md) defines the row, the kinds, and the check.
+A **data requirement** is one row in a ledger. It says that a chat, an App, or a resource holds content derived from a source. The set only grows. The **effective requirements** of an App are its own plus those of every resource it holds or held a grant to with at least one read method, revoked grants included. [ADR 0017](../../docs/adr/0017-share-sourced-work-with-readers-of-its-sources.md) defines the row, the kinds, and the check.
 
 | Where it opens | Where the check runs | When |
 |---|---|---|
