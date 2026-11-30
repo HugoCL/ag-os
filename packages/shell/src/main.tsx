@@ -3,6 +3,7 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
@@ -56,6 +57,8 @@ function appRoute() {
   const path = window.location.pathname;
   return path === "/shell/apps" ? "list" : (path.match(/^\/shell\/apps\/([A-Za-z0-9-]+)$/)?.[1] ?? null);
 }
+
+const isAgentsRoute = () => window.location.pathname === "/shell/agents";
 
 function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states: Record<string, TurnState> } {
   const messages: ShellMessage[] = [];
@@ -550,6 +553,7 @@ function Shell() {
   const [apps, setApps] = useState<AppSummary[]>();
   const [appsError, setAppsError] = useState(false);
   const [activeApp, setActiveApp] = useState(appRoute);
+  const [agentsView, setAgentsView] = useState(isAgentsRoute);
   const [appBrief, setAppBrief] = useState(() => window.location.search === "?createApp=1");
   const [appDraftEnabled, setAppDraftEnabled] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
@@ -613,6 +617,7 @@ function Shell() {
       setActiveChatId(id);
       setThreadKey(id ?? `new-${Date.now()}`);
       setActiveApp(appRoute());
+      setAgentsView(isAgentsRoute());
       setAppBrief(window.location.search === "?createApp=1");
     };
     window.addEventListener("popstate", onPopState);
@@ -624,6 +629,7 @@ function Shell() {
     if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
     setActiveApp(null);
+    setAgentsView(false);
     setAppBrief(creatingApp);
     setThreadKey(chatId ?? `new-${Date.now()}`);
     setRailOpen(false);
@@ -705,6 +711,9 @@ function Shell() {
             <button type="button" className="primary rail-new" onClick={() => navigateTo(null)}>
               Nuevo chat
             </button>
+            <a className="rail-agents" href="/shell/agents" aria-current={agentsView ? "page" : undefined}>
+              Agentes
+            </a>
             <nav className="rail-chats" aria-label="Chats">
               <p className="eyebrow">Chats</p>
               {chats.length === 0 ? (
@@ -766,7 +775,9 @@ function Shell() {
                 </button>
               </div>
             )}
-            {activeApp === "list" ? (
+            {agentsView ? (
+              <AgentList workspaceId={workspaceId} />
+            ) : activeApp === "list" ? (
               apps ? (
                 <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, true) : undefined} />
               ) : appsError ? (
