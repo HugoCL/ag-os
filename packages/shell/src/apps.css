@@ -1,0 +1,8 @@
+/* An app name can be one long word; it wraps inside the reading column instead of running past the panel. */
+.app-list a {
+  overflow-wrap: anywhere;
+}
+/* Focus rests here only while Reintentar is replaced by the list; the list itself is not a control. */
+.app-list-view:focus {
+  outline: none;
+}

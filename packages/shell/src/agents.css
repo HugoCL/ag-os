@@ -1,16 +1,3 @@
-.rail-agents {
-  display: block;
-  padding: 0.45rem 0.65rem;
-  border-radius: calc(var(--radius) * 0.75);
-  color: inherit;
-  font-weight: 650;
-  text-decoration: none;
-}
-.rail-agents:hover,
-.rail-agents[aria-current] {
-  background: var(--secondary);
-}
-
 .agents {
   margin-block: clamp(1rem, 6vh, 3rem) 1.5rem;
 }

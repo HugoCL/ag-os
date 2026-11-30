@@ -805,6 +805,295 @@
   outline-offset: 2px;
 }
 
+/* ---------- ShellFrame, Rail ---------- */
+/* The document scrolls, not the panel: the chat follows the stream on the page and the composer is sticky. */
+.ag-shell {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  min-height: 100dvh;
+  padding-inline-end: var(--space-2);
+  background: var(--background);
+  color: var(--foreground);
+}
+.ag-shell-bare {
+  grid-template-columns: minmax(0, 1fr);
+  padding-inline-start: var(--space-2);
+}
+.ag-shell-rail {
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  overflow-y: auto;
+}
+/* Every box property is set here, because the old theme still styles every main element. */
+.ag-shell-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: auto;
+  min-width: 0;
+  min-height: calc(100dvh - 2 * var(--space-2));
+  margin: var(--space-2) 0;
+  padding: 0;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--card);
+  color: var(--card-foreground);
+}
+/* Sticky, so the toggle and the actions stay in reach on a long chat. */
+.ag-shell-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 3.25rem;
+  padding: 0.625rem var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+.ag-shell-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font: 600 1.0625rem / 1.3 var(--font-heading);
+  letter-spacing: -0.015em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-shell-logo {
+  width: 1.5rem;
+  height: 1.5rem;
+  margin-inline-end: var(--space-2);
+  vertical-align: -0.375rem;
+}
+.ag-shell-toggle,
+.ag-shell-close {
+  display: none;
+}
+.ag-shell-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-5);
+  width: 100%;
+  max-width: 46rem;
+  min-height: 0;
+  margin: 0 auto;
+  padding: var(--space-5);
+}
+/* A chat with its app draft beside it needs more than the reading column; ticket 06 replaces this with Artifact. */
+@media (min-width: 901px) {
+  .ag-shell-body:has(.has-draft) {
+    max-width: 75rem;
+  }
+}
+.ag-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 14.5rem;
+  max-width: 100%;
+  padding: var(--space-4) var(--space-3);
+  background: var(--sidebar);
+  color: var(--sidebar-foreground);
+  font: 400 0.875rem / 1.45 var(--font-sans);
+}
+.ag-rail-workspace {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  margin-bottom: var(--space-3);
+  padding: 0.25rem 0.375rem;
+}
+/* The workspace list spans the workspace block, because the rail scrolls and would clip a wider one. */
+.ag-rail-workspace .ag-select {
+  position: static;
+}
+.ag-rail-workspace .ag-select-list {
+  right: 0;
+  min-width: 0;
+}
+.ag-rail-workspace .ag-select-option {
+  white-space: normal;
+}
+.ag-rail-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius);
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font: 600 0.875rem / 1 var(--font-heading);
+}
+.ag-rail-logo {
+  background: none;
+  object-fit: contain;
+}
+.ag-rail-workspace-name {
+  display: grid;
+  min-width: 0;
+}
+.ag-rail-workspace b {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-rail-new {
+  justify-content: space-between;
+  width: 100%;
+  padding: 0 0.625rem;
+  font-weight: 500;
+}
+.ag-rail-new-label {
+  flex: 1;
+  text-align: start;
+}
+.ag-rail-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin-top: var(--space-4);
+}
+.ag-rail-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 1.75rem;
+  margin: 0 0 var(--space-1) 0.375rem;
+}
+/* Padded and pulled back by the same amount, so the label stays in place and a current fill has room. */
+.ag-rail-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+  margin-inline-start: -0.375rem;
+  padding: 0.125rem 0.375rem;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  text-decoration: none;
+}
+.ag-rail-link:hover {
+  color: var(--foreground);
+}
+.ag-rail-link[aria-current] {
+  background: var(--sidebar-accent);
+  color: var(--sidebar-foreground);
+  font-weight: 600;
+}
+.ag-rail-section > .ag-hint {
+  padding: 0 0.375rem;
+}
+.ag-rail-views {
+  margin-top: var(--space-2);
+}
+.ag-rail-views ul,
+.ag-rail-section ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ag-rail-row {
+  display: block;
+  padding: 0.4375rem 0.625rem;
+  overflow: hidden;
+  border-radius: var(--radius);
+  color: inherit;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color 0.12s;
+}
+.ag-rail-row:hover,
+.ag-rail-row[aria-current] {
+  background: var(--sidebar-accent);
+}
+.ag-rail-row[aria-current] {
+  font-weight: 600;
+}
+.ag-rail-footer {
+  display: grid;
+  gap: 2px;
+  margin-top: auto;
+  padding-top: var(--space-4);
+}
+.ag-rail-footer > .ag-btn {
+  justify-content: flex-start;
+}
+.ag-shell-rail > .ag-rail {
+  min-height: 100%;
+}
+/* At narrow widths the panel takes the width and the rail opens over it from the toggle. */
+@media (max-width: 720px) {
+  .ag-shell,
+  .ag-shell-bare {
+    padding: 0;
+  }
+  .ag-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ag-shell-rail {
+    display: none;
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 30;
+    width: min(18rem, 85%);
+    height: auto;
+    overscroll-behavior: contain;
+    background: var(--sidebar);
+    box-shadow: var(--shadow-overlay);
+  }
+  .ag-shell-rail[data-open] {
+    display: block;
+  }
+  .ag-shell-close {
+    display: inline-flex;
+    position: absolute;
+    top: var(--space-3);
+    right: var(--space-2);
+    z-index: 1;
+  }
+  .ag-shell-rail .ag-rail-workspace {
+    padding-inline-end: 2.5rem;
+  }
+  .ag-shell-rail > .ag-rail {
+    width: 100%;
+  }
+  .ag-shell[data-rail-open] .ag-shell-panel::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    background: var(--overlay);
+  }
+  .ag-shell-panel {
+    min-height: 100dvh;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+  .ag-shell-toggle {
+    display: inline-flex;
+    margin-inline-start: calc(-1 * var(--space-2));
+  }
+  .ag-shell-bar {
+    padding-inline: var(--space-4);
+  }
+  .ag-shell-body {
+    padding: var(--space-4);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ag-spin,
   .ag-skeleton,

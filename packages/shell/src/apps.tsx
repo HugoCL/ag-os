@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { UiSurface } from "./ui-surface";
+import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
 export type AppDraft = {
@@ -108,23 +109,52 @@ export function AppDraftPanel({
   );
 }
 
-export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() => void) | undefined }) {
+/** The app list. `failed` says the last load failed; a list loaded earlier stays on screen beside the error. */
+export function AppList({
+  apps,
+  failed,
+  onRetry,
+  onCreate,
+}: {
+  apps: AppSummary[] | undefined;
+  failed: boolean;
+  onRetry: () => void;
+  onCreate: (() => void) | undefined;
+}) {
+  const section = useRef<HTMLElement>(null);
   return (
-    <section className="empty" aria-labelledby="apps-heading">
-      <h1 id="apps-heading">Apps</h1>
-      {apps.length === 0 ? (
-        <p className="muted">Aún no tienes apps.</p>
+    <section ref={section} className="empty app-list-view" aria-label="Apps" tabIndex={-1}>
+      {failed ? (
+        <>
+          <p role="alert">No se pudieron cargar las apps.</p>
+          <button
+            type="button"
+            onClick={() => {
+              // Reintentar goes away while the list loads; focus waits on the list's section.
+              section.current?.focus();
+              onRetry();
+            }}
+          >
+            Reintentar
+          </button>
+        </>
       ) : (
-        <ul>
-          {apps.map((app) => (
-            <li key={app.id}>
-              <a href={`/shell/apps/${app.id}`}>{app.name}</a>
-              {app.private && <span className="muted"> · Privada</span>}
-            </li>
-          ))}
-        </ul>
+        !apps && <p role="status">Cargando apps…</p>
       )}
-      {onCreate && (
+      {apps &&
+        (apps.length === 0 ? (
+          <p className="muted">Aún no tienes apps.</p>
+        ) : (
+          <ul className="app-list">
+            {apps.map((app) => (
+              <li key={app.id}>
+                <a href={`/shell/apps/${app.id}`}>{app.name}</a>
+                {app.private && <span className="muted"> · Privada</span>}
+              </li>
+            ))}
+          </ul>
+        ))}
+      {apps && onCreate && (
         <button type="button" className="primary" onClick={onCreate}>
           Crear app
         </button>

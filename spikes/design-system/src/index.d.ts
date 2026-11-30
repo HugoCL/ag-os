@@ -435,8 +435,18 @@ export declare function AppCard(props: AppCardProps): React.ReactElement;
 type RailItem = { id: string; title: string; href?: string };
 export interface RailProps {
   workspace?: string;
+  /** Shell: replaces the workspace's name, for a person in more than one. */
+  workspacePicker?: React.ReactNode;
+  /** Shell: the preset's logo, in place of the workspace's initial. */
+  logo?: string;
+  /** Shell: leave undefined until the list loads; an empty array says "Aún no tienes …". */
   chats?: RailItem[];
   apps?: RailItem[];
+  /** Shell: the app list. The Apps heading links to it. */
+  appsHref?: string;
+  appsCurrent?: boolean;
+  /** Shell: adds a Crear app button beside the Apps heading. */
+  onCreateApp?: () => void;
   /** Id of the chat or app on screen. */
   current?: string;
   onNew?: () => void;
@@ -457,6 +467,9 @@ export interface ShellFrameProps {
   meta?: React.ReactNode;
   /** Buttons at the end of the bar. */
   actions?: React.ReactNode;
+  /** Shell: whether the rail is open at 720px and below. */
+  railOpen?: boolean;
+  onRailOpenChange?: (open: boolean) => void;
   className?: string;
   children?: React.ReactNode;
 }
