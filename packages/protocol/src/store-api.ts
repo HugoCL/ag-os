@@ -40,6 +40,7 @@ export type AuditKind =
   | "grant.create"
   | "grant.revoke"
   | "action.transition"
+  | "action.refused"
   | "process.start"
   | "process.stop"
   | "capability.effect.start"

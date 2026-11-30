@@ -8,6 +8,7 @@ import {
   chatIsSourced,
   effectiveRequirements,
   type Requirement,
+  requirementGraph,
   requirementsOf,
   unverifiable,
 } from "./data-requirements.ts";
@@ -151,6 +152,7 @@ export class AppDrafts {
   }
 
   apps(user: Identity) {
+    const graph = requirementGraph(this.#db, user.orgId);
     return this.#db
       .prepare(
         `SELECT a.id, a.name FROM app a
@@ -162,7 +164,7 @@ export class AppDrafts {
       .map(({ id, name }) => ({
         id: id as AppId,
         name: name as string,
-        ...(effectiveRequirements(this.#db, user.orgId, id as string).length ? { private: true } : {}),
+        ...(graph.effective(id as string).length ? { private: true } : {}),
       }));
   }
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Identity } from "@ag-os/protocol";
 import { enabled, granted, key, type PolicySnapshot } from "./chat-sources.ts";
@@ -36,6 +37,14 @@ export const unverifiable = (): Requirement => ({
 
 export type Recipient = { user: Pick<Identity, "orgId" | "id">; workspaceIds: readonly string[] };
 
+/** Every refusal that follows a failed check says this and nothing more, so it never names a source. */
+export const SOURCES_DENIED = "No tienes acceso a las fuentes de este contenido.";
+
+export function recipientOf(db: DatabaseSync, user: Pick<Identity, "orgId" | "id">): Recipient {
+  const owned = db.prepare("SELECT id FROM workspace WHERE org_id = ? AND owner_id = ?").all(user.orgId, user.id);
+  return { user, workspaceIds: owned.map((row) => row.id as string) };
+}
+
 type Verifier = (recipient: Recipient, requirement: Requirement, snapshot: PolicySnapshot) => boolean;
 
 const verifiers: Readonly<Record<string, Verifier>> = {
@@ -72,6 +81,10 @@ const COLUMNS = "kind, source_id AS sourceId, source_key AS sourceKey, credentia
 
 const identity = (requirement: Requirement) =>
   JSON.stringify([requirement.kind, requirement.sourceId, requirement.sourceKey, requirement.credentialRef]);
+
+/** The opaque reference an audit event carries in place of a source: the sha256 of the requirement's identity. */
+export const requirementRef = (requirement: Requirement) =>
+  createHash("sha256").update(identity(requirement)).digest("hex");
 
 /** Runs inside the caller's transaction, so a requirement commits with the read, App, or seed that caused it. */
 export function recordRequirements(
@@ -115,55 +128,87 @@ function access(type: string, methods: readonly string[]): Access {
   };
 }
 
-type Edge = { subject: Subject; access: Access };
+export type RequirementGraph = {
+  /** An App's own requirements, those of every resource it holds or held a read grant to, and so on back through the Apps that write them. */
+  effective(appId: string): readonly Requirement[];
+  /** A resource's own requirements plus the effective requirements of every App that holds or held a write grant to it. */
+  resource(resourceId: string): readonly Requirement[];
+};
+
+const node = (kind: Subject["kind"], id: string) => `${kind}:${id}`;
+
+function append<T>(map: Map<string, T[]>, key: string, value: T) {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
 
 /**
- * An App reaches the resources it holds or held a grant to. A resource reaches the Apps that hold or held one. Revoked grants count.
- * A per-App resource reaches no App, because each App holds its own copy of the data. An App still reaches the resource's own rows.
+ * The org's grants and requirement rows, read once and walked in memory. It is a snapshot: build a new one to see later writes.
+ * An App reaches the resources it holds or held a read grant to. A resource reaches the Apps that hold or held a write grant to it.
+ * Revoked grants count. A per-App resource reaches no App, because each App holds its own copy of the data, but an App still reaches its rows.
+ * Data that an App copied into a resource carries the App's requirements, so a reader of the resource inherits them.
  */
-function grantEdges(db: DatabaseSync, orgId: string, from: Subject): Edge[] {
-  const byApp = from.kind === "app";
+export function requirementGraph(db: DatabaseSync, orgId: string): RequirementGraph {
+  const own = new Map<string, Requirement[]>();
   const rows = db
+    .prepare(
+      `SELECT subject_kind AS subjectKind, subject_id AS subjectId, ${COLUMNS} FROM data_requirement
+       WHERE org_id = ? AND subject_kind IN ('app', 'resource') ORDER BY recorded_at, rowid`,
+    )
+    .all(orgId);
+  for (const { subjectKind, subjectId, ...requirement } of rows) {
+    const subject = node(subjectKind as Subject["kind"], subjectId as string);
+    append(own, subject, requirement as Requirement);
+  }
+
+  const edges = new Map<string, string[]>();
+  const grants = db
     .prepare(
       `SELECT g.app_id AS appId, g.resource_id AS resourceId, g.methods, r.type FROM capability_grant g
        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
-       WHERE g.org_id = ? AND ${byApp ? "g.app_id" : "g.resource_id"} = ?`,
+       WHERE g.org_id = ? ORDER BY g.rowid`,
     )
-    .all(orgId, from.id);
-  return rows
-    .filter((row) => byApp || !resourceType(row.type as string)?.perApp)
-    .map((row) => ({
-      subject: byApp ? { kind: "resource", id: row.resourceId as string } : { kind: "app", id: row.appId as string },
-      access: access(row.type as string, JSON.parse(row.methods as string) as string[]),
-    }));
-}
-
-/**
- * Own rows first, then everything reachable by reading from a resource and by writing into one.
- * Data that an App copied into a resource carries the App's requirements, so a reader of the resource inherits them.
- */
-function reachable(db: DatabaseSync, orgId: string, start: Subject): Requirement[] {
-  const unique = new Map<string, Requirement>();
-  const visited = new Set<string>();
-  const queue = [start];
-  for (let subject = queue.shift(); subject; subject = queue.shift()) {
-    const visit = JSON.stringify([subject.kind, subject.id]);
-    if (visited.has(visit)) continue;
-    visited.add(visit);
-    for (const requirement of requirementsOf(db, orgId, subject)) {
-      if (!unique.has(identity(requirement))) unique.set(identity(requirement), requirement);
-    }
-    for (const edge of grantEdges(db, orgId, subject)) {
-      if (edge.access[subject.kind === "app" ? "read" : "write"]) queue.push(edge.subject);
-    }
+    .all(orgId);
+  for (const grant of grants) {
+    const { read, write } = access(grant.type as string, JSON.parse(grant.methods as string) as string[]);
+    const app = node("app", grant.appId as string);
+    const resource = node("resource", grant.resourceId as string);
+    if (read) append(edges, app, resource);
+    if (write && !resourceType(grant.type as string)?.perApp) append(edges, resource, app);
   }
-  return [...unique.values()];
+
+  const memo = new Map<string, readonly Requirement[]>();
+  const reachable = (start: string): readonly Requirement[] => {
+    const known = memo.get(start);
+    if (known) return known;
+    const unique = new Map<string, Requirement>();
+    const visited = new Set([start]);
+    const queue = [start];
+    for (const subject of queue) {
+      for (const requirement of own.get(subject) ?? []) {
+        if (!unique.has(identity(requirement))) unique.set(identity(requirement), requirement);
+      }
+      for (const next of edges.get(subject) ?? []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    const found = [...unique.values()];
+    memo.set(start, found);
+    return found;
+  };
+
+  return {
+    effective: (appId) => reachable(node("app", appId)),
+    resource: (resourceId) => reachable(node("resource", resourceId)),
+  };
 }
 
-/** An App's own requirements, those of every resource it holds or held a read grant to, and so on back through the Apps that write them. */
 export const effectiveRequirements = (db: DatabaseSync, orgId: string, appId: string) =>
-  reachable(db, orgId, { kind: "app", id: appId });
+  requirementGraph(db, orgId).effective(appId);
 
-/** A resource's own requirements plus the effective requirements of every App that holds or held a write grant to it. */
 export const resourceRequirements = (db: DatabaseSync, orgId: string, resourceId: string) =>
-  reachable(db, orgId, { kind: "resource", id: resourceId });
+  requirementGraph(db, orgId).resource(resourceId);
