@@ -534,6 +534,10 @@ const migrations = [
     CREATE INDEX capability_grant_by_app ON capability_grant (org_id, app_id);
     CREATE INDEX capability_grant_by_resource ON capability_grant (org_id, resource_id);
   `,
+  `
+    ALTER TABLE recipient_grant ADD COLUMN requirements TEXT NOT NULL DEFAULT '[]'
+      CHECK (json_valid(requirements) AND json_type(requirements) = 'array');
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

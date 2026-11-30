@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { modelConfig } from "@ag-os/agent";
@@ -17,6 +19,7 @@ import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { AppDrafts } from "./app-drafts.ts";
+import { key, sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
@@ -68,13 +71,63 @@ const driver: RuntimeDriver = {
   async shutdown() {},
 };
 
+const inventory = {
+  id: "inventory",
+  label: "Inventario",
+  endpoint: "https://inventory.example/mcp",
+  method: "lookup",
+  credentialEnv: "AGOS_MCP_CREDENTIAL_TEST",
+};
+
+async function inventoryMcp(t: TestContext, dir: string) {
+  const { makeCerts }: { makeCerts(dir: string, hosts: string[]): Buffer } = await import(
+    new URL("./tls-proxy.mjs", import.meta.url).href
+  );
+  const ca = makeCerts(dir, ["localhost"]);
+  const certificates = getCACertificates("default");
+  setDefaultCACertificates([...certificates, ca]);
+  t.after(() => setDefaultCACertificates(certificates));
+  const server = createHttpsServer(
+    { key: readFileSync(join(dir, "site-key.pem")), cert: readFileSync(join(dir, "site.pem")) },
+    async (request, response) => {
+      if (request.method !== "POST" || request.url !== "/mcp") return response.writeHead(404).end();
+      if (request.headers.authorization !== "Bearer fixture-token") return response.writeHead(401).end();
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+      if (method === "notifications/initialized") return response.writeHead(202).end();
+      const send = (result: object) =>
+        response
+          .writeHead(200, { "Content-Type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") {
+        return send({
+          protocolVersion: "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "fixture", version: "1" },
+        });
+      }
+      if (method === "tools/call" && params?.name === inventory.method) {
+        return send({ content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }] });
+      }
+      return response.writeHead(400).end();
+    },
+  );
+  await new Promise<void>((resolve) => server.listen(0, "localhost", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
+  return {
+    endpoint: `https://localhost:${(server.address() as AddressInfo).port}/mcp`,
+    caFile: join(dir, "ca.pem"),
+  };
+}
+
 function markSourced(db: DatabaseSync, chatId: string) {
   db.prepare(
     `INSERT INTO data_requirement
        (org_id, subject_kind, subject_id, kind, source_id, source_key, credential_ref, label, recorded_at)
-     SELECT org_id, 'chat', id, 'mcp_source', 'inventory', 'fixture', 'AGOS_MCP_CREDENTIAL_TEST', 'Inventario', 0
+     SELECT org_id, 'chat', id, 'mcp_source', 'inventory', ?, 'AGOS_MCP_CREDENTIAL_TEST', 'Inventario', 0
      FROM chat WHERE id = ?`,
-  ).run(chatId);
+  ).run(key({ ...inventory, grants: [] }), chatId);
 }
 
 async function kernel(
@@ -84,6 +137,7 @@ async function kernel(
   publicOrigin?: string,
   modelEndpoint?: string,
   shellAssets?: URL,
+  mcp?: { policyFile: string; caFile: string },
 ) {
   const dir = mkdtempSync(join(homedir(), ".agos-oidc-test-"));
   const probe = createServer().listen(0, "127.0.0.1");
@@ -114,6 +168,13 @@ async function kernel(
           AGOS_MODEL_TOOLS: "display-ui,app-draft",
         }
       : {}),
+    ...(mcp
+      ? {
+          AGOS_MCP_POLICY_FILE: mcp.policyFile,
+          AGOS_MCP_CREDENTIAL_TEST: "fixture-token",
+          NODE_EXTRA_CA_CERTS: mcp.caFile,
+        }
+      : {}),
   };
   let close: (() => Promise<void>) | undefined;
   const sockets: WebSocket[] = [];
@@ -134,6 +195,7 @@ async function kernel(
         model: endpoint ? modelConfig({ ...env, AGOS_MODEL_ENDPOINT: endpoint }) : undefined,
         allowExternalSourceModel,
         shellAssets,
+        sources: sourcePolicy(env),
         storeOptions: { bounds: policyBounds(env) },
         drivers: { container: () => driver },
       })
@@ -310,8 +372,112 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
       { kind: "chat_share.revoke", id, detail: null },
     ],
   );
-  assert.equal((await get(`${sourced}/share`, owner)).status, 409);
-  assert.equal((await issue(`${sourced}/share`, beforeSource.version)).status, 409);
+  const afterSource = (await preview(`${sourced}/share`)) as typeof beforeSource & { sources: string[] };
+  assert.deepEqual(afterSource.sources, ["Inventario"]);
+  assert.equal((await issue(`${sourced}/share`, beforeSource.version)).status, 409, "a new source changes the preview");
+  const unconfigured = await issue(`${sourced}/share`, afterSource.version);
+  assert.equal(unconfigured.status, 403, "with no source policy no recipient can read the source");
+  assert.deepEqual(await unconfigured.json(), { error: "Esta persona no puede leer todas las fuentes de este chat" });
+});
+
+test("a sourced chat share opens only while the recipient can read every source the chat read", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const policyDir = mkdtempSync(join(homedir(), ".agos-share-policy-"));
+  t.after(() => rmSync(policyDir, { recursive: true, force: true }));
+  const policyFile = join(policyDir, "sources.json");
+  const { endpoint, caFile } = await inventoryMcp(t, policyDir);
+  writeFileSync(policyFile, "[]");
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint, undefined, { policyFile, caFile });
+  const owner = await app.signIn("sourced-owner@example.test");
+  const reader = await app.signIn("sourced-reader@example.test");
+  const stranger = await app.signIn("sourced-stranger@example.test");
+  const call = (path: string, cookie: string, body?: object) =>
+    app.request(`/shell/api/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const chatOf = async (cookie: string) => {
+    const response = await call("chats", cookie, { title: "Cajas del norte" });
+    assert.equal(response.status, 201);
+    return ((await response.json()) as { chat: { id: string; workspaceId: string } }).chat;
+  };
+  const chat = await chatOf(owner);
+  const readerWorkspace = (await chatOf(reader)).workspaceId;
+  await chatOf(stranger);
+  const ownerUser = await (await app.rpc({ cookie: owner })).whoAmI();
+  const readerUser = await (await app.rpc({ cookie: reader })).whoAmI();
+  const ownerGrant = { orgId: ownerUser.orgId, workspaceId: chat.workspaceId, userId: ownerUser.id };
+  const readerGrant = { orgId: readerUser.orgId, workspaceId: readerWorkspace, userId: readerUser.id };
+  const grantReader = (granted: boolean) => {
+    const grants = granted ? [ownerGrant, readerGrant] : [ownerGrant];
+    writeFileSync(policyFile, JSON.stringify([{ ...inventory, endpoint, grants }]));
+  };
+  grantReader(true);
+
+  const prompt = "¿Cuántas cajas?";
+  const reply = "Hay 43 cajas en total: 18 en el norte y 25 en el sur.";
+  const turn = await call(`chats/${chat.id}/messages`, owner, {
+    requestId: "sourced",
+    prompt,
+    sourceIds: [inventory.id],
+  });
+  assert.equal(turn.status, 200);
+  assert.ok((await turn.text()).includes(reply));
+
+  const preview = await call(`chats/${chat.id}/share`, owner);
+  assert.equal(preview.status, 200);
+  const body = (await preview.json()) as { version: string; sources: string[] };
+  assert.deepEqual(Object.keys(body).sort(), ["snapshot", "sources", "version"]);
+  assert.deepEqual(body.sources, ["Inventario"]);
+  assert.doesNotMatch(JSON.stringify(body), /inventory|AGOS_MCP/);
+
+  const refused = await call(`chats/${chat.id}/share`, owner, {
+    email: "sourced-stranger@example.test",
+    version: body.version,
+  });
+  assert.equal(refused.status, 403);
+  assert.deepEqual(await refused.json(), { error: "Esta persona no puede leer todas las fuentes de este chat" });
+  const issued = await call(`chats/${chat.id}/share`, owner, {
+    email: "sourced-reader@example.test",
+    version: body.version,
+  });
+  assert.equal(issued.status, 201);
+  const { id } = (await issued.json()) as { id: string };
+  const opened = await call(`shared-chats/${id}`, reader);
+  assert.equal(opened.status, 200, "control: an entitled recipient reads the snapshot");
+  assert.deepEqual(await opened.json(), {
+    title: "Cajas del norte",
+    messages: [
+      { role: "user", text: prompt },
+      { role: "assistant", text: reply },
+    ],
+  });
+
+  grantReader(false);
+  const lapsed = await call(`shared-chats/${id}`, reader);
+  assert.equal(lapsed.status, 403);
+  assert.equal(lapsed.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await lapsed.json(), { error: "No tienes acceso a las fuentes de este contenido" });
+  for (const cookie of [reader, stranger]) {
+    assert.deepEqual(await (await call("share-grants", cookie)).json(), { grants: [] });
+  }
+  assert.equal((await call(`shared-chats/${id}`, stranger)).status, 404);
+  assert.equal((await call(`chats/${chat.id}/share`, owner)).status, 200, "the owner is never checked");
+  grantReader(true);
+  assert.equal((await call(`shared-chats/${id}`, reader)).status, 200, "nothing is cached across requests");
+
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  const audit = db
+    .prepare("SELECT kind, detail FROM audit_event WHERE kind = 'chat_share.refused' ORDER BY sequence")
+    .all()
+    .map(({ kind, detail }) => ({ kind, detail: JSON.parse(detail as string) }));
+  assert.equal(audit.length, 2);
+  for (const { detail } of audit) assert.match(detail.requirement, /^[0-9a-f]{64}$/u);
+  assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM audit_event").all()), /inventory|Inventario|AGOS_MCP/u);
 });
 
 test("a Blueprint installs an empty independent app for an actively granted recipient", async (t) => {

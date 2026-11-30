@@ -15,7 +15,7 @@ Cloudflare OS has this rule for shared apps. The decisions are in [ADR 0017](../
 | [05](issues/05-use-a-shared-app-at-its-published-address.md) | Use a shared app at its published address, at the `reader` level | 04 | `app-gateway.ts`, `app-access.ts` |
 | [06](issues/06-let-a-teammate-operate-a-shared-app.md) | Let a teammate operate a shared app, at the `user` level on both surfaces | 05 | `app-access.ts`, `recipient-grants.ts`, `store.ts`, `server.ts`, `kernel.ts`, `app-gateway.ts`, `shell-http.ts`, `apps.tsx` |
 
-Start 01 from `main`. Both ADRs are accepted. After 01, start 02 and 03. Start 04 after 01 and 02, without waiting for 03. Start 05 after 04, and 06 after 05. Branch from updated `main` at each step. 03 and 04 both touch `recipient-grants.ts` and register a migration on `recipient_grant`, so the second to land may need a clean rebase. Each of the two carries upgrade tests for both landing orders.
+Start 01 from `main`. Both ADRs are accepted. After 01, start 02 and 03. Start 04 after 01 and 02, without waiting for 03. Start 05 after 04, and 06 after 05. Branch from updated `main` at each step. 03 and 04 both touch `recipient-grants.ts` and register a migration on `recipient_grant`, so the second to land may need a clean rebase. The second to land owns the upgrade tests for both landing orders, through the real `migrate`, with a snapshot that holds a non-empty requirement set and an installed Blueprint whose foreign key stays valid. 03 landed first in implementation order, so 04 carries them.
 
 ADR 0018 is ordered after the ledger and the snapshot work on purpose. 06 is built last because the `user` level is the one that lets a teammate write. Drop 06 and the other tickets stand, with the `reader` level only.
 
