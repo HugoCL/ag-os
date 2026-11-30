@@ -238,6 +238,14 @@ export class ChatStore {
     return typeof row?.profile === "string" ? pinnedProfileSchema.parse(JSON.parse(row.profile)) : undefined;
   }
 
+  pinsProfile(org: OrgId, profileId: string) {
+    return (
+      this.#db
+        .prepare("SELECT 1 FROM chat WHERE org_id = ? AND json_extract(agent_profile, '$.id') = ? LIMIT 1")
+        .get(org, profileId) !== undefined
+    );
+  }
+
   canReadSource(user: Identity, chatId: string, turnId: string, sourceId: string) {
     const turn = this.#db
       .prepare(

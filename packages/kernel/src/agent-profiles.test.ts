@@ -243,6 +243,46 @@ test("turning a profile off blocks new turns in its chats and keeps their histor
   assert.equal(store.chats.beginTurn(owner, chat.id, "r2", "Sigue", [], true, off).status, "started");
 });
 
+test("an admin turns off and back on a removed profile that a chat in the org still pins", (t) => {
+  const { path, store, org, user } = fixture(t);
+  const owner = user("owner");
+  const other = store.createOrg();
+  const chat = store.chats.createChat(owner, { agentProfile: inventario });
+  assert.ok(chat);
+  const first = store.chats.beginTurn(owner, chat.id, "r1", "Hola", [], true, (id) => store.isAgentProfileOff(org, id));
+  assert.ok(first.status === "started");
+  store.chats.finishTurn(org, chat.id, first.turn.id, "completed", "Quedan 18.");
+
+  const removed = reopen(t, path, agentProfiles({}));
+  const off = (id: string) => removed.isAgentProfileOff(org, id);
+  assert.deepEqual(removed.setAgentProfile(org, "inventario", false), { id: "inventario", enabled: false });
+  assert.deepEqual(removed.chats.beginTurn(owner, chat.id, "r2", "Sigue", [], true, off), {
+    status: "agent_disabled",
+  });
+  assert.deepEqual(
+    removed.chats.getChat(owner, chat.id)?.turns.map(({ assistantMessage }) => assistantMessage),
+    ["Quedan 18."],
+  );
+  assert.deepEqual(removed.setAgentProfile(org, "inventario", true), { id: "inventario", enabled: true });
+  assert.equal(removed.chats.beginTurn(owner, chat.id, "r2", "Sigue", [], true, off).status, "started");
+  assert.equal(
+    removed.agentProfiles(org).some(({ id }) => id === "inventario"),
+    false,
+    "still unavailable for new chats",
+  );
+  assert.deepEqual(
+    removed.listAudit(org, { kind: "admin.agent_profile" }).map(({ detail }) => detail),
+    [
+      { id: "inventario", enabled: false },
+      { id: "inventario", enabled: true },
+    ],
+  );
+  assert.throws(() => removed.setAgentProfile(other, "inventario", false), /Agente o estado no válido/, "other org");
+  assert.throws(() => removed.setAgentProfile(org, "desconocido", false), /Agente o estado no válido/, "unpinned");
+  assert.throws(() => removed.setAgentProfile(org, "asistente", false), /no se puede desactivar/);
+  assert.deepEqual(removed.listAudit(other, { kind: "admin.agent_profile" }), []);
+});
+
 test("the chat agent preselects at most two hints that the person holds in the chat's workspace", (t) => {
   const { dir, store, org, user } = fixture(t);
   const owner = user("owner");
