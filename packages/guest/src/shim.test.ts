@@ -86,6 +86,13 @@ export default class App {
     setTimeout(() => { void this.env.NOTES.put("k", "v"); }, 20);
     return "returned";
   }
+  get viaGetter() {
+    const call = this.env.NOTES.get("getter");
+    return async () => call;
+  }
+  viaThenable() {
+    return { then: (resolve, reject) => this.env.NOTES.get("thenable").then(resolve, reject) };
+  }
   async ping() { return "pong"; }
 }
 `;
@@ -158,4 +165,24 @@ test("a late call that the App drops does not take the App down", async (t) => {
     { status: "done", value: "pong" },
     "control: the process is alive and answers",
   );
+});
+
+test("a getter that makes a capability call runs inside the invocation", async (t) => {
+  const guest = await shim(t, APP);
+  const id = guest.invoke("inv-getter", "viaGetter");
+  const call = await guest.next("call", () => true);
+  assert.equal(call.invocation, "inv-getter");
+  assert.equal(call.args[0], "getter");
+  guest.answer(call, "g");
+  assert.deepEqual(await guest.outcome(id), { status: "done", value: "g" });
+});
+
+test("a thenable that makes a capability call runs inside the invocation", async (t) => {
+  const guest = await shim(t, APP);
+  const id = guest.invoke("inv-thenable", "viaThenable");
+  const call = await guest.next("call", () => true);
+  assert.equal(call.invocation, "inv-thenable");
+  assert.equal(call.args[0], "thenable");
+  guest.answer(call, "t");
+  assert.deepEqual(await guest.outcome(id), { status: "done", value: "t" });
 });

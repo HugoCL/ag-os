@@ -65,16 +65,17 @@ function callable(target: GuestApp, method: string): ((...args: JsonValue[]) => 
   return typeof value === "function" ? (value as (...args: JsonValue[]) => unknown) : undefined;
 }
 
+/** Looks the method up and awaits its result inside the invocation, so a getter or a `then` that calls out is attributed. */
+async function run(target: GuestApp | undefined, method: string, args: JsonValue[]): Promise<JsonValue> {
+  const call = target && callable(target, method);
+  if (!target || !call) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
+  return ((await call.apply(target, args)) ?? null) as JsonValue;
+}
+
 async function invoke(id: number, invocation: Invocation, method: string, args: JsonValue[]) {
-  const target = app;
-  const run = target && callable(target, method);
   let result: CallResult;
   try {
-    if (!target || !run) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
-    result = {
-      status: "done",
-      value: ((await invocations.run(invocation, () => run.apply(target, args))) ?? null) as JsonValue,
-    };
+    result = { status: "done", value: await invocations.run(invocation, () => run(app, method, args)) };
   } catch (error) {
     const code =
       typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "app_error";
