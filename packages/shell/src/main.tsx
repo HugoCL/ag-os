@@ -8,7 +8,7 @@ import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } fr
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
-import { isPlainClick } from "./plain-click.ts";
+import { isPlainClick } from "./ui/plain-click.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeSelection, themeStorageKey } from "./theme.ts";
