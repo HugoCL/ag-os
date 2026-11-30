@@ -154,7 +154,7 @@ export function requirementGraph(db: DatabaseSync, orgId: string): RequirementGr
   const rows = db
     .prepare(
       `SELECT subject_kind AS subjectKind, subject_id AS subjectId, ${COLUMNS} FROM data_requirement
-       WHERE org_id = ? ORDER BY recorded_at, rowid`,
+       WHERE org_id = ? AND subject_kind IN ('app', 'resource') ORDER BY recorded_at, rowid`,
     )
     .all(orgId);
   for (const { subjectKind, subjectId, ...requirement } of rows) {
