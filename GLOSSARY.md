@@ -34,6 +34,8 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Chat | A private conversation in a workspace. It contains ordered turns. |
 | Turn | A user's message and the attempt to produce a reply to it. |
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
+| Precise | The Shell's default look: ink on paper, one hue, a sans for people and a mono for system labels. A Theme preset carries its values. See ADR 0016. |
+| Signal | The one hue in a Theme preset. It marks the agent, selection, focus, links, and the first data series. A preset without it falls back to its primary colour. |
 | App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
 | AppDraft | An owner-scoped draft record in the kernel that holds a validated `AppSpec` and optional source provenance in state `previewed`, `cancelled`, or `confirmed`. Confirming it compiles the spec with a trusted template into a Bundle and creates one App. |
 | UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks rendered by the trusted `UiSurface` component. In chat the model produces it through `displayUi`. Draft previews and running checklist apps build it from the `AppSpec` and the checklist state. |
