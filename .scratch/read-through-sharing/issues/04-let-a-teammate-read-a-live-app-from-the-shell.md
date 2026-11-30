@@ -2,7 +2,7 @@
 
 **What to build:** An owner shares a running, unpublished App with a named teammate at the `reader` level. The teammate opens it in the Shell and sees its live state. The teammate cannot change it, and the kernel refuses a write whatever the App does. A sourced App opens only for a teammate who can read its sources.
 
-**Blocked by:** [01](./01-record-what-each-chat-and-app-was-built-from.md), [02](./02-hide-sourced-action-arguments-from-people-who-cannot-read-the-sources.md). [ADR 0018](../../../docs/adr/0018-let-a-teammate-use-a-live-app.md) is accepted.
+**Blocked by:** [01](./01-record-what-each-chat-and-app-was-built-from.md), [02](./02-hide-sourced-action-arguments-from-people-who-cannot-read-the-sources.md). [ADR 0018](../../../docs/adr/0018-let-a-teammate-use-a-live-app.md) is accepted. Also blocked by live-apps tickets 01 (invocation ids) and 02 (per-App writer gate, `read_only_caller`) from ADR 0020 on branch `t3/convex-backend-multiplayer-flows`.
 
 **Status:** open
 

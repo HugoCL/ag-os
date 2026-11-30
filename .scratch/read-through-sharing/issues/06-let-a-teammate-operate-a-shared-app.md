@@ -2,7 +2,7 @@
 
 **What to build:** An owner can give a teammate the `user` level on an App share, in the Shell and at the published address. The teammate can then invoke write operations. A write that needs approval waits for the owner, and the audit log names the teammate. This ticket can be dropped without touching 01 to 05.
 
-**Blocked by:** [05](./05-use-a-shared-app-at-its-published-address.md)
+**Blocked by:** [05](./05-use-a-shared-app-at-its-published-address.md). Also blocked by live-apps tickets 01 (invocation ids) and 02 (per-App writer gate, `read_only_caller`) from ADR 0020 on branch `t3/convex-backend-multiplayer-flows`.
 
 **Status:** open
 
