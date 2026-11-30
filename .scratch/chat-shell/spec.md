@@ -75,6 +75,8 @@ Use explicit grants to named users in the same org. The link is a locator, not a
 
 Keep MCP-sourced chats and derived apps private in this milestone. Check the restriction on the server even if the UI hides the button. Preview the exact content that will be shared. No public links, anonymous viewers, signed URLs that grant access by themselves, collaborative or live app state, copied private datasets, or cross-org sharing. A Blueprint never carries an App Gateway route, provider, identity link, or session. Revocation stops future reads or installs, not screenshots or already-installed copies.
 
+**Superseded in part.** [ADR 0017](../../docs/adr/0017-share-sourced-work-with-readers-of-its-sources.md) supersedes the sentence "Keep MCP-sourced chats and derived apps private in this milestone" and the phrase "recipient source ACL verification" in the out-of-scope list. [ADR 0018](../../docs/adr/0018-let-a-teammate-use-a-live-app.md) supersedes the phrase "collaborative or live app state" in the sharing exclusions. Both ADRs are proposed. The [read-through sharing feature](../read-through-sharing/spec.md) plans the work. The text above stays as written for this milestone.
+
 ## Verification and handoff
 
 Use `pnpm check` in every PR. For kernel or driver changes, include a unit or conformance test that fails without the change and a working control for refusals. A live proof uses the real browser, server, and runtime that the feature changes. Use fixtures for the issuer, model endpoint, and MCP sources. Screenshots or video should show success and a meaningful denial, not fixture credentials or user data.
