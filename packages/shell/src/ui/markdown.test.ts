@@ -2,43 +2,56 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { type CodeRenderer, maxTableCells, parseBlocks, parseInline, renderMarkdown, safeHref } from "./markdown.ts";
+import { loadUi } from "./load.testing.ts";
+import { maxTableCells, parseBlocks, parseInline, safeHref } from "./markdown.ts";
 
-// Mirrors CodeBlock: the language and the code reach the page only as text children.
-const code: CodeRenderer = ({ key, code, language }) =>
-  createElement(
-    "figure",
-    { key },
-    createElement("figcaption", null, language),
-    createElement("pre", null, createElement("code", null, code)),
-  );
+const { Response } = await loadUi<typeof import("./response.tsx")>("response.tsx");
 
-const html = (markdown: string) => renderToStaticMarkup(createElement("div", null, renderMarkdown(markdown, code)));
+const html = (markdown: string) => renderToStaticMarkup(createElement(Response, null, markdown));
 
-const allowed: Record<string, readonly string[]> = {
-  div: ["class"],
-  p: [],
-  h3: [],
-  h4: [],
-  h5: [],
-  h6: [],
-  ul: [],
-  ol: ["start"],
-  li: [],
-  blockquote: [],
-  table: ["class"],
-  thead: [],
-  tbody: [],
-  tr: [],
-  th: ["scope"],
-  td: [],
-  code: ["class"],
-  strong: [],
-  em: [],
-  a: ["href", "target", "rel"],
-  figure: [],
-  figcaption: [],
-  pre: [],
+const geometry = /^[\d .,a-zA-Z-]+$/u;
+
+/** Every element `Response` may write, and the values each attribute may take. */
+const allowed: Record<string, Record<string, RegExp>> = {
+  div: { class: /^ag-(response|table-scroll)$/u },
+  p: {},
+  h3: {},
+  h4: {},
+  h5: {},
+  h6: {},
+  ul: {},
+  ol: { start: /^\d+$/u },
+  li: {},
+  blockquote: {},
+  table: { class: /^ag-table$/u },
+  thead: {},
+  tbody: {},
+  tr: {},
+  th: { scope: /^col$/u },
+  td: {},
+  code: { class: /^ag-inline-code$/u },
+  strong: {},
+  em: {},
+  a: { href: /^https?:\/\/[^\s"'<>`]+$/u, target: /^_blank$/u, rel: /^noopener noreferrer$/u },
+  figure: { class: /^ag-code$/u },
+  figcaption: { class: /^ag-code-bar$/u },
+  span: { class: /^ag-code-name$/u },
+  button: { type: /^button$/u, class: /^ag-btn ag-btn-ghost ag-btn-sm$/u },
+  svg: {
+    class: /^ag-icon$/u,
+    width: /^16$/u,
+    height: /^16$/u,
+    viewBox: /^0 0 24 24$/u,
+    fill: /^none$/u,
+    stroke: /^currentColor$/u,
+    "stroke-width": /^1\.75$/u,
+    "stroke-linecap": /^round$/u,
+    "stroke-linejoin": /^round$/u,
+    "aria-hidden": /^true$/u,
+  },
+  rect: { width: geometry, height: geometry, x: geometry, y: geometry, rx: geometry, ry: geometry },
+  path: { d: geometry },
+  pre: { tabindex: /^0$/u },
 };
 
 /**
@@ -68,13 +81,9 @@ function assertOnlyMarkdown(markdown: string) {
   for (const { tag, attributes } of elements(markup)) {
     assert.ok(tag in allowed, `<${tag}> came from ${JSON.stringify(markdown)}`);
     for (const [name, value] of Object.entries(attributes)) {
-      assert.ok(allowed[tag]?.includes(name), `<${tag} ${name}> came from ${JSON.stringify(markdown)}`);
-      if (name === "href") assert.match(value, /^https?:\/\/[^\s"'<>`]+$/u, `href ${value}`);
-      if (name === "rel") assert.equal(value, "noopener noreferrer");
-      if (name === "target") assert.equal(value, "_blank");
-      if (name === "class") assert.match(value, /^ag-(table|table-scroll|inline-code)$/u);
-      if (name === "start") assert.match(value, /^\d+$/u);
-      if (name === "scope") assert.equal(value, "col");
+      const pattern = allowed[tag]?.[name];
+      assert.ok(pattern, `<${tag} ${name}> came from ${JSON.stringify(markdown)}`);
+      assert.match(value, pattern, `<${tag} ${name}="${value}"> came from ${JSON.stringify(markdown)}`);
     }
     if (tag === "a")
       assert.deepEqual(Object.keys(attributes).sort(), ["href", "rel", "target"], "every link is complete");
@@ -126,6 +135,56 @@ test("hostile model text never becomes an element or an attribute, and stays rea
         assert.ok(textOf(markup).includes(fragment), `${fragment} kept as text in ${JSON.stringify(markdown)}`);
       }
     }
+  }
+});
+
+test("a code block's label and body reach the page as text, never as markup or an attribute", () => {
+  const label = '"onmouseover="alert(1)<script>';
+  const body = '<script>alert(2)</script>\n<img src=x onerror="alert(3)">';
+  const markup = assertOnlyMarkdown(`\`\`\`${label}\n${body}\n\`\`\``);
+  const name = /<span class="ag-code-name">([^<]*)<\/span>/u.exec(markup)?.[1];
+  const code = /<pre tabindex="0"><code>([^<]*)<\/code><\/pre>/u.exec(markup)?.[1];
+  assert.equal(name && textOf(name), label, "the fence label is the code block's name, as text");
+  assert.equal(code && textOf(code), body, "the code body is one text node");
+  for (const { attributes } of elements(markup)) {
+    for (const value of Object.values(attributes)) assert.doesNotMatch(value, /alert|script|onerror/u);
+  }
+});
+
+const escaped = (text: string) =>
+  text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;");
+
+test("unsafe schemes and Markdown the Shell does not support come out exactly as written", () => {
+  for (const markdown of [
+    "[pulsa](javascript&#58;alert(1))",
+    "[pulsa](&#106;avascript:alert(1))",
+    "[pulsa](javascript&colon;alert(1))",
+    "[pulsa](&#x6A;&#x61;vascript:alert(1))",
+    "[pulsa](javascript%3Aalert(1))",
+    "[pulsa](%6Aavascript:alert(1))",
+    "[pulsa](https%3A%2F%2Fok.example)",
+    "[pulsa](//evil.example)",
+    "[pulsa](//evil.example/ruta?a=1)",
+    "[pulsa](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)",
+    "[pulsa](DATA:text/html,<b>hola</b>)",
+    "[pulsa](vbscript:msgbox)",
+    "[pulsa](VBScript:msgbox(1))",
+    "[pulsa][ref]",
+    "[pulsa][]",
+    "[ref]: https://ok.example",
+    "<https://ok.example>",
+    "<mailto:a@b.example>",
+    "https://ok.example",
+    "![plano](https://ok.example/plano.png)",
+    "![x](javascript:alert(1))",
+    "[![x](https://a.example/i.png)](https://b.example)",
+  ]) {
+    assert.equal(html(markdown), `<div class="ag-response"><p>${escaped(markdown)}</p></div>`, markdown);
   }
 });
 
@@ -186,7 +245,7 @@ test("renders paragraphs, headings, lists, quotes, tables, fenced code, inline c
   ]);
   assert.equal(
     html("## Plan\n\n1. Uno\n2. Dos"),
-    "<div><h4>Plan</h4><ol><li>Uno</li><li>Dos</li></ol></div>",
+    '<div class="ag-response"><h4>Plan</h4><ol><li>Uno</li><li>Dos</li></ol></div>',
     "a model's ## sits below the page's own headings",
   );
 });
