@@ -1,6 +1,6 @@
 # ag-os architecture
 
-This document explains the kernel design built in `.scratch/kernel-spine/`, which covers the kernel, its two runtime drivers, sign-in, and the audit log. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. The Shell, the Agent adapter, read-only MCP sources, app drafts, chat snapshot sharing, and the App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015.
+This document explains the kernel design built in `.scratch/kernel-spine/`, which covers the kernel, its two runtime drivers, sign-in, and the audit log. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. The Shell, the Agent adapter, read-only MCP sources, app drafts, chat snapshot sharing, and the App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. Sharing of sourced work and live app shares are specified in `.scratch/read-through-sharing/spec.md`, with ADRs 0017 and 0018. The Agent marketplace is specified in `.scratch/agent-marketplace/spec.md`, with ADR 0019.
 
 ## What the kernel protects
 
@@ -66,7 +66,7 @@ The kernel keeps one SQLite database for control data. Every table has an `org_i
 | `resource` | A thing that a grant points at. | Belongs to one workspace. Has a type, such as `kv` or `sqlite`, and a config. |
 | `grant` | Authority. An app, a binding name, a resource, a method list, and whether writes need approval. | The app and the resource are in the same workspace. Revoking sets `revoked_at`. A binding name is unique per app among live grants. |
 | `action` | A write that waits for approval or was decided. | One reducer owns the states and transitions below. |
-| `observation` | A record of what a process read. | Written with the audit event of the call. Sharing checks will read it later. |
+| `observation` | A record of what a process read. | Written with the audit event of the call. Guest reads only. Sharing checks read data requirements, not observations (ADR 0017). |
 | `audit_event` | The append-only log. | Each row stores the hash of the previous row. |
 
 Git history for app code comes later. Migrations for `.scratch/chat-shell/` add chat, draft, sharing, and App Gateway tables. A Blueprint stores a versioned app specification, not a Bundle ID.
@@ -269,4 +269,4 @@ Ticket 02 of the kernel spine settled all five with the prototype in `spikes/iso
 
 ## Not designed yet
 
-A multi-provider model gateway, write connectors and approval simulation, sharing of externally sourced work with recipient checks, workflows, and the context library. The web Shell, single-endpoint Agent adapter, read-only MCP sources, private chat snapshots, Blueprint sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.
+A multi-provider model gateway, write connectors and approval simulation, verification of user-delegated source credentials for sharing, workflows, and the context library. The web Shell, single-endpoint Agent adapter, read-only MCP sources, private chat snapshots, Blueprint sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.
