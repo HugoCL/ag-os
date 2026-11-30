@@ -1,6 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
-import { Message, MessageContent } from "./message";
+import { Conversation, Message, MessageContent, Response } from "./ui";
 
 type Snapshot = { title: string; messages: { role: "user" | "assistant"; text: string }[] };
 type BlueprintSpec = Pick<AppSpec, "version" | "kind" | "title">;
@@ -14,15 +14,23 @@ const grantDate = new Intl.DateTimeFormat("es", { dateStyle: "short", timeStyle:
 
 function SnapshotTranscript({ snapshot }: { snapshot: Snapshot }) {
   return (
-    <section className="transcript" aria-label="Mensajes de la copia">
-      {snapshot.messages.map(({ role, text }, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: Snapshot messages are immutable and have no live IDs.
-        <Message key={index} from={role}>
-          <p className="eyebrow">{role === "user" ? "Usuario" : "Asistente"}</p>
-          <MessageContent>{text}</MessageContent>
-        </Message>
-      ))}
-    </section>
+    <Conversation label="Mensajes de la copia">
+      {snapshot.messages.map(({ role, text }, index) =>
+        role === "user" ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: Snapshot messages are immutable and have no live IDs.
+          <Message key={index} from="user" name="Usuario">
+            <MessageContent className="ag-plain">{text}</MessageContent>
+          </Message>
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: Snapshot messages are immutable and have no live IDs.
+          <Message key={index} from="assistant">
+            <MessageContent>
+              <Response>{text}</Response>
+            </MessageContent>
+          </Message>
+        ),
+      )}
+    </Conversation>
   );
 }
 
