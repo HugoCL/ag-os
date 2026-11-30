@@ -2,3 +2,7 @@
 .app-list a {
   overflow-wrap: anywhere;
 }
+/* Focus rests here only while Reintentar is replaced by the list; the list itself is not a control. */
+.app-list-view:focus {
+  outline: none;
+}

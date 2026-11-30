@@ -589,9 +589,13 @@ function Shell() {
     };
   }, [session, refreshChats]);
 
-  useEffect(() => {
-    if (session !== "signed-in") return;
+  // Loads on sign-in and again each time the person opens the app list, so a failed load does not last the session.
+  const appsRequest = useRef<AbortController>(null);
+  const loadApps = useCallback(() => {
+    appsRequest.current?.abort();
     const controller = new AbortController();
+    appsRequest.current = controller;
+    setAppsError(false);
     void fetch("/shell/api/apps", { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error();
@@ -600,8 +604,13 @@ function Shell() {
       .catch(() => {
         if (!controller.signal.aborted) setAppsError(true);
       });
-    return () => controller.abort();
-  }, [session]);
+  }, []);
+
+  useEffect(() => {
+    if (session !== "signed-in") return;
+    loadApps();
+    return () => appsRequest.current?.abort();
+  }, [session, loadApps]);
 
   const showLocation = useCallback(() => {
     navigation.current += 1;
@@ -609,7 +618,8 @@ function Shell() {
     setView(viewRef.current);
     setHeadingFocusChatId(undefined);
     setRailOpen(false);
-  }, []);
+    if (viewRef.current.destination.kind === "apps") loadApps();
+  }, [loadApps]);
 
   useEffect(() => {
     window.addEventListener("popstate", showLocation);
@@ -792,13 +802,12 @@ function Shell() {
         {destination.kind === "agents" ? (
           <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
         ) : destination.kind === "apps" ? (
-          apps ? (
-            <AppList apps={apps} onCreate={appDraftEnabled ? () => go(createAppPath) : undefined} />
-          ) : appsError ? (
-            <p role="alert">No se pudieron cargar las apps.</p>
-          ) : (
-            <p role="status">Cargando apps…</p>
-          )
+          <AppList
+            apps={apps}
+            failed={appsError}
+            onRetry={loadApps}
+            onCreate={appDraftEnabled ? () => go(createAppPath) : undefined}
+          />
         ) : destination.kind === "app" ? (
           <RunningApp
             key={destination.appId}
