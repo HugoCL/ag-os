@@ -11,7 +11,11 @@ const builtInDir = fileURLToPath(new URL("../profiles/", import.meta.url));
 export const defaultAgentProfileId = "asistente";
 
 const distinct = (items: readonly string[]) => new Set(items).size === items.length;
-const plainText = (max: number) => text(max).refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value));
+const plainText = (max: number) =>
+  z
+    .string()
+    .refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value))
+    .pipe(text(max));
 
 export const agentProfileSchema = z.strictObject({
   id: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/),
@@ -20,9 +24,9 @@ export const agentProfileSchema = z.strictObject({
   summary: plainText(160),
   instructions: z
     .string()
+    .refine((value) => value.isWellFormed() && !/(?!\n)[\p{Cc}\p{Cf}]/u.test(value))
     .trim()
-    .max(4_000)
-    .refine((value) => value.isWellFormed() && !/(?!\n)[\p{Cc}\p{Cf}]/u.test(value)),
+    .max(4_000),
   tools: z.array(z.enum(["displayUi", "proposeApp", "readApprovedSources"])).refine(distinct),
   sources: z
     .array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/))

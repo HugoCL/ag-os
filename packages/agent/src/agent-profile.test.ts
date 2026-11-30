@@ -48,7 +48,7 @@ test("an Agent profile is strict and bounded", () => {
 });
 
 test("profile text refuses control and format characters, and instructions keep only newlines", () => {
-  const unsafe = ["A\tB", "A\u0007B", "A\u200bB", "A\u202eB", "A\ufeffB"];
+  const unsafe = ["A\tB", "A\u0007B", "A\u200bB", "A\u202eB", "A\ufeffB", "\tA", "A\ufeff"];
   for (const value of unsafe) {
     for (const changes of [{ name: value }, { summary: value }, { starters: [value] }, { instructions: value }]) {
       assert.equal(agentProfileSchema.safeParse({ ...profile, ...changes }).success, false, JSON.stringify(changes));
