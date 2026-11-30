@@ -3,10 +3,12 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
+import { isPlainClick } from "./plain-click.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeSelection, themeStorageKey } from "./theme.ts";
@@ -57,6 +59,9 @@ function appRoute() {
   const path = window.location.pathname;
   return path === "/shell/apps" ? "list" : (path.match(/^\/shell\/apps\/([A-Za-z0-9-]+)$/)?.[1] ?? null);
 }
+
+const isAgentsRoute = () => window.location.pathname === "/shell/agents";
+const viewPaths = { createApp: "/shell?createApp=1", agents: "/shell/agents" } as const;
 
 function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states: Record<string, TurnState> } {
   const messages: ShellMessage[] = [];
@@ -499,6 +504,7 @@ function Shell() {
   const [apps, setApps] = useState<AppSummary[]>();
   const [appsError, setAppsError] = useState(false);
   const [activeApp, setActiveApp] = useState(appRoute);
+  const [agentsView, setAgentsView] = useState(isAgentsRoute);
   const [appBrief, setAppBrief] = useState(() => window.location.search === "?createApp=1");
   const [appDraftEnabled, setAppDraftEnabled] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
@@ -562,18 +568,20 @@ function Shell() {
       setActiveChatId(id);
       setThreadKey(id ?? `new-${Date.now()}`);
       setActiveApp(appRoute());
+      setAgentsView(isAgentsRoute());
       setAppBrief(window.location.search === "?createApp=1");
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  function navigateTo(chatId: string | null, creatingApp = false) {
-    const nextPath = chatId ? `/shell/chats/${chatId}` : creatingApp ? "/shell?createApp=1" : "/shell";
+  function navigateTo(chatId: string | null, view?: keyof typeof viewPaths) {
+    const nextPath = chatId ? `/shell/chats/${chatId}` : view ? viewPaths[view] : "/shell";
     if (window.location.pathname + window.location.search !== nextPath) window.history.pushState(null, "", nextPath);
     setActiveChatId(chatId);
     setActiveApp(null);
-    setAppBrief(creatingApp);
+    setAgentsView(view === "agents");
+    setAppBrief(view === "createApp");
     setThreadKey(chatId ?? `new-${Date.now()}`);
     setRailOpen(false);
   }
@@ -650,6 +658,18 @@ function Shell() {
             <button type="button" className="primary rail-new" onClick={() => navigateTo(null)}>
               Nuevo chat
             </button>
+            <a
+              className="rail-agents"
+              href="/shell/agents"
+              aria-current={agentsView ? "page" : undefined}
+              onClick={(event) => {
+                if (!isPlainClick(event)) return;
+                event.preventDefault();
+                navigateTo(null, "agents");
+              }}
+            >
+              Agentes
+            </a>
             <nav className="rail-chats" aria-label="Chats">
               <p className="eyebrow">Chats</p>
               {chats.length === 0 ? (
@@ -679,7 +699,7 @@ function Shell() {
                 Apps
               </a>
               {appDraftEnabled && (
-                <button type="button" onClick={() => navigateTo(null, true)}>
+                <button type="button" onClick={() => navigateTo(null, "createApp")}>
                   Crear app
                 </button>
               )}
@@ -711,9 +731,11 @@ function Shell() {
                 </button>
               </div>
             )}
-            {activeApp === "list" ? (
+            {agentsView ? (
+              <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} />
+            ) : activeApp === "list" ? (
               apps ? (
-                <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, true) : undefined} />
+                <AppList apps={apps} onCreate={appDraftEnabled ? () => navigateTo(null, "createApp") : undefined} />
               ) : appsError ? (
                 <p role="alert">No se pudieron cargar las apps.</p>
               ) : (

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { type createReply, replayReply } from "@ag-os/agent";
+import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply } from "@ag-os/agent";
 import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle } from "./chat-store.ts";
@@ -108,15 +108,27 @@ function parseRenameBody(input: Record<string, unknown>): string | undefined {
   return normalizeTitle(input.title);
 }
 
+export function agentListing(profiles: readonly AgentProfile[], held: readonly { id: string; label: string }[]) {
+  const labels = new Map(held.map(({ id, label }) => [id, label]));
+  return profiles.map(({ id, name, summary, sources }) => {
+    const available = sources.flatMap((source) => {
+      const label = labels.get(source);
+      return label ? [{ label, available: true as const }] : [];
+    });
+    return {
+      id,
+      name,
+      summary,
+      isDefault: id === defaultAgentProfileId,
+      sources: available,
+      unavailableSources: sources.length - available.length,
+    };
+  });
+}
+
 export function createShell(
   origin: string,
-  {
-    chats,
-    appDrafts,
-    appAccess,
-    chatShares,
-    blueprints,
-  }: Pick<Store, "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints">,
+  store: Pick<Store, "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints" | "agentProfiles">,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
   sources: ReturnType<typeof createChatSources>,
@@ -124,6 +136,7 @@ export function createShell(
   appDraftEnabled = false,
   assets = builtShell,
 ) {
+  const { chats, appDrafts, appAccess, chatShares, blueprints } = store;
   const active = new Map<string, { session: string; controller: AbortController }>();
 
   async function serveStatic(response: ServerResponse, fileName: string, contentType: string) {
@@ -159,6 +172,7 @@ export function createShell(
         if (
           path === "/shell" ||
           path === "/shell/apps" ||
+          path === "/shell/agents" ||
           /^\/shell\/(chats|apps)\/[A-Za-z0-9-]+$/.test(path) ||
           sharedPagePath.test(path)
         ) {
@@ -425,6 +439,12 @@ export function createShell(
         const workspaceId =
           chat?.workspaceId ?? url.searchParams.get("workspaceId") ?? chats.listWorkspaces(user)[0]?.id;
         return sendJson(response, 200, { sources: workspaceId ? sources.list(user, workspaceId) : [] });
+      }
+
+      if (request.method === "GET" && path === "/shell/api/agents") {
+        const workspaceId = url.searchParams.get("workspaceId") ?? chats.listWorkspaces(user)[0]?.id;
+        const held = workspaceId ? sources.list(user, workspaceId) : [];
+        return sendJson(response, 200, { agents: agentListing(store.agentProfiles(user.orgId), held) });
       }
 
       const sourceMatch = path.match(/^\/shell\/api\/source-results\/([0-9a-f-]{36})$/);

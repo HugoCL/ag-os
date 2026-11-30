@@ -1,0 +1,11 @@
+{
+  "id": "asistente",
+  "version": 1,
+  "name": "Asistente",
+  "summary": "Conversa sobre cualquier tema, muestra respuestas con formato y propone apps de lista cuando las pides.",
+  "instructions": "",
+  "tools": ["displayUi", "proposeApp", "readApprovedSources"],
+  "sources": [],
+  "starters": ["Ayúdame a organizar mis ideas", "Explícame algo nuevo", "Dame ideas para empezar"],
+  "appStarters": []
+}

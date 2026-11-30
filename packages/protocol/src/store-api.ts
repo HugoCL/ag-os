@@ -29,6 +29,7 @@ export type AuditKind =
   | "api_token.create"
   | "api_token.revoke"
   | "admin.resource_type"
+  | "admin.agent_profile"
   | "admin.limit"
   | "admin.retention"
   | "admin.role"

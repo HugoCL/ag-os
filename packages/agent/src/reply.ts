@@ -12,6 +12,7 @@ import { z } from "zod";
 import { type AppSpec, appSpecSchema } from "./app-spec.ts";
 import { uiSurfaceSchema } from "./ui-surface.ts";
 
+export { type AgentProfile, agentProfileSchema, agentProfiles, defaultAgentProfileId } from "./agent-profile.ts";
 export { type AppSpec, appSpecSchema } from "./app-spec.ts";
 
 export type ChatMessage = {

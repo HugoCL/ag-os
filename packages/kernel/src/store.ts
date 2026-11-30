@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { type AgentProfile, agentProfiles, defaultAgentProfileId } from "@ag-os/agent";
 import type {
   Action,
   ActionId,
@@ -114,6 +115,7 @@ export type StoreOptions = {
   clock?: () => number;
   /** The one source policy reader. Recipient checks read it on every read. */
   sources?: ReturnType<typeof sourcePolicy>;
+  agentProfiles?: readonly AgentProfile[];
 };
 
 function diskFreeAt(path: string): () => number {
@@ -133,6 +135,7 @@ export class Store {
   #appState: string;
   #policy: Policy;
   #audit: Audit;
+  #agentProfiles: readonly AgentProfile[];
   readonly identity: IdentityStore;
   readonly chats: ChatStore;
   readonly chatShares: ChatShares;
@@ -144,6 +147,7 @@ export class Store {
     this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
     this.#freeDiskFraction = options.freeDiskFraction ?? diskFreeAt(path);
     this.#appState = join(dirname(path), "app-state");
+    this.#agentProfiles = options.agentProfiles ?? agentProfiles({});
     this.#db = new DatabaseSync(path);
     const bounds = options.bounds ?? policyBounds({});
     this.#policy = new Policy(this.#db, {
@@ -231,6 +235,26 @@ export class Store {
       const detail = { type, enabled };
       this.#policy.setResource(org, type, enabled);
       this.#appendAudit(org, "admin.resource_type", org, detail, actor ?? undefined);
+      return detail;
+    });
+  }
+
+  agentProfiles(org: OrgId) {
+    const disabled = this.#policy.disabledAgentProfiles(org);
+    return this.#agentProfiles.filter(({ id }) => id === defaultAgentProfileId || !disabled.has(id));
+  }
+
+  setAgentProfile(scope: Scope, id: unknown, enabled: unknown) {
+    const { org, actor } = scopeOf(scope);
+    const profile = this.#agentProfiles.find((candidate) => candidate.id === id);
+    if (!profile || typeof enabled !== "boolean") throw new StoreInputError("Agente o estado no válido.");
+    if (profile.id === defaultAgentProfileId && !enabled) {
+      throw new StoreInputError("El agente predeterminado no se puede desactivar.");
+    }
+    const detail = { id: profile.id, enabled };
+    return transaction(this.#db, () => {
+      this.#policy.setAgentProfile(org, detail.id, enabled);
+      this.#appendAudit(org, "admin.agent_profile", org, detail, actor ?? undefined);
       return detail;
     });
   }
