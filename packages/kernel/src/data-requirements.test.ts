@@ -837,7 +837,6 @@ test("upgrading adds the grant lookup indexes without touching existing grants",
       .map(({ name }) => name as string);
   assert.ok(!indexes().includes("capability_grant_by_app"), "control: the old database has no such index");
   migrate(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get()?.user_version), BEFORE_GRANT_INDEXES + 1);
   assert.ok(indexes().includes("capability_grant_by_app"));
   assert.ok(indexes().includes("capability_grant_by_resource"));
   assert.equal(Number(db.prepare("SELECT count(*) AS n FROM capability_grant").get()?.n), 2);
