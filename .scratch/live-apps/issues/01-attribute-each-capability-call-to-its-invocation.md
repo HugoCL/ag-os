@@ -4,7 +4,7 @@
 
 **Blocked by:** None. [ADR 0020](../../../docs/adr/0020-live-apps-and-flows-in-the-kernel.md) accepted.
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/60
 
