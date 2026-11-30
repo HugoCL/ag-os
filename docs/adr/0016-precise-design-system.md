@@ -1,6 +1,6 @@
 # 0016. Precise is the Shell's default look
 
-Status. Proposed in the [design system feature](../../.scratch/design-system/spec.md).
+Status. Accepted on 2026-11-29. The [design system feature](../../.scratch/design-system/spec.md) implements it.
 
 ## Context
 
