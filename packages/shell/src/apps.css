@@ -1,0 +1,4 @@
+/* An app name can be one long word; it wraps inside the reading column instead of running past the panel. */
+.app-list a {
+  overflow-wrap: anywhere;
+}

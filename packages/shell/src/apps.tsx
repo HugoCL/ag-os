@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { UiSurface } from "./ui-surface";
+import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
 export type AppDraft = {
@@ -114,7 +115,7 @@ export function AppList({ apps, onCreate }: { apps: AppSummary[]; onCreate: (() 
       {apps.length === 0 ? (
         <p className="muted">Aún no tienes apps.</p>
       ) : (
-        <ul>
+        <ul className="app-list">
           {apps.map((app) => (
             <li key={app.id}>
               <a href={`/shell/apps/${app.id}`}>{app.name}</a>
