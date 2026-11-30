@@ -1,0 +1,23 @@
+# 08: Start a flow on a schedule or on a change
+
+**What to build:** The owner sets a flow to run every morning, or every time a table or a key of an App changes. A restart fires no schedule twice, and it skips no change that the audit log still holds.
+
+**Blocked by:** [03](./03-record-what-each-call-read-and-changed.md), [07](./07-run-a-flow-by-hand.md)
+
+**Status:** open
+
+**Tracker:** https://github.com/HugoCL/ag-os/issues/67
+
+- [ ] Confirm prerequisites are on `main`.
+- [ ] Limit edits to `packages/kernel/src/flows.ts`, `flow-spec.ts`, `change-sets.ts`, `migrations.ts`, `audit.ts`, `store.ts`, and `server.ts`. Add the trigger cursor with a migration.
+- [ ] Register `trigger.schedule` with a five-field UTC cron expression. Two runs of one flow are at least one minute apart. Parse cron in `flow-spec.ts` without a new dependency.
+- [ ] A scheduled run has a unique key of flow version and scheduled time. After downtime, the scheduler fires only the latest missed time, once, and writes `flow.schedule.skipped` for the others. A scheduled time that meets `flow_busy` is skipped with `flow.schedule.skipped`. Re-enabling a flow fires no time that was missed while the flow was disabled.
+- [ ] Register `trigger.change`. It names a `kv` resource with keys, or an App's `sqlite` database with tables, all of the flow's workspace. It matches through the keyed hashes of 03, so the audit log holds no name in clear. The trigger canonicalizes each table name with the one canonicalizer of 03, the one that the authorizer output uses, and then hashes it. The same rule applies to a table name in a FlowSpec. The names stay in the FlowSpec, which only the owner reads.
+- [ ] A change trigger reads committed write sets from the audit log after its cursor, an audit sequence that it stores. It matches only data writes, which are `capability.call` events and applied actions. It ignores the lifecycle events of 03, such as a restart or a grant change, and writes made by flow runs. Its run input is the count of matched entries only. It holds no hash and no change sequence, because run input can reach an App and then a browser.
+- [ ] A change trigger keeps at most one queued run. Each enqueue coalesces every match up to the audit head and moves the cursor to that head in the same transaction. While a run of the trigger is queued, the trigger enqueues nothing and leaves its cursor. When a run cannot be enqueued because of `flow_busy`, the cursor stays and the trigger tries again on its next tick. Enabling or re-enabling a flow sets its cursor to the current head.
+- [ ] On kernel start, before the scheduler and the change triggers resume, reconcile each `capability.effect.start` that has no `capability.call` with the same `callId`. For each orphan, write a `capability.call` with the same `callId`, the status `unknown`, the whole-App write set, and the original actor. It is a data write, so a change trigger can match it. An orphan whose actor is the lifecycle actor, which means `init`, stays a lifecycle event and starts no flow. The next start finds nothing to reconcile. Step recovery of 07 still reads only its marker.
+- [ ] After a restart a change trigger resumes from its cursor. If retention removed events after the cursor, it writes `flow.trigger.gap` and resumes from the oldest event that is left. Delivery is complete only within the retention window.
+- [ ] The watched App or the watched `kv` resource is an upstream node. Enabling the version links it to each downstream `app.invoke`, as 07 does.
+- [ ] A disabled flow fires nothing and queues nothing.
+- [ ] Unit. Cover cron parsing with hostile input, the one-minute floor, the unique key across a restart, the latest missed time, a matching and a non-matching change, a write by a flow run that is ignored, a process restart and a grant change that start no run, one queued run for many changes, a cursor that stays under `flow_busy`, a scheduled time skipped under `flow_busy`, a re-enabled flow whose cursor starts at the head, a re-enabled schedule that fires no time missed while disabled, a reconcile that runs on two restarts in a row and starts one run, an orphan of `init` that starts no run, a run input that holds only a count, the cursor across a restart, a watched write that committed just before a crash, a table named in another case, and the gap event. A test for an ignored write has a control in which the same write by the owner starts a run. Run `pnpm check`.
+- [ ] Live. With `$control-cli`, enable a change-triggered flow, toggle an item in the watched App with `agos app invoke`, and see the run in `agos flow runs`. Enable a schedule every minute and see one run per minute across a kernel restart.
