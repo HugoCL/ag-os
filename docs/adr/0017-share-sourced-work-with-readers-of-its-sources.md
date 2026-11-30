@@ -1,6 +1,6 @@
 # 0017. Share sourced work only with people who can read its sources
 
-Status. Proposed in the [read-through sharing feature](../../.scratch/read-through-sharing/spec.md).
+Status. Accepted on 2026-11-29 by the maintainer. The [read-through sharing feature](../../.scratch/read-through-sharing/spec.md) plans the work.
 
 ## Context
 

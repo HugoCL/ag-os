@@ -10,11 +10,11 @@ An **Agent profile** is a declarative description of how the Agent works. It has
 
 | PR | Delivers | Waits for | Main files |
 |---|---|---|---|
-| [01](issues/01-browse-the-agent-marketplace.md) | Browse the profiles of the org in **Agentes** | ADR 0019 accepted | `packages/agent` profile schema and `profiles/*.json`, `packages/kernel/src/policy.ts`, `shell-http.ts`, `packages/shell/src/main.tsx` |
+| [01](issues/01-browse-the-agent-marketplace.md) | Browse the profiles of the org in **Agentes** | Nothing | `packages/agent` profile schema and `profiles/*.json`, `packages/kernel/src/policy.ts`, `shell-http.ts`, `packages/shell/src/main.tsx` |
 | [02](issues/02-start-a-chat-with-an-agent.md) | Start a chat with an agent and see its starters | 01 | `packages/agent/src/reply.ts`, `packages/kernel/src/chat-store.ts`, `migrations.ts`, `shell-http.ts`, `main.tsx` |
 | [03](issues/03-create-an-app-from-an-agents-app-starter.md) | Create an app from an agent's App starter | 01 | `app-drafts.ts`, `shell-http.ts`, `apps.tsx`, `main.tsx` |
 
-Start 01 from `main` once ADR 0019 is accepted. After 01, start 02 and 03 independently. Branch from updated `main` at each step. 02 registers a migration and 02 and 03 both change `main.tsx` and `shell-http.ts`, so the second to land may need a clean rebase.
+Start 01 from `main`. [ADR 0019](../../docs/adr/0019-agent-marketplace.md) is accepted. After 01, start 02 and 03 independently. Branch from updated `main` at each step. 02 registers a migration and 02 and 03 both change `main.tsx` and `shell-http.ts`, so the second to land may need a clean rebase.
 
 Every PR changes a user flow. The operator reviews the screenshot or recording before it merges. Put the unit results, the live proof, and the performance comparison in the PR. Check the dependency boxes against merged work, not open PRs.
 
@@ -40,6 +40,7 @@ Every PR changes a user flow. The operator reviews the screenshot or recording b
 
 ## Not in this feature
 
-- Member-published profiles, profile sharing, ratings, and external registries.
+- Member-published profiles. They are a later feature, built only if needed. In this feature the operator is the only publisher.
+- Profile sharing, ratings, and external registries.
 - Importing instructions from an Agent Skills `SKILL.md`.
 - New app kinds, new tools, and new connectors. With one app kind, `checklist`, and three tools, profiles differ by instructions, starters, source hints, and checklist starters. [Design system ticket 09](../design-system/issues/09-extend-the-generative-ui-catalog.md) extends the UI catalog.

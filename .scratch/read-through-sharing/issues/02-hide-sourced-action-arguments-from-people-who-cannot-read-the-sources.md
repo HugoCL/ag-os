@@ -4,7 +4,7 @@
 
 **Blocked by:** [01](./01-record-what-each-chat-and-app-was-built-from.md)
 
-**Status:** blocked
+**Status:** open
 
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel `store.ts` (`listActions` and `decideAction`), the action routes in `server.ts` and `shell-http.ts`, and the audit of a denial. Do not change the Shell.

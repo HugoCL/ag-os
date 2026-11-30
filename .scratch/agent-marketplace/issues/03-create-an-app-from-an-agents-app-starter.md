@@ -4,7 +4,7 @@
 
 **Blocked by:** [01](./01-browse-the-agent-marketplace.md)
 
-**Status:** blocked
+**Status:** open
 
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the Shell **Agentes** view and the draft preview in `main.tsx` and `apps.tsx`, and the draft creation in `app-drafts.ts` and the routes in `shell-http.ts`. Add no new way to create an App.

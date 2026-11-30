@@ -4,7 +4,7 @@
 
 **Blocked by:** [01](./01-browse-the-agent-marketplace.md)
 
-**Status:** blocked
+**Status:** open
 
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to `packages/agent/src/reply.ts`, the chat store and its migration, `CreateChat` in `shell-http.ts`, and the Shell chat start, empty state, and source picker in `main.tsx`.

@@ -4,7 +4,7 @@
 
 **Blocked by:** [01](./01-record-what-each-chat-and-app-was-built-from.md)
 
-**Status:** blocked
+**Status:** open
 
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel `RecipientGrants` and `chat-shares.ts`, the wiring in `store.ts` and `server.ts`, the migration, the route in `shell-http.ts`, and the Shell share dialog in `chat-sharing.tsx` and the recipient view.
@@ -16,6 +16,6 @@
 - [ ] The kernel audits each denial with the opaque requirement reference, the sha256 of the requirement row. It never writes a source id, a label, an excerpt, or a credential.
 - [ ] Removing the recipient's grant from `AGOS_MCP_POLICY_FILE` denies the recipient's next read. Nothing is cached across requests.
 - [ ] A sourced Blueprint stays refused. The owner is never checked against their own chat.
-- [ ] Unit. Cover the behavior above and run `pnpm check`. Add a control in which an entitled recipient reads the same snapshot. Add denied-recipient tests for the list and error responses. Add upgrade tests in both landing orders with [04](./04-use-a-teammates-app-from-the-shell.md), which also migrates `recipient_grant`. Each runs with existing snapshots and installed Blueprints, and the `blueprint_install` foreign key stays valid.
+- [ ] Unit. Cover the behavior above and run `pnpm check`. Add a control in which an entitled recipient reads the same snapshot. Add denied-recipient tests for the list and error responses. Add upgrade tests in both landing orders with [04](./04-let-a-teammate-read-a-live-app-from-the-shell.md), which also migrates `recipient_grant`. Each runs with existing snapshots and installed Blueprints, and the `blueprint_install` foreign key stays valid.
 - [ ] Live. With two users and the MCP fixture, share a sourced chat with an entitled teammate and read it. Try a non-entitled teammate and see the owner message. Edit the policy to remove the entitled teammate's grant and see the next read denied. Record a screenshot or video for operator review.
 - [ ] Perf. Measure p95 of a 100-message snapshot read against the parent with the same fixture. Fail above 5 ms added server-side.

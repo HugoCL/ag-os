@@ -2,9 +2,9 @@
 
 **What to build:** A person opens **Agentes** in the rail and sees one card for each Agent profile their org can use. The operator ships profiles in the repo and in a directory. An org admin can turn a profile off.
 
-**Blocked by:** [ADR 0019](../../../docs/adr/0019-agent-marketplace.md) accepted
+**Blocked by:** None. [ADR 0019](../../../docs/adr/0019-agent-marketplace.md) is accepted.
 
-**Status:** blocked
+**Status:** ready-for-agent
 
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to a profile schema in `packages/agent`, `packages/agent/profiles/*.json`, the profile loader, the org policy in `packages/kernel/src/policy.ts`, the route in `shell-http.ts`, and the **Agentes** view in the Shell. Do not change replies or chat creation.

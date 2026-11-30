@@ -2,9 +2,9 @@
 
 **What to build:** The kernel records, for every chat, App, and seeded resource, which approved sources its content came from. Nothing changes for a person yet. Sourced chats and Apps stay unshareable, and the old flags that said so are gone.
 
-**Blocked by:** [ADR 0017](../../../docs/adr/0017-share-sourced-work-with-readers-of-its-sources.md) accepted
+**Blocked by:** None. [ADR 0017](../../../docs/adr/0017-share-sourced-work-with-readers-of-its-sources.md) is accepted.
 
-**Status:** blocked
+**Status:** ready-for-agent
 
 - [ ] Confirm prerequisites are on `main`.
 - [ ] Limit edits to the kernel. That covers `packages/kernel/src/migrations.ts`, a new module for the ledger, the effective requirements, and `verifyRequirements`, `chat-sources.ts`, `chat-store.ts`, `app-drafts.ts`, `chat-shares.ts`, `blueprints.ts`, `app-access.ts`, `store.ts`, and `shell-http.ts`. Do not change the Shell. HTTP responses keep their current field names, now derived from the ledger.

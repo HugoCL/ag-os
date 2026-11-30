@@ -1,6 +1,6 @@
 # 0019. Start from an agent in the Agent marketplace
 
-Status. Proposed in the [agent marketplace feature](../../.scratch/agent-marketplace/spec.md).
+Status. Accepted on 2026-11-29 by the maintainer. The [agent marketplace feature](../../.scratch/agent-marketplace/spec.md) plans the work.
 
 ## Context
 
@@ -32,12 +32,12 @@ Starting should be easier. A person should pick an agent made for a purpose, see
 	- An App starter opens an AppDraft preview. The person confirms through the existing kernel path. Choosing a profile creates no App.
 	- Choosing an App starter without an open chat makes the server resolve the enabled profile and the starter by id. It then creates or reuses an owned, source-free chat through the existing chat path and creates the draft there. Confirmation stays on the existing draft path.
 	- `GET /shell/api/agents` returns a projection for the caller. For `sources` it returns, per hint, only a label and `available: true` for sources the caller holds. It adds a count of unavailable hints with no ids and no labels.
-4. In this plan the operator is the only publisher. That fits closed environments.
+4. In this plan the operator is the only publisher. That fits closed environments. Member publishing is a later feature, built only if needed.
 	- Built-in profiles ship in `packages/agent/profiles/*.json`. One of them, `asistente`, reproduces today's behavior and is the default.
 	- The operator adds profiles in a directory named by `AGOS_AGENT_PROFILES_DIR`. The server reads it with the same bounds and the same fail-closed parsing as `AGOS_MCP_POLICY_FILE`.
 	- An org admin can turn a profile off through org policy. The change is audited.
 5. A chat pins its profile at creation. The chat stores the profile id and a bounded copy of the profile content. A later operator edit does not change an existing chat. A profile that is turned off blocks new turns in its chats with "Este agente fue desactivado". The history stays readable.
-6. The scope is honest. There is one app kind, `checklist`, and three tools. Profiles therefore differ by instructions, starters, source hints, and checklist starters. The marketplace gets richer as app kinds and connectors grow. Ticket 09 of the [design system feature](../../.scratch/design-system/issues/09-extend-the-generative-ui-catalog.md) extends the UI catalog. Member-published profiles, profile sharing, ratings, external registries, and importing instructions from an Agent Skills `SKILL.md` are out of scope. They are follow-ups.
+6. The scope is honest. There is one app kind, `checklist`, and three tools. Profiles therefore differ by instructions, starters, source hints, and checklist starters. The marketplace gets richer as app kinds and connectors grow. Ticket 09 of the [design system feature](../../.scratch/design-system/issues/09-extend-the-generative-ui-catalog.md) extends the UI catalog. Member-published profiles are a later feature, built only if needed. Profile sharing, ratings, external registries, and importing instructions from an Agent Skills `SKILL.md` are out of scope. They are follow-ups.
 
 ## Supersedes
 
@@ -45,7 +45,7 @@ Nothing. The [Chat Shell spec](../../.scratch/chat-shell/spec.md) lists "an app 
 
 ## Alternatives rejected
 
-- **Member-published profiles.** Any member could publish a profile for others to use. The operator is the only publisher in this plan, which fits closed environments. Member publishing is a follow-up.
+- **Member-published profiles.** Any member could publish a profile for others to use. The operator is the only publisher in this plan, which fits closed environments. Member publishing is a later feature, built only if needed.
 
 ## Consequences
 
