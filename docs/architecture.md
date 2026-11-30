@@ -69,7 +69,7 @@ The kernel keeps one SQLite database for control data. Every table has an `org_i
 | `observation` | A record of what a process read. | Written with the audit event of the call. Sharing checks will read it later. |
 | `audit_event` | The append-only log. | Each row stores the hash of the previous row. |
 
-Git history for app code and blueprints come later. Chat, draft, share, and App Gateway tables are added by migrations for `.scratch/chat-shell/`. A blueprint will be a bundle id.
+Git history for app code comes later. Migrations for `.scratch/chat-shell/` add chat, draft, sharing, and App Gateway tables. A Blueprint stores a versioned app specification, not a Bundle ID.
 
 Every id that arrives in an API call is checked against the caller before it is used. A filter by org on each query is not enough, because a call can name a row of another workspace.
 
@@ -269,4 +269,4 @@ Ticket 02 of the kernel spine settled all five with the prototype in `spikes/iso
 
 ## Not designed yet
 
-A multi-provider model gateway, write connectors and approval simulation, sharing of externally sourced work with recipient checks, workflows, and the context library. The web Shell, single-endpoint Agent adapter, read-only MCP sources, chat snapshot sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. Blueprint sharing is specified there and not built yet. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.
+A multi-provider model gateway, write connectors and approval simulation, sharing of externally sourced work with recipient checks, workflows, and the context library. The web Shell, single-endpoint Agent adapter, read-only MCP sources, private chat snapshots, Blueprint sharing, and App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. `docs/cloudflare-os.md` lists how Cloudflare OS handles the remaining areas.

@@ -1,9 +1,12 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import type { AppSpec } from "../../agent/src/app-spec";
 import { Message, MessageContent } from "./message";
 
 type Snapshot = { title: string; messages: { role: "user" | "assistant"; text: string }[] };
-type Preview = { snapshot: Snapshot; version: string };
+type BlueprintSpec = Pick<AppSpec, "version" | "kind" | "title">;
+type Preview = ({ snapshot: Snapshot } | { spec: BlueprintSpec }) & { version: string };
 type Grant = { id: string; title: string; recipientEmail: string; createdAt: number; revokedAt: number | null };
+export type ShareTarget = { kind: "chat" | "blueprint"; id?: string };
 
 const pagePath = (id: string) => `/shell/shared-chats/${id}`;
 const apiPath = (id: string) => `/shell/api/shared-chats/${id}`;
@@ -28,7 +31,7 @@ async function errorMessage(response: Response, fallback: string): Promise<strin
   return data?.error ?? fallback;
 }
 
-export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefined; onClose: () => void }) {
+export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [preview, setPreview] = useState<Preview>();
   const [grants, setGrants] = useState<Grant[]>();
@@ -43,7 +46,16 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
     return () => element?.close();
   }, []);
 
-  const endpoint = chatId ? `/shell/api/chats/${chatId}/share` : "/shell/api/share-grants";
+  const { id, kind } = target;
+  const blueprint = kind === "blueprint";
+  const sharedPath = blueprint ? "/shell/shared-blueprints" : "/shell/shared-chats";
+  const endpoint = blueprint
+    ? id
+      ? `/shell/api/apps/${id}/blueprint`
+      : "/shell/api/blueprint-grants"
+    : id
+      ? `/shell/api/chats/${id}/share`
+      : "/shell/api/share-grants";
   const load = useCallback(
     async (signal?: AbortSignal) => {
       setFailure("");
@@ -53,7 +65,7 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
         if (!response.ok) {
           const message = await errorMessage(response, fallback);
           if (!signal?.aborted) setFailure(message);
-        } else if (chatId) {
+        } else if (id) {
           setPreview((await response.json()) as Preview);
         } else {
           setGrants(((await response.json()) as { grants: Grant[] }).grants);
@@ -62,7 +74,7 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
         if (!signal?.aborted) setFailure(fallback);
       }
     },
-    [chatId, endpoint],
+    [id, endpoint],
   );
   useEffect(() => {
     const controller = new AbortController();
@@ -88,7 +100,7 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
         return setFailure(await errorMessage(response, fallback));
       }
       const { id } = (await response.json()) as { id: string };
-      setIssued(new URL(pagePath(id), window.location.origin).href);
+      setIssued(new URL(`${sharedPath}/${id}`, window.location.origin).href);
     } catch {
       setFailure(fallback);
     } finally {
@@ -100,7 +112,9 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
     setBusy(true);
     setFailure("");
     try {
-      const response = await fetch(apiPath(id), { method: "DELETE" });
+      const response = await fetch(`/shell/api/${blueprint ? "shared-blueprints" : "shared-chats"}/${id}`, {
+        method: "DELETE",
+      });
       if (!response.ok) throw new Error();
       setGrants((current) => current?.map((grant) => (grant.id === id ? { ...grant, revokedAt: Date.now() } : grant)));
     } catch {
@@ -112,21 +126,48 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
 
   return (
     <dialog ref={dialog} className="settings share-dialog" onClose={onClose} aria-labelledby="share-heading">
-      <h2 id="share-heading">{chatId ? "Compartir chat" : "Accesos compartidos"}</h2>
+      <h2 id="share-heading">
+        {blueprint
+          ? id
+            ? "Compartir como Blueprint"
+            : "Accesos a Blueprints"
+          : id
+            ? "Compartir chat"
+            : "Accesos compartidos"}
+      </h2>
       {failure && <p role="alert">{failure}</p>}
       {!failure && !preview && !grants && <p role="status">Cargando…</p>}
-      {chatId && failure && !preview && (
+      {id && failure && !preview && (
         <button type="button" onClick={() => void load()}>
           Volver a comprobar
         </button>
       )}
       {preview && (
         <>
-          <p>Se compartirá solo esta copia de texto. No incluye futuros mensajes ni acceso al chat original.</p>
-          <div className="snapshot-preview">
-            <h3>{preview.snapshot.title}</h3>
-            <SnapshotTranscript snapshot={preview.snapshot} />
-          </div>
+          {"spec" in preview ? (
+            <>
+              <p>
+                El destinatario podrá instalar una copia vacía en su propio espacio de trabajo. No se compartirán tus
+                tareas ni tu historial.
+              </p>
+              <p>
+                Si revocas el acceso, el destinatario no podrá ver el Blueprint ni instalar otra copia. Las copias ya
+                instaladas seguirán funcionando.
+              </p>
+              <div className="snapshot-preview">
+                <h3>{preview.spec.title}</h3>
+                <BlueprintDetails spec={preview.spec} />
+              </div>
+            </>
+          ) : (
+            <>
+              <p>Se compartirá solo esta copia de texto. No incluye futuros mensajes ni acceso al chat original.</p>
+              <div className="snapshot-preview">
+                <h3>{preview.snapshot.title}</h3>
+                <SnapshotTranscript snapshot={preview.snapshot} />
+              </div>
+            </>
+          )}
           {!issued && (
             <form onSubmit={(event) => void issue(event)} className="share-form">
               <label htmlFor="share-email">Correo del destinatario</label>
@@ -191,15 +232,141 @@ export function ChatShareDialog({ chatId, onClose }: { chatId: string | undefine
             ))}
           </ul>
         ) : (
-          <p className="muted">Todavía no has compartido ningún chat.</p>
+          <p className="muted">
+            {blueprint ? "Todavía no has compartido ningún Blueprint." : "Todavía no has compartido ningún chat."}
+          </p>
         ))}
       <form method="dialog">
-        <button type="submit">{chatId && !issued ? "Cancelar" : "Cerrar"}</button>
+        <button type="submit">{id && !issued ? "Cancelar" : "Cerrar"}</button>
       </form>
     </dialog>
   );
 }
 
+function BlueprintDetails({ spec }: { spec: BlueprintSpec }) {
+  return <p className="muted">Lista de tareas vacía · Versión {spec.version}</p>;
+}
+
+export function SharedBlueprint({ id, loginPath }: { id: string; loginPath: string }) {
+  type Workspace = { id: string; name: string };
+  const [view, setView] = useState<BlueprintSpec | "loading" | "signed-out" | "denied" | "error">("loading");
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const [requestId, setRequestId] = useState(() => crypto.randomUUID());
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const path = `/shell/api/shared-blueprints/${id}`;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    void fetch(path, options)
+      .then(async (response) => {
+        if (!response.ok) {
+          setView(response.status === 401 ? "signed-out" : response.status === 404 ? "denied" : "error");
+          return;
+        }
+        const { spec } = (await response.json()) as { spec: BlueprintSpec };
+        const list = await fetch("/shell/api/workspaces", options);
+        if (list.status === 401) return setView("signed-out");
+        if (!list.ok) throw new Error();
+        const { workspaces } = (await list.json()) as { workspaces: Workspace[] };
+        setWorkspaces(workspaces);
+        setWorkspaceId(workspaces[0]?.id ?? null);
+        setView(spec);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setView("error");
+      });
+    return () => controller.abort();
+  }, [path]);
+
+  async function install(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    const fallback = "No se pudo instalar la app.";
+    try {
+      const response = await fetch(`${path}/install`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceId, requestId }),
+      });
+      if (response.status === 401) return setView("signed-out");
+      if (response.status === 404) return setView("denied");
+      if (!response.ok) return setFailure(await errorMessage(response, fallback));
+      const { appId } = (await response.json()) as { appId: string };
+      window.location.assign(`/shell/apps/${appId}`);
+    } catch {
+      setFailure(fallback);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="shared-chat">
+      <section className="empty">
+        <p className="eyebrow">Blueprint compartido</p>
+        {typeof view === "object" ? (
+          <>
+            <h1>{view.title}</h1>
+            <BlueprintDetails spec={view} />
+            <p>La copia tendrá sus propias tareas y no cambiará la app original.</p>
+            <form className="share-form" onSubmit={(event) => void install(event)}>
+              {workspaces.length > 0 ? (
+                <label>
+                  Espacio de trabajo
+                  <select
+                    value={workspaceId ?? ""}
+                    disabled={busy}
+                    onChange={(event) => {
+                      setWorkspaceId(event.target.value);
+                      setRequestId(crypto.randomUUID());
+                    }}
+                  >
+                    {workspaces.map(({ id, name }) => (
+                      <option key={id} value={id}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <small>Se creará un espacio de trabajo para tu copia.</small>
+              )}
+              <button type="submit" className="primary" disabled={busy}>
+                {busy ? "Instalando…" : "Instalar copia"}
+              </button>
+              {failure && <p role="alert">{failure}</p>}
+            </form>
+          </>
+        ) : view === "loading" ? (
+          <p role="status">Cargando Blueprint…</p>
+        ) : view === "signed-out" ? (
+          <>
+            <h1>Instala una copia de la app</h1>
+            <p>Inicia sesión para comprobar si tienes acceso a este Blueprint.</p>
+            <a className="primary" href={`${loginPath}?next=${encodeURIComponent(`/shell/shared-blueprints/${id}`)}`}>
+              Iniciar sesión
+            </a>
+          </>
+        ) : view === "denied" ? (
+          <div role="alert">
+            <h1>Blueprint no disponible</h1>
+            <p>No tienes acceso a este Blueprint o se revocó el enlace. No puedes instalar otra copia.</p>
+          </div>
+        ) : (
+          <p role="alert">No se pudo cargar el Blueprint.</p>
+        )}
+      </section>
+      <a className="shared-chat-home" href="/shell/apps">
+        Ir a tus apps
+      </a>
+    </main>
+  );
+}
 export function SharedChat({ id, loginPath }: { id: string; loginPath: string }) {
   const [view, setView] = useState<Snapshot | "loading" | "signed-out" | "denied" | "error">("loading");
   useEffect(() => {

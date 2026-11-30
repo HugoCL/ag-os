@@ -4,8 +4,8 @@ import type { Identity, OrgId } from "@ag-os/protocol";
 import { API_TOKEN } from "@ag-os/protocol";
 import { EncryptJWT, jwtDecrypt } from "jose";
 import * as oidc from "openid-client";
-import { sharedChatPath } from "./chat-shares.ts";
 import type { IdentityStore } from "./identity-store.ts";
+import { sharedPagePath } from "./recipient-grants.ts";
 
 const CALLBACK = "/auth/callback";
 export const ATTEMPT_TTL = 600;
@@ -276,7 +276,7 @@ export async function createOidc(
         ...attempt,
         ...(app && binding ? { app, binding } : {}),
         shell,
-        ...(shell && next && sharedChatPath.test(next) ? { sharedChat: next } : {}),
+        ...(shell && next && sharedPagePath.test(next) ? { sharedChat: next } : {}),
       });
       return response
         .writeHead(303, { location: destination.href, "set-cookie": cookie(attemptName, browser, ATTEMPT_TTL) })
@@ -320,7 +320,7 @@ export async function createOidc(
           .end();
       }
       if (shell === true) {
-        const location = typeof sharedChat === "string" && sharedChatPath.test(sharedChat) ? sharedChat : "/shell";
+        const location = typeof sharedChat === "string" && sharedPagePath.test(sharedChat) ? sharedChat : "/shell";
         return response.writeHead(303, { location, "set-cookie": cookies }).end();
       }
       return response

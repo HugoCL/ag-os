@@ -28,7 +28,7 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Connector | Trusted server code that talks to an external system and holds its credentials. Cloudflare OS calls it a gatekeeper. Today ag-os implements read-only MCP connectors for approved chat sources. |
 | Conformance suite | The escape and capability tests that every runtime driver must pass. |
 | Control | A run of the same probe with the sandbox off. It shows that the probe works, so that a blocked probe means something. |
-| Blueprint | A shareable version of the code of an app, without its data. Not built yet. |
+| Blueprint | A versioned specification for a source-free app. A named recipient can install an empty copy without access to the original App or Bundle. |
 | Agent | Server-side code in `packages/agent` that connects an operator-configured model to a narrow kernel port. It streams chat replies and invokes bounded tools, and it cannot create an App, issue grants, or reach the database directly. |
 | Shell | The Spanish React web interface in `packages/shell`, served on the kernel's HTTP origin at `/shell`. |
 | Chat | A private conversation in a workspace. It contains ordered turns. |
