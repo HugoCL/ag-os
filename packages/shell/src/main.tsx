@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
+import { type Destination, destinationPath, destinationTitle, parseDestination, railCurrent } from "./destination.ts";
 import { rejectedPrompt } from "./draft.ts";
 import { Message, MessageContent } from "./message";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
@@ -57,18 +58,16 @@ const turnStateLabel: Record<Exclude<TurnState, "completed">, string> = {
   interrupted: "Interrumpida",
 };
 
-function chatIdFromPath(pathname: string): string | null {
-  const match = pathname.match(/^\/shell\/chats\/([A-Za-z0-9-]+)$/);
-  return match?.[1] ?? null;
-}
+const agentsPath = destinationPath({ kind: "agents" });
+const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });
 
-function appRoute() {
-  const path = window.location.pathname;
-  return path === "/shell/apps" ? "list" : (path.match(/^\/shell\/apps\/([A-Za-z0-9-]+)$/)?.[1] ?? null);
-}
+/** What the panel shows. The thread key outlives a draft's promotion to a saved chat, so the thread stays mounted. */
+type View = { destination: Destination; thread: string };
 
-const isAgentsRoute = () => window.location.pathname === "/shell/agents";
-const viewPaths = { createApp: "/shell?createApp=1", agents: "/shell/agents" } as const;
+function viewAt(generation: number): View {
+  const destination = parseDestination(window.location.pathname, window.location.search);
+  return { destination, thread: destination.kind === "chat" ? destination.chatId : `new-${generation}` };
+}
 
 function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states: Record<string, TurnState> } {
   const messages: ShellMessage[] = [];
@@ -544,12 +543,9 @@ function Shell() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [apps, setApps] = useState<AppSummary[]>();
   const [appsError, setAppsError] = useState(false);
-  const [activeApp, setActiveApp] = useState(appRoute);
-  const [agentsView, setAgentsView] = useState(isAgentsRoute);
-  const [appBrief, setAppBrief] = useState(() => window.location.search === "?createApp=1");
   const [appDraftEnabled, setAppDraftEnabled] = useState(false);
-  const [activeChatId, setActiveChatId] = useState<string | null>(() => chatIdFromPath(window.location.pathname));
-  const [threadKey, setThreadKey] = useState<string>(() => chatIdFromPath(window.location.pathname) ?? "new");
+  const [view, setView] = useState(() => viewAt(0));
+  const { destination } = view;
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
   const [headingFocusChatId, setHeadingFocusChatId] = useState<string>();
@@ -607,13 +603,8 @@ function Shell() {
 
   const showLocation = useCallback(() => {
     navigation.current += 1;
-    const id = chatIdFromPath(window.location.pathname);
-    setActiveChatId(id);
+    setView(viewAt(navigation.current));
     setHeadingFocusChatId(undefined);
-    setThreadKey(id ?? `new-${Date.now()}`);
-    setActiveApp(appRoute());
-    setAgentsView(isAgentsRoute());
-    setAppBrief(window.location.search === "?createApp=1");
     setRailOpen(false);
   }, []);
 
@@ -625,6 +616,14 @@ function Shell() {
   function go(path: string) {
     if (window.location.pathname + window.location.search !== path) window.history.pushState(null, "", path);
     showLocation();
+  }
+
+  /** A new chat's first message created it: its URL replaces the draft's, and the same thread stays mounted. */
+  function promoteDraft(thread: string, chat: ChatSummary) {
+    const promoted: Destination = { kind: "chat", chatId: chat.id };
+    window.history.pushState(null, "", destinationPath(promoted));
+    setView({ destination: promoted, thread });
+    setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
   }
 
   async function startAgentChat(agentProfileId: string) {
@@ -671,15 +670,7 @@ function Shell() {
     title: name,
     href: `/shell/apps/${id}`,
   }));
-  const title = agentsView
-    ? "Agentes"
-    : activeApp === "list"
-      ? "Apps"
-      : activeApp
-        ? (apps?.find(({ id }) => id === activeApp)?.name ?? "App")
-        : activeChatId
-          ? (chats.find(({ id }) => id === activeChatId)?.title ?? "Chat")
-          : "Nuevo chat";
+  const current = railCurrent(destination);
   const settings = (
     <Dialog open={settingsOpen} onOpenChange={setSettingsOpen} title="Configuración" size="sm">
       <ThemeSettings presets={presets} preset={theme.preset} mode={theme.mode} onChange={changeTheme} />
@@ -729,12 +720,14 @@ function Shell() {
       <ShellFrame
         railOpen={railOpen}
         onRailOpenChange={setRailOpen}
-        title={title}
+        title={destinationTitle(destination, railChats, railApps)}
         actions={
-          !activeApp &&
-          !agentsView &&
-          activeChatId && (
-            <Button variant="outline" size="sm" onClick={() => setShareDialog({ kind: "chat", id: activeChatId })}>
+          destination.kind === "chat" && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setShareDialog({ kind: "chat", id: destination.chatId })}
+            >
               Compartir
             </Button>
           )
@@ -758,14 +751,14 @@ function Shell() {
               ) : undefined
             }
             logo={brand.logo}
-            views={[{ id: "agents", title: "Agentes", href: viewPaths.agents }]}
+            views={[{ id: "agents", title: "Agentes", href: agentsPath }]}
             chats={railChats}
             apps={railApps}
-            current={agentsView ? "agents" : (activeApp ?? activeChatId ?? undefined)}
+            current={current.row}
             onNew={() => go("/shell")}
             onSelect={(item) => go(item.href ?? "/shell")}
             appsHref="/shell/apps"
-            onCreateApp={appDraftEnabled ? () => go(viewPaths.createApp) : undefined}
+            onCreateApp={appDraftEnabled ? () => go(createAppPath) : undefined}
             footer={
               <>
                 <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
@@ -786,34 +779,30 @@ function Shell() {
         }
       >
         {logoutAlert}
-        {agentsView ? (
+        {destination.kind === "agents" ? (
           <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
-        ) : activeApp === "list" ? (
+        ) : destination.kind === "apps" ? (
           apps ? (
-            <AppList apps={apps} onCreate={appDraftEnabled ? () => go(viewPaths.createApp) : undefined} />
+            <AppList apps={apps} onCreate={appDraftEnabled ? () => go(createAppPath) : undefined} />
           ) : appsError ? (
             <p role="alert">No se pudieron cargar las apps.</p>
           ) : (
             <p role="status">Cargando apps…</p>
           )
-        ) : activeApp ? (
+        ) : destination.kind === "app" ? (
           <RunningApp
-            key={activeApp}
-            id={activeApp}
-            onShare={() => setShareDialog({ kind: "blueprint", id: activeApp })}
+            key={destination.appId}
+            id={destination.appId}
+            onShare={() => setShareDialog({ kind: "blueprint", id: destination.appId })}
           />
         ) : (
           <ChatThread
-            key={threadKey}
-            chatId={activeChatId}
+            key={view.thread}
+            chatId={destination.kind === "chat" ? destination.chatId : null}
             workspaceId={workspaceId}
-            appBrief={appDraftEnabled && appBrief}
-            focusHeading={headingFocusChatId === activeChatId}
-            onChatCreated={(chat) => {
-              window.history.pushState(null, "", `/shell/chats/${chat.id}`);
-              setActiveChatId(chat.id);
-              setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
-            }}
+            appBrief={appDraftEnabled && destination.kind === "new-chat" && destination.appBrief}
+            focusHeading={destination.kind === "chat" && headingFocusChatId === destination.chatId}
+            onChatCreated={(chat) => promoteDraft(view.thread, chat)}
             onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
             onBackToChats={() => go("/shell")}
           />
