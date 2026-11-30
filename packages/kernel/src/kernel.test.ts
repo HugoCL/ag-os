@@ -541,7 +541,37 @@ test("a call that precedes its invoke's result in the same tick settles before t
   assert.deepEqual(violations(store, org, guest.id).stops, []);
 });
 
-test("a call that names no invocation while the process starts stops it before startApp returns", async (t) => {
+for (const failing of ["recordCapabilityRefusal", "endProcess"] as const) {
+  test(`a violation stops the process even when ${failing} throws (control: with the audit working it stops too)`, async (t) => {
+    const { store, org, kernel, spawned, app } = fixture(t);
+    const control = await kernel.startApp(org, app("Control").id);
+    assert.deepEqual(await spawned[0]?.calls.call("made-up", "NOTES", "get", ["k"]), VIOLATION);
+    assert.equal(spawned[0]?.stops, 1, "control: the stop ran with a working audit");
+    assert.equal(store.getProcess(org, control.id)?.exitReason, "protocol_violation");
+
+    const guest = await kernel.startApp(org, app("Una").id);
+    const original = store[failing].bind(store) as (...args: never[]) => unknown;
+    let thrown = 0;
+    (store as unknown as Record<string, unknown>)[failing] = (...args: never[]) => {
+      if (failing === "endProcess" && args.length > 1 && (args as unknown[])[1] !== guest.id) return original(...args);
+      thrown++;
+      throw new Error("disk full");
+    };
+    await assert.rejects(spawned[1]?.calls.call("made-up", "NOTES", "get", ["k"]) as Promise<unknown>, /disk full/);
+    assert.equal(thrown, 1);
+    assert.equal(spawned[1]?.stops, 1, "the process was stopped although the audit write failed");
+    // A later forged call neither writes again nor stops again.
+    assert.deepEqual(await spawned[1]?.calls.call("again", "NOTES", "get", ["k"]), VIOLATION);
+    assert.equal(spawned[1]?.stops, 1);
+    await assert.rejects(kernel.invoke(org, guest.id, "get", ["k"]), { message: "Proceso no disponible." });
+  });
+}
+
+/** An app whose driver makes `during` calls while the process starts. No invoke is in flight then. */
+function startupFixture(
+  t: { after(fn: () => void | Promise<void>): void },
+  during: (calls: GuestCalls) => Promise<void>,
+) {
   const store = new Store(":memory:");
   const org = store.createOrg();
   const workspace = store.createWorkspace(org, "Taller");
@@ -549,14 +579,20 @@ test("a call that names no invocation while the process starts stops it before s
   const app = store.createApp(org, "Una", workspace.id, bundle.id, "container");
   const resource = store.createResource(org, workspace.id, "kv");
   store.createGrant(org, app.id, resource.id, "NOTES", ["get"]);
-  let stops = 0;
+  const stops = { count: 0 };
   const driver: RuntimeDriver = {
     runtime: "container",
     async spawn(_spec, calls) {
-      // The guest has not said ready yet, and no invoke is in flight.
-      assert.deepEqual(await calls.call("made-up", "NOTES", "get", ["k"]), VIOLATION);
+      await during(calls);
       const exited = new Promise<ExitReason>(() => {});
-      return { exited, invoke: async () => null, stop: async () => void stops++ };
+      return {
+        exited,
+        invoke: async (invocation, _method, args) => {
+          const result = await calls.call(invocation, "NOTES", "get", args);
+          return result.status === "done" ? result.value : result.status;
+        },
+        stop: async () => void stops.count++,
+      };
     },
     shutdown: async () => {},
   };
@@ -565,10 +601,30 @@ test("a call that names no invocation while the process starts stops it before s
     await kernel.shutdown();
     store.close();
   });
+  return { store, org, app, kernel, stops };
+}
+
+test("a call that names no invocation while the process starts stops it before startApp returns", async (t) => {
+  const { store, org, app, kernel, stops } = startupFixture(t, async (calls) => {
+    // The guest has not said ready yet, and no invoke is in flight.
+    assert.deepEqual(await calls.call("made-up", "NOTES", "get", ["k"]), VIOLATION);
+  });
   await assert.rejects(kernel.startApp(org, app.id), { message: "La app no pudo iniciar." });
-  assert.equal(stops, 1);
+  assert.equal(stops.count, 1);
   const [process] = store.listAudit(org).filter((event) => event.kind === "process.start");
   assert.ok(process);
   assert.equal(store.getProcess(org, process.subjectId as never)?.exitReason, "protocol_violation");
   assert.deepEqual(violations(store, org, process.subjectId).stops, [{ reason: "protocol_violation" }]);
+});
+
+// No id is live while a process starts: the kernel mints one only for an invoke, and an invoke needs a running process.
+// So the control is the same start without the forged call, followed by a call under the id of the first invoke.
+test("a start without a forged call is not stopped, and the first invoke's id is live (control)", async (t) => {
+  const { store, org, app, kernel, stops } = startupFixture(t, async () => {});
+  const process = await kernel.startApp(org, app.id);
+  assert.equal(stops.count, 0);
+  assert.equal(store.getProcess(org, process.id)?.state, "running");
+  assert.equal(await kernel.invoke(org, process.id, "get", ["k"]), null, "a call under the live id succeeds");
+  assert.equal(store.getProcess(org, process.id)?.state, "running");
+  assert.deepEqual(violations(store, org, process.id).stops, []);
 });

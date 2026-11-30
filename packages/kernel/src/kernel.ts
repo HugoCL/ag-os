@@ -86,10 +86,15 @@ export class Kernel {
       const ended = handle !== undefined && running?.invocations !== invocations;
       if (ended || violated) return;
       violated = true;
-      this.#store.recordCapabilityRefusal(org, process.id, binding, method, NO_INVOCATION.code);
       this.#running.delete(process.id);
-      this.#store.endProcess(scope, process.id, "protocol_violation");
+      // The teardown starts before the audit writes, so a write that throws cannot leave the process running. The
+      // error still reaches the driver, which answers the guest with `internal`.
       void handle?.stop().catch(() => {});
+      try {
+        this.#store.recordCapabilityRefusal(org, process.id, binding, method, NO_INVOCATION.code);
+      } finally {
+        this.#store.endProcess(scope, process.id, "protocol_violation");
+      }
     };
     const accept = async (live: Invocation, binding: string, method: string, args: JsonValue[]) => {
       const slot = limiter.acquire();
