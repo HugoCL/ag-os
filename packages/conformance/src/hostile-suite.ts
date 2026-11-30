@@ -39,6 +39,70 @@ async function waitProcessStopped(
   return getProcess();
 }
 
+// The probe of the row `call-invocation-not-in-flight`. On `container` a hostile App can write frames to its own
+// standard output, so it rewrites the invocation of the next `call` frame that the shim builds. `naming(null)` leaves the
+// live id in place and is the control.
+const PROBE = `
+export default class Probe {
+  constructor(env) {
+    this.env = env;
+  }
+
+  async naming(invocation) {
+    await this.env.NOTES.put("probe", "ok");
+    if (invocation !== null) {
+      const write = process.stdout.write;
+      process.stdout.write = function (chunk, ...rest) {
+        const frame = JSON.parse(String(chunk));
+        if (frame.type === "call") frame.invocation = invocation;
+        process.stdout.write = write;
+        return write.call(this, JSON.stringify(frame) + "\\n", ...rest);
+      };
+    }
+    return this.env.NOTES.get("probe");
+  }
+
+  async slow(key, ms) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    await this.env.NOTES.put(key, key);
+    return this.env.NOTES.get(key);
+  }
+
+  async fast(key) {
+    await this.env.NOTES.put(key, key);
+    return this.env.NOTES.get(key);
+  }
+}
+`;
+
+// On isolate an App reaches the raw capability stub through the env of its worker, and names any id it likes.
+const ISOLATE_PROBE = `
+import { env as raw } from "cloudflare:workers";
+
+export default class Probe {
+  constructor(env) {
+    this.env = env;
+  }
+
+  async naming(invocation) {
+    await this.env.NOTES.put("probe", "ok");
+    if (invocation === null) return this.env.NOTES.get("probe");
+    return raw.NOTES.call(invocation, "get", ["probe"]);
+  }
+
+  async slow(key, ms) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    await this.env.NOTES.put(key, key);
+    return this.env.NOTES.get(key);
+  }
+
+  async fast(key) {
+    await this.env.NOTES.put(key, key);
+    return this.env.NOTES.get(key);
+  }
+}
+`;
+
 export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = "container"): Promise<Row[]> {
   const rows: Row[] = [];
   const check = (id: string, ok: boolean, detail = "") => rows.push({ id, verdict: ok ? "PASS" : "FAIL", detail });
@@ -311,8 +375,9 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         `flood ok ${flood.ok} limited ${flood.rateLimited} | control ok ${ctrl.ok}`,
       );
 
+      // The flood runs inside one long invoke. A call that App code makes after its invoke returns never leaves the guest.
       const pFlood = await kernel.startApp(org, hostileAppDef.app.id);
-      await invoke(pFlood.id, "startCallFlood", [1000]);
+      const flooding = settle(invoke(pFlood.id, "callFlood", [5000]));
       await sleep(30);
       const latencies: number[] = [];
       for (let i = 0; i < 20; i++) {
@@ -322,6 +387,7 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         latencies.push(performance.now() - start);
       }
       await kernel.stopProcess(org, pFlood.id);
+      await flooding;
       const medianMs = percentile(latencies, 0.5);
       check(
         "hostile rate-limit-other-app-latency",
@@ -452,18 +518,80 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
       const putOk = (await invoke(survivor.id, "putNote", ["post", "intacto"])) === true;
       const getOk = (await invoke(survivor.id, "getNote", ["post"])) === "intacto";
       const outsideRefused = await settle(invoke(survivor.id, "callNotes", ["delete", ["post"]]));
-      const audited = store
-        .listAudit(org)
-        .some(
-          (event) =>
-            event.kind === "capability.call" &&
-            event.subjectId === survivor.id &&
-            JSON.stringify(event.detail) === '{"binding":"NOTES","method":"put","status":"done"}',
+      const audited = store.listAudit(org).some((event) => {
+        const detail = event.detail as { binding?: string; method?: string; status?: string } | undefined;
+        return (
+          event.kind === "capability.call" &&
+          event.subjectId === survivor.id &&
+          event.actorId === "local-owner" &&
+          detail?.binding === "NOTES" &&
+          detail.method === "put" &&
+          detail.status === "done"
         );
+      });
       check(
         "hostile survivor-passes-capabilities",
         putOk && getOk && outsideRefused.rejected && audited,
         `put ${putOk}, get ${getOk}, outsideRefused ${outsideRefused.rejected}, audited ${audited}`,
+      );
+    }
+
+    // 14. A call that names an invocation that is not in flight stops the process and is audited. The control names
+    // the live invocation.
+    {
+      const probe = s.app("Sonda", ["get", "put"], {
+        entry: "probe.js",
+        files: [{ path: "probe.js", bytes: new TextEncoder().encode(runtime === "isolate" ? ISOLATE_PROBE : PROBE) }],
+      });
+      const control = await kernel.startApp(org, probe.app.id);
+      const live = await settle(invoke(control.id, "naming", [null]));
+      await kernel.stopProcess(org, control.id);
+
+      const p = await kernel.startApp(org, probe.app.id);
+      const attempt = await settle(invoke(p.id, "naming", ["00000000-0000-4000-8000-000000000000"]));
+      const row = await waitProcessStopped(() => store.getProcess(org, p.id));
+      const audited = hasStopAudit(p.id, "protocol_violation");
+      const refusal = store
+        .listAudit(org)
+        .some(
+          (event) =>
+            event.kind === "capability.call" &&
+            event.subjectId === p.id &&
+            (event.detail as { code?: string } | undefined)?.code === "no_invocation",
+        );
+      guarded(
+        "hostile call-invocation-not-in-flight",
+        attempt.rejected && row?.exitReason === "protocol_violation" && audited && refusal,
+        !live.rejected && live.value === "ok",
+        `exit ${row?.exitReason} | stop audited ${audited} | refusal audited ${refusal} | control ${live.rejected ? live.message : JSON.stringify(live.value)}`,
+      );
+      const sibling = await invoke(survivor.id, "getNote", ["post"]);
+      check(
+        "hostile call-invocation-sibling-unaffected",
+        sibling === "intacto",
+        `sibling read ${JSON.stringify(sibling)}`,
+      );
+
+      // Two invocations of one process at once, the later one finishing first. Each calls through its own env.
+      const both = await kernel.startApp(org, probe.app.id);
+      const slow = invoke(both.id, "slow", ["slow", 150]);
+      await sleep(30);
+      const fast = await invoke(both.id, "fast", ["fast"]);
+      const late = await slow;
+      const recorded = store
+        .listAudit(org)
+        .filter(
+          (event) =>
+            event.kind === "capability.call" &&
+            event.subjectId === both.id &&
+            event.actorId === "local-owner" &&
+            (event.detail as { status?: string } | undefined)?.status === "done",
+        ).length;
+      await kernel.stopProcess(org, both.id);
+      check(
+        "hostile concurrent-invocations-own-env",
+        fast === "fast" && late === "slow" && recorded === 4,
+        `fast ${JSON.stringify(fast)} | slow ${JSON.stringify(late)} | audited calls ${recorded}`,
       );
     }
   } finally {
