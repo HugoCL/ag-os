@@ -545,6 +545,8 @@ function Shell() {
   const [appsError, setAppsError] = useState(false);
   const [appDraftEnabled, setAppDraftEnabled] = useState(false);
   const [view, setView] = useState(() => viewAt(0));
+  // The latest view, for a chat whose creation returns after the person moved on.
+  const viewRef = useRef(view);
   const { destination } = view;
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
@@ -603,7 +605,8 @@ function Shell() {
 
   const showLocation = useCallback(() => {
     navigation.current += 1;
-    setView(viewAt(navigation.current));
+    viewRef.current = viewAt(navigation.current);
+    setView(viewRef.current);
     setHeadingFocusChatId(undefined);
     setRailOpen(false);
   }, []);
@@ -618,11 +621,17 @@ function Shell() {
     showLocation();
   }
 
-  /** A new chat's first message created it: its URL replaces the draft's, and the same thread stays mounted. */
+  /**
+   * A new chat's first message created it: its URL replaces the draft's, and the same thread stays mounted. Only while
+   * that draft is still the view. Every navigation gives a new thread key, so a person who moved on keeps their place,
+   * and the chat answers in the background and joins the rail.
+   */
   function promoteDraft(thread: string, chat: ChatSummary) {
+    if (viewRef.current.thread !== thread) return;
     const promoted: Destination = { kind: "chat", chatId: chat.id };
     window.history.pushState(null, "", destinationPath(promoted));
-    setView({ destination: promoted, thread });
+    viewRef.current = { destination: promoted, thread };
+    setView(viewRef.current);
     setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
   }
 
