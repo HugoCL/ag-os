@@ -570,8 +570,12 @@ export class Flows {
         if (this.#busy.has(job.runId)) continue;
         if (!this.#due(job, now)) {
           if (!this.#unstartable.has(job.runId) && job.enabled !== 1) {
-            this.#pause(job);
-            paused = true;
+            try {
+              this.#pause(job);
+              paused = true;
+            } catch (error) {
+              this.#schedulePause(job, error);
+            }
           } else if (!this.#unstartable.has(job.runId) && job.notBefore > now) {
             earliest = earliest === undefined ? job.notBefore : Math.min(earliest, job.notBefore);
           }
@@ -585,8 +589,13 @@ export class Flows {
           })
           .finally(() => {
             this.#releaseBusy(job.runId);
-            this.#launch();
-            this.#wake(job.runId);
+            try {
+              this.#launch();
+            } catch {
+              // A pause the database refused is retried on the save backoff. Waking must still happen.
+            } finally {
+              this.#wake(job.runId);
+            }
           });
       }
       if (!paused) break;
@@ -682,7 +691,7 @@ export class Flows {
           if (persisted === "aborted") return;
           throw saveFailure(error);
         }
-        const outcome = await this.#waitOrGiveUp(attempt, error, undefined, job.runId);
+        const outcome = await this.#waitOrGiveUp(attempt, error, job.runId);
         if (outcome === "aborted") return;
       }
     }
@@ -742,17 +751,9 @@ export class Flows {
     }
   }
 
-  async #waitOrGiveUp(
-    index: number,
-    error: unknown,
-    onGiveUp?: () => void,
-    runId?: string,
-  ): Promise<"retry" | "aborted"> {
+  async #waitOrGiveUp(index: number, error: unknown, runId?: string): Promise<"retry" | "aborted"> {
     const delay = SAVE_BACKOFF_MS[index];
-    if (this.#closed || delay === undefined) {
-      if (!this.#closed) onGiveUp?.();
-      throw saveFailure(error);
-    }
+    if (this.#closed || delay === undefined) throw saveFailure(error);
     if (await this.#delay(delay, error, runId)) return "aborted";
     if (this.#closed) throw saveFailure(error);
     return "retry";
@@ -962,6 +963,32 @@ export class Flows {
       .run(this.#now(), job.orgId, job.runId);
     this.#resume(job.orgId, job.workspaceId);
     this.#releaseStart(job.runId);
+  }
+
+  /** The pause write is what frees the workspace. Keep retrying it on the save backoff until it lands or shutdown. */
+  #schedulePause(job: Job, error: unknown) {
+    this.#unstartable.add(job.runId);
+    void this.#retryPause(job, error);
+  }
+
+  async #retryPause(job: Job, error: unknown) {
+    for (let index = 0; ; index++) {
+      const delay = SAVE_BACKOFF_MS[index] ?? FAILURE_RETRY_MS;
+      try {
+        if (await this.#delay(delay, error, job.runId)) return;
+      } catch {
+        return;
+      }
+      if (this.#closed) return;
+      try {
+        this.#pause(job);
+        this.#launch();
+        return;
+      } catch (next) {
+        error = next;
+        this.#unstartable.add(job.runId);
+      }
+    }
   }
 
   #resume(orgId: string, workspaceId: string): string[] {

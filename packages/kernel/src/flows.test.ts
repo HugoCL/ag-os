@@ -1628,13 +1628,16 @@ test("a start failure is saved when storage recovers and frees the slot", async 
   let failingId = "";
   let nextId = "";
   let parkedId = "";
+  let waitingId = "";
   let blockedInvokes = 0;
   let nextInvokes = 0;
+  let resumedInvokes = 0;
   store.flows.bind(async (_scope, _appId, method, _args, actor, onInvocation) => {
-    const invocationId = `inv-${blockedInvokes + nextInvokes + 1}`;
+    const invocationId = `inv-${blockedInvokes + nextInvokes + resumedInvokes + 1}`;
     onInvocation(invocationId);
     if (actor.kind === "flow" && (actor.flowId === failingId || actor.flowId === parkedId)) blockedInvokes += 1;
     if (actor.kind === "flow" && actor.flowId === nextId) nextInvokes += 1;
+    if (actor.kind === "flow" && actor.flowId === waitingId) resumedInvokes += 1;
     return done({ method }, invocationId);
   });
   const spec = (appId: string) => ({
@@ -1647,22 +1650,29 @@ test("a start failure is saved when storage recovers and frees the slot", async 
   });
   const failing = store.flows.create(org, workspace.id, "Falla", spec(local.id));
   const next = store.flows.create(org, workspace.id, "Sigue", spec(following.id));
+  const waiting = store.flows.create(org, workspace.id, "Espera", spec(local.id));
   const parked = store.flows.create(org, otherWorkspace.id, "Quieta", spec(elsewhere.id));
   failingId = failing.id;
   nextId = next.id;
+  waitingId = waiting.id;
   parkedId = parked.id;
-  for (const item of [failing, next, parked]) await store.flows.enable(org, item.id);
+  for (const item of [failing, next, waiting, parked]) await store.flows.enable(org, item.id);
   const parkedRunId = randomUUID();
+  const waitingRunId = randomUUID();
   const now = Date.now();
-  db.prepare(
+  const insertRun = db.prepare(
     `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
-  ).run(org, parkedRunId, parked.id, parked.version, otherWorkspace.id, now, now);
+     VALUES (?, ?, ?, ?, ?, ?, 'null', ?, ?)`,
+  );
+  insertRun.run(org, parkedRunId, parked.id, parked.version, otherWorkspace.id, "active", now, now);
+  insertRun.run(org, waitingRunId, waiting.id, waiting.version, workspace.id, "paused", now, now);
   const insertStep = db.prepare(
     `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
   );
   insertStep.run(org, randomUUID(), parkedRunId, "start", 0);
   insertStep.run(org, randomUUID(), parkedRunId, "write", 1);
+  insertStep.run(org, randomUUID(), waitingRunId, "start", 0);
+  insertStep.run(org, randomUUID(), waitingRunId, "write", 1);
   const prepare = DatabaseSync.prototype.prepare;
   let recordFailure = false;
   t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
@@ -1688,12 +1698,14 @@ test("a start failure is saved when storage recovers and frees the slot", async 
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let pumpDone = false;
+  let pumpError: unknown;
   const pumping = store.flows.pump().then(
     () => {
       pumpDone = true;
     },
-    () => {
+    (error: unknown) => {
       pumpDone = true;
+      pumpError = error;
     },
   );
   await flush();
@@ -1721,11 +1733,15 @@ test("a start failure is saved when storage recovers and frees the slot", async 
   await flush();
   assert.equal(settled, 0, "the waiter stays until the failure is saved");
   assert.equal(blockedInvokes, 0, "the App is not invoked to record the failure");
+  assert.equal(resumedInvokes, 0, "control: the paused run stays parked while the slots are full");
   await assert.rejects(store.flows.run(org, failing.id, null), /flow_busy/);
   recordFailure = true;
   t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
-  for (let turn = 0; turn < 40 && (settled < MAX_IN_FLIGHT || !pumpDone); turn++) await flush();
+  for (let turn = 0; turn < 40 && (settled < MAX_IN_FLIGHT || !pumpDone || resumedInvokes < 1); turn++) {
+    await flush();
+  }
   assert.equal(pumpDone, true, "pump does not hang");
+  assert.equal(resumedInvokes, 1, "the paused run in the same workspace resumes exactly once");
   const errors = await Promise.all(pending);
   for (const error of errors) assert.match(String(error), /No se pudo guardar el paso/);
   const states = db.prepare("SELECT state FROM flow_run WHERE flow_id = ?").all(failing.id) as { state: string }[];
@@ -1738,5 +1754,105 @@ test("a start failure is saved when storage recovers and frees the slot", async 
   assert.equal((await store.flows.run(org, next.id, null)).state, "done");
   assert.equal(nextInvokes, 1, "a new run proceeds once the slot is free");
   assert.equal(blockedInvokes, 0);
+  assert.equal(resumedInvokes, 1);
+  assert.equal(
+    (db.prepare("SELECT state FROM flow_run WHERE id = ?").get(waitingRunId) as { state: string }).state,
+    "done",
+  );
+  assert.equal(pumpError, undefined, "pump resolves");
   await pumping;
+});
+
+test("a refused pause wakes the waiter and retries on the save backoff", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const other = app("Otra");
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  const sibling = store.flows.create(org, workspace.id, "Sigue", spec(other.id));
+  const victim = store.flows.create(org, workspace.id, "Pausa", spec(local.id));
+  await store.flows.enable(org, sibling.id);
+  await store.flows.enable(org, victim.id);
+  let held = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  store.flows.bind(async (_scope, _appId, _method, _args, _actor, onInvocation) => {
+    onInvocation(`inv-${held + 1}`);
+    held += 1;
+    await gate;
+    return { status: "busy" };
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  let siblingSettled = false;
+  let victimSettled = false;
+  const siblingRun = store.flows.run(org, sibling.id, null).then(
+    () => {
+      siblingSettled = true;
+    },
+    () => {
+      siblingSettled = true;
+    },
+  );
+  const victimRun = store.flows.run(org, victim.id, null).then(
+    () => {
+      victimSettled = true;
+    },
+    () => {
+      victimSettled = true;
+    },
+  );
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  for (let turn = 0; turn < 40 && held < 2; turn++) await flush();
+  assert.equal(held, 2, "control: both steps are in flight");
+  store.flows.disable(org, sibling.id);
+  store.flows.disable(org, victim.id);
+  let allowPause = false;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (
+      sql !== "UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'active'"
+    ) {
+      return statement;
+    }
+    const run = statement.run;
+    const ownerOf = prepare.call(this, "SELECT flow_id AS flowId FROM flow_run WHERE id = ?");
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      if (allowPause) return Reflect.apply(run, statement, args);
+      const runId = args[2];
+      const row = typeof runId === "string" ? (ownerOf.get(runId) as { flowId: string } | undefined) : undefined;
+      if (row?.flowId === victim.id) throw new Error("sqlite refuses");
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  release();
+  for (let turn = 0; turn < 40 && (!siblingSettled || !victimSettled); turn++) await flush();
+  assert.equal(siblingSettled, true, "control: an accepted pause wakes the waiter");
+  assert.equal(victimSettled, true, "a refused pause still wakes the waiter");
+  assert.deepEqual(unhandled, [], "the scheduler does not reject in the background");
+  const stateOf = (flowId: string) =>
+    (db.prepare("SELECT state FROM flow_run WHERE flow_id = ?").get(flowId) as { state: string }).state;
+  assert.equal(stateOf(sibling.id), "paused", "control: a pause the database accepts lands immediately");
+  assert.equal(stateOf(victim.id), "active", "control: the refused pause has not landed");
+  allowPause = true;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  for (let turn = 0; turn < 20 && stateOf(victim.id) !== "paused"; turn++) await flush();
+  assert.equal(stateOf(victim.id), "paused");
+  assert.equal(held, 2, "the App is not invoked again to pause the run");
+  await Promise.all([siblingRun, victimRun]);
 });
