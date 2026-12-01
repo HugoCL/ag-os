@@ -142,6 +142,34 @@ export const PROPOSAL_UNAVAILABLE = "Esa propuesta no está disponible.";
 const proposalUnavailable = () => new StoreInputError(PROPOSAL_UNAVAILABLE);
 /** The serialized FlowSpec of one proposal. The agent's tool has the same bound. */
 export const MAX_PROPOSAL_BYTES = 32_768;
+const MAX_PROPOSED_ARGUMENTS = 8;
+const MAX_PROPOSED_EDGES = 100;
+const isScalar = (value: JsonValue) => value === null || typeof value !== "object";
+
+/**
+ * The agent's tool limits that the full parser allows: no change trigger, scalar constants, at most 8 arguments a
+ * step and 100 edges. Only `propose` holds them; the owner may go past them on the canvas before confirming.
+ */
+function assertProposable(spec: FlowSpec) {
+  if (spec.edges.length > MAX_PROPOSED_EDGES) throw new StoreInputError("La propuesta tiene más de 100 aristas.");
+  for (const node of spec.nodes) {
+    if (node.kind === "trigger.change") {
+      throw new StoreInputError("Una propuesta no puede usar un disparador de cambios.");
+    }
+    if (node.kind === "app.invoke" && node.arguments.length > MAX_PROPOSED_ARGUMENTS) {
+      throw new StoreInputError("Un paso de la propuesta tiene más de 8 argumentos.");
+    }
+    const constants =
+      node.kind === "app.invoke"
+        ? node.arguments.flatMap((item) => ("constant" in item ? [item.constant] : []))
+        : node.kind === "branch"
+          ? node.cases.flatMap((item) => (item.value === undefined ? [] : [item.value]))
+          : [];
+    if (!constants.every(isScalar)) {
+      throw new StoreInputError("Una constante de la propuesta debe ser texto, número, booleano o null.");
+    }
+  }
+}
 const notRunnable = () => new StoreInputError("El flujo está deshabilitado.");
 const flowBusy = () => new StoreInputError("El workspace no admite otra ejecución (flow_busy).");
 const TRIGGER_POLL_MS = 1_000;
@@ -420,6 +448,7 @@ export class Flows {
         .get(user.orgId, user.id, chatId) as { workspaceId: string } | undefined;
       if (!chat) throw new StoreInputError("Chat no disponible.");
       const parsed = this.#parseSpec(user.orgId, chat.workspaceId, spec);
+      assertProposable(parsed);
       const text = JSON.stringify(parsed);
       if (Buffer.byteLength(text) > MAX_PROPOSAL_BYTES)
         throw new StoreInputError("La propuesta de flujo es demasiado grande.");

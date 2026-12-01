@@ -166,6 +166,89 @@ test("a hostile FlowSpec is refused and stores no proposal", (t) => {
   assert.equal(f.store.flows.propose(f.owner, chatId, valid).state, "proposed", "control: the valid spec is stored");
 });
 
+test("propose holds the agent tool's limits that the full parser allows, and confirm still takes them", (t) => {
+  const f = fixture(t);
+  const appId = f.app("Lista");
+  const resourceId = f.store.createResource(f.owner, f.workspace.id, "kv").id;
+  const chatId = f.chat();
+  const withArguments = (args: unknown[]) => ({
+    ...flowOf(appId),
+    nodes: [
+      { id: "inicio", kind: "trigger.manual" },
+      { ...invoke(appId, "paso0"), arguments: args },
+    ],
+  });
+  const branchOn = (value: unknown) => ({
+    version: 1,
+    nodes: [
+      { id: "inicio", kind: "trigger.manual" },
+      {
+        id: "elegir",
+        kind: "branch",
+        cases: [{ read: { source: "input", pointer: "/a" }, compare: "equals", value, to: "paso0" }],
+      },
+      invoke(appId, "paso0"),
+    ],
+    edges: [
+      { from: "inicio", to: "elegir" },
+      { from: "elegir", to: "paso0" },
+    ],
+  });
+  // A chain of approvals from the trigger, plus edges that skip ahead from the trigger, up to `count` edges.
+  const edges = (count: number) => {
+    const ids = ["inicio", ...Array.from({ length: 49 }, (_, index) => `aprobar${index}`)];
+    const chain = ids.slice(1).map((to, index) => ({ from: ids[index] as string, to }));
+    const skips = ids.slice(2).flatMap((to, index) => ids.slice(0, index + 1).map((from) => ({ from, to })));
+    return {
+      version: 1,
+      nodes: [{ id: "inicio", kind: "trigger.manual" }, ...ids.slice(1).map((id) => ({ id, kind: "approval" }))],
+      edges: [...chain, ...skips].slice(0, count),
+    };
+  };
+  const change = {
+    version: 1,
+    nodes: [
+      { id: "inicio", kind: "trigger.change", watch: { kind: "kv", resourceId, keys: ["items"] } },
+      invoke(appId, "paso0"),
+    ],
+    edges: [{ from: "inicio", to: "paso0" }],
+  };
+  const constant = { constant: "x" };
+  const limits: [string, unknown, unknown, string][] = [
+    ["a change trigger", change, flowOf(appId), "Una propuesta no puede usar un disparador de cambios."],
+    [
+      "an object constant",
+      withArguments([{ constant: { a: 1 } }]),
+      withArguments([{ constant: "a" }, { constant: 1 }, { constant: true }, { constant: null }]),
+      "Una constante de la propuesta debe ser texto, número, booleano o null.",
+    ],
+    [
+      "an array constant in a branch",
+      branchOn([1]),
+      branchOn(1),
+      "Una constante de la propuesta debe ser texto, número, booleano o null.",
+    ],
+    [
+      "9 arguments",
+      withArguments(Array.from({ length: 9 }, () => constant)),
+      withArguments(Array.from({ length: 8 }, () => constant)),
+      "Un paso de la propuesta tiene más de 8 argumentos.",
+    ],
+    ["101 edges", edges(101), edges(100), "La propuesta tiene más de 100 aristas."],
+  ];
+  for (const [label, refused, accepted, message] of limits) {
+    assert.ok(f.store.flows.create(f.owner, f.workspace.id, label, refused), `the full parser takes ${label}`);
+    assert.throws(() => f.store.flows.propose(f.owner, chatId, refused), refusal(message), label);
+    assert.equal(f.count("flow_proposal"), 0, label);
+    const control = f.store.flows.propose(f.owner, chatId, accepted);
+    assert.equal(control.state, "proposed", `control at the limit of ${label}`);
+    f.db.prepare("DELETE FROM flow_proposal").run();
+  }
+  // The owner may still add a change trigger on the canvas before confirming.
+  const proposal = f.store.flows.propose(f.owner, chatId, flowOf(appId));
+  assert.equal(f.store.flows.confirmProposal(f.owner, proposal.id, "Cambios", change).enabled, false);
+});
+
 test("an App of another workspace is refused, and an App of the chat's workspace is accepted", (t) => {
   const f = fixture(t);
   const mine = f.app("Mía");
