@@ -93,7 +93,7 @@ const OPERATIONS: Record<
 };
 
 const RENDERER = `<!doctype html>
-<html lang="es">
+<html lang="es" data-renderer="notes">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>App</title>
 <link rel="stylesheet" href="/.agos/renderer.css"><script type="module" src="/.agos/renderer.js"></script></head>
 <body><main>
@@ -103,11 +103,13 @@ const RENDERER = `<!doctype html>
 </main></body></html>`;
 
 /**
- * What the trusted renderer and the checklist page share: one view of the App that reloads through its route on
- * `stale`, one load at a time, and closes with "Ya no tienes acceso a esta app." when the person loses the App.
- * `render` shows a view and `path` is its route. The live client is `gateway-live.js`.
+ * Both renderers, in one module the Gateway serves on every host. The access-checked HTML sets `data-renderer` to
+ * `notes` or `checklist`. One view reloads through that route on `stale`, one load at a time, and closes with
+ * "Ya no tienes acceso a esta app." when the person loses the App. The live client is `gateway-live.js`.
  */
-const PAGE_JS = (path: string, render: string) => `import { liveViews, lostAccess, serialLoads } from "/.agos/live.js";
+const APP_JS = `import { liveViews, lostAccess, serialLoads } from "/.agos/live.js";
+const checklist = document.documentElement?.dataset.renderer === "checklist";
+const path = checklist ? "/.agos/api/view" : "/.agos/api/list";
 const heading = document.querySelector("h1");
 const list = document.getElementById("notes");
 const status = document.getElementById("status");
@@ -117,7 +119,58 @@ const failure = async (response) =>
 let lost = false;
 let failed = false;
 let watch;
-${render}
+const showNotes = (notes) =>
+  list.replaceChildren(...notes.map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+const showChecklist = (view) => {
+  heading.textContent = view.title;
+  list.replaceChildren(...view.items.map(({ text, done }, index) => {
+    const item = document.createElement("li");
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = done;
+    input.addEventListener("change", () => {
+      input.disabled = true;
+      act("toggle", { index, done: input.checked }).catch((error) => {
+        input.checked = done;
+        input.disabled = false;
+        status.textContent = error.message;
+      });
+    });
+    label.append(input, " " + text);
+    item.append(label);
+    return item;
+  }));
+  form.hidden = view.items.length >= 20;
+};
+const show = checklist ? showChecklist : showNotes;
+if (checklist) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = form.querySelector("button");
+    button.disabled = true;
+    try {
+      await act("add", { text: form.text.value });
+      form.reset();
+      status.textContent = "";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+} else {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await act("add", { text: form.text.value });
+      form.reset();
+      status.textContent = "Nota guardada.";
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  });
+}
 /** The view on screen, as its JSON. A reload that changes nothing leaves the page alone, focus included. */
 let shown;
 const changes = document.getElementById("changes");
@@ -152,7 +205,7 @@ function lose() {
 const loads = serialLoads(async () => {
   try {
     const live = watch?.live();
-    const response = await fetch(live ? "${path}?live=" + live : "${path}");
+    const response = await fetch(live ? (checklist ? "/.agos/api/view?live=" : "/.agos/api/list?live=") + live : path);
     if (await lostAccess(response)) {
       lose();
       return true;
@@ -190,22 +243,6 @@ const act = async (action, body) => {
   void loads.now();
 };`;
 
-const RENDERER_JS = PAGE_JS(
-  "/.agos/api/list",
-  `const show = (notes) =>
-  list.replaceChildren(...notes.map((text) => Object.assign(document.createElement("li"), { textContent: text })));
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  try {
-    await act("add", { text: form.text.value });
-    form.reset();
-    status.textContent = "Nota guardada.";
-  } catch (error) {
-    status.textContent = error.message;
-  }
-});`,
-);
-
 const RENDERER_CSS = `body{font-family:system-ui,sans-serif;margin:0;background:#f5f5f4;color:#1c1917}
 main{max-width:36rem;margin:3rem auto;padding:1.5rem;background:#fff;border-radius:.75rem;box-shadow:0 1px 3px #0002}
 header{display:flex;justify-content:space-between;align-items:center}form#add{display:flex;gap:.5rem}
@@ -213,49 +250,12 @@ form#add[hidden]{display:none}
 input{flex:1;padding:.5rem;font:inherit}button{padding:.5rem .9rem;font:inherit;cursor:pointer}li{padding:.35rem 0}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}`;
 
-const CHECKLIST = RENDERER.replace(">Notas</h1>", ">Lista de tareas</h1>").replace(
-  '<input name="text" maxlength="500" placeholder="Nueva nota" aria-label="Nueva nota"',
-  '<input name="text" maxlength="120" placeholder="Nueva tarea" aria-label="Nueva tarea"',
-);
-const CHECKLIST_JS = PAGE_JS(
-  "/.agos/api/view",
-  `const show = (view) => {
-  heading.textContent = view.title;
-  list.replaceChildren(...view.items.map(({ text, done }, index) => {
-    const item = document.createElement("li");
-    const label = document.createElement("label");
-    const input = document.createElement("input");
-    input.type = "checkbox";
-    input.checked = done;
-    input.addEventListener("change", () => {
-      input.disabled = true;
-      act("toggle", { index, done: input.checked }).catch((error) => {
-        input.checked = done;
-        input.disabled = false;
-        status.textContent = error.message;
-      });
-    });
-    label.append(input, " " + text);
-    item.append(label);
-    return item;
-  }));
-  form.hidden = view.items.length >= 20;
-};
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = form.querySelector("button");
-  button.disabled = true;
-  try {
-    await act("add", { text: form.text.value });
-    form.reset();
-    status.textContent = "";
-  } catch (error) {
-    status.textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
-});`,
-);
+const CHECKLIST = RENDERER.replace('data-renderer="notes"', 'data-renderer="checklist"')
+  .replace(">Notas</h1>", ">Lista de tareas</h1>")
+  .replace(
+    '<input name="text" maxlength="500" placeholder="Nueva nota" aria-label="Nueva nota"',
+    '<input name="text" maxlength="120" placeholder="Nueva tarea" aria-label="Nueva tarea"',
+  );
 
 const CHECKLIST_OPERATIONS = {
   "/.agos/api/view": { method: "GET", readOnly: true, args: () => [] },
@@ -317,17 +317,26 @@ export function createAppGateway(options: {
       "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
     const origin = hosts.get(request.headers.host?.toLowerCase() ?? "");
-    const publication = origin ? access.route(origin) : undefined;
-    if (!origin || !publication || !request.url?.startsWith("/") || request.url.startsWith("//")) {
+    if (!origin || !request.url?.startsWith("/") || request.url.startsWith("//")) {
       return response.writeHead(404).end();
     }
+    const url = new URL(request.url, origin);
+    // The renderer and the live client are static and hold no App data. Every configured host serves the same bytes,
+    // with or without a publication, so a page whose App was unpublished after the HTML arrived can still say so.
+    // The HTML, which was access-checked, selects the renderer. The URLs are not content-hashed.
+    if (request.method === "GET" && (url.pathname === "/.agos/renderer.js" || url.pathname === "/.agos/live.js")) {
+      response.setHeader("Cache-Control", bootstrapCacheControl(url.pathname));
+      const script = url.pathname === "/.agos/live.js" ? LIVE_JS : APP_JS;
+      return response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(script);
+    }
+    const publication = access.route(origin);
+    if (!publication) return response.writeHead(404).end();
     const secure = origin.startsWith("https:");
     const sessionName = secure ? "__Host-agos_app" : "agos_app";
     const loginName = secure ? "__Host-agos_app_login" : "agos_app_login";
     const attemptName = secure ? "__Host-agos_app_oidc" : "agos_app_oidc";
     const cookie = (name: string, value: string, ttl: number) =>
       `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}${secure ? "; Secure" : ""}`;
-    const url = new URL(request.url, origin);
     const refuse = (status: 401 | 403, reason: string, html = false) => {
       access.refused(publication, reason);
       if (!html) return response.writeHead(status).end();
@@ -434,15 +443,6 @@ export function createAppGateway(options: {
 
     if (request.method === "GET" && url.pathname === "/.agos/renderer.css") {
       return response.writeHead(200, { "content-type": "text/css; charset=utf-8" }).end(RENDERER_CSS);
-    }
-
-    // The renderer and the live client are static and hold no App data. They load without an App session, so a
-    // session that ends after the HTML arrives can still show that access was lost. Their URLs are not content-hashed.
-    if (request.method === "GET" && (url.pathname === "/.agos/renderer.js" || url.pathname === "/.agos/live.js")) {
-      response.setHeader("Cache-Control", bootstrapCacheControl(url.pathname));
-      const script =
-        url.pathname === "/.agos/live.js" ? LIVE_JS : access.isChecklist(publication) ? CHECKLIST_JS : RENDERER_JS;
-      return response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(script);
     }
 
     const value = readCookie(request, sessionName);

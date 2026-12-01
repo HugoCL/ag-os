@@ -1337,6 +1337,67 @@ test("a session that ends after the HTML arrives still loads the renderer, and t
   assert.equal(stream.status, 401);
   assert.equal(list.headers["cache-control"], "no-store");
   assert.equal(bare.headers["cache-control"], "no-store");
+  assert.match(
+    await pageTextAfterLoad(g, renderer.body, client.body, owner.cookie),
+    /Ya no tienes acceso a esta app\./,
+  );
+});
+
+test("an unpublish after the HTML arrives still loads the bootstrap modules, and the page shows the loss of access", async (t) => {
+  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: NEVER } });
+  const owner = await g.open(NOTES, OWNER);
+  const html = await g.app(NOTES, "/", owner.cookie);
+  assert.equal(html.status, 200);
+  assert.match(html.body, /src="\/\.agos\/renderer\.js"/);
+  g.store.appAccess.publish(g.store.localOrg(), new Map<string, AppId>());
+  const renderer = await g.app(NOTES, "/.agos/renderer.js");
+  const client = await g.app(NOTES, "/.agos/live.js");
+  assert.equal(renderer.status, 200, "the renderer loads after the App is unpublished");
+  assert.equal(client.status, 200, "the live client loads after the App is unpublished");
+  const stranger = "https://stranger.apps.test";
+  assert.equal((await g.app(stranger, "/.agos/renderer.js")).status, 404, "control: another host gets nothing");
+  assert.equal((await g.app(stranger, "/.agos/live.js")).status, 404);
+  assert.match(
+    await pageTextAfterLoad(g, renderer.body, client.body, owner.cookie),
+    /Ya no tienes acceso a esta app\./,
+  );
+});
+
+/** The headers a browser can compare, without the clock. */
+function presented(reply: Reply) {
+  const headers = { ...reply.headers };
+  delete headers.date;
+  return headers;
+}
+
+test("a checklist origin and a notes origin serve the same bootstrap modules", async (t) => {
+  const g = await setup(t, { checklist: true });
+  const notesModule = await g.app(OTHER, "/.agos/renderer.js");
+  const checklistModule = await g.app(NOTES, "/.agos/renderer.js");
+  assert.equal(notesModule.status, 200);
+  assert.equal(checklistModule.status, 200);
+  assert.equal(checklistModule.body, notesModule.body);
+  assert.deepEqual(presented(checklistModule), presented(notesModule));
+  const notesClient = await g.app(OTHER, "/.agos/live.js");
+  const checklistClient = await g.app(NOTES, "/.agos/live.js");
+  assert.equal(checklistClient.body, notesClient.body);
+  assert.deepEqual(presented(checklistClient), presented(notesClient));
+  const notes = await g.open(OTHER, OWNER);
+  const checklist = await g.open(NOTES, OWNER);
+  const notesPage = await g.app(OTHER, "/", notes.cookie);
+  const checklistPage = await g.app(NOTES, "/", checklist.cookie);
+  assert.match(notesPage.body, /data-renderer="notes"/, "control: the notes HTML selects its renderer");
+  assert.match(checklistPage.body, /data-renderer="checklist"/);
+  assert.notEqual(notesPage.body, checklistPage.body);
+});
+
+/** Loads the bootstrap the way the page does, and returns the text on screen. */
+async function pageTextAfterLoad(
+  g: { app: (origin: string, path: string, cookie?: string, init?: { method?: string }) => Promise<Reply> },
+  renderer: string,
+  client: string,
+  cookie: string,
+) {
   const page = fakeAppPage();
   const realFetch = globalThis.fetch;
   const realSetTimeout = globalThis.setTimeout;
@@ -1350,7 +1411,7 @@ test("a session that ends after the HTML arrives still loads the renderer, and t
     const reply = await g.app(
       NOTES,
       `${url.pathname}${url.search}`,
-      owner.cookie,
+      cookie,
       init?.method ? { method: init.method } : {},
     );
     return new Response(reply.body, { status: reply.status });
@@ -1361,8 +1422,8 @@ test("a session that ends after the HTML arrives still loads the renderer, and t
     return handle;
   }) as typeof setTimeout;
   try {
-    const liveUrl = `data:text/javascript;charset=utf-8,${encodeURIComponent(`// ${randomUUID()}\n${client.body}`)}`;
-    const source = renderer.body.replace('from "/.agos/live.js"', `from ${JSON.stringify(liveUrl)}`);
+    const liveUrl = `data:text/javascript;charset=utf-8,${encodeURIComponent(`// ${randomUUID()}\n${client}`)}`;
+    const source = renderer.replace('from "/.agos/live.js"', `from ${JSON.stringify(liveUrl)}`);
     await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(source)}`);
     for (
       const end = Date.now() + 2_000;
@@ -1375,8 +1436,8 @@ test("a session that ends after the HTML arrives still loads the renderer, and t
     globalThis.setTimeout = realSetTimeout;
     globals.document = previousDocument;
   }
-  assert.match(page.text(), /Ya no tienes acceso a esta app\./);
-});
+  return page.text();
+}
 
 /** The nodes the trusted renderer touches while it shows that the person lost the App. */
 function fakeAppPage() {
