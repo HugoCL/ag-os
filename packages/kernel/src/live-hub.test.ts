@@ -43,7 +43,7 @@ function writeOf(entry: Parameters<ChangeSetBuilder["add"]>[0], app: AppId = APP
 }
 
 function setup(options: Partial<LiveHubOptions> = {}) {
-  mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   const audits: { kind: string; subject: string; detail: JsonValue; actor: string }[] = [];
   const sequences: { app: number; resources: Map<string, number> } = { app: 0, resources: new Map([["r1", 0]]) };
   const hub = new LiveHub({
@@ -52,7 +52,7 @@ function setup(options: Partial<LiveHubOptions> = {}) {
     ...options,
   });
   /** A browser tab: its stream, its events, and whether the kernel closed it. */
-  function tab(user = person("ana"), session = "session-a") {
+  function tab(user = person("ana"), session = "session-a", sessionExpires?: number) {
     const events: LiveEvent[] = [];
     const sink = { active: true, closed: false };
     const handlers: LiveSink = {
@@ -61,6 +61,7 @@ function setup(options: Partial<LiveHubOptions> = {}) {
         sink.closed = true;
       },
       sessionActive: () => sink.active,
+      ...(sessionExpires === undefined ? {} : { sessionExpires }),
     };
     const opened = hub.openStream(user, binding(session), handlers);
     assert.notEqual(opened, "limit");
@@ -223,6 +224,24 @@ test("a session that expires with no write ends its live views at the next sweep
   assert.deepEqual(ana.ended(), [{ type: "ended", live, reason: "session_ended" }]);
   assert.equal(ana.sink.closed, true);
   assert.equal(hub.end({ session: "session-a" }, "signed_out"), 0);
+});
+
+test("a session ends its live views at its deadline, with no write and no sweep", () => {
+  const { tab } = setup({ sweepMs: 600_000, recheckMs: 600_000 });
+  const ana = tab(person("ana"), "session-a", 30_000);
+  const later = tab(person("ben"), "session-b", 90_000);
+  const live = ana.open();
+  later.open();
+  // The session store says the session ended once its deadline passes.
+  ana.sink.active = false;
+  mock.timers.tick(29_999);
+  assert.deepEqual(ana.ended(), []);
+  mock.timers.tick(1);
+  assert.deepEqual(ana.ended(), [{ type: "ended", live, reason: "session_ended" }]);
+  assert.equal(ana.sink.closed, true);
+  // The control: a session whose deadline has not come keeps its stream.
+  assert.deepEqual(later.ended(), []);
+  assert.equal(later.sink.closed, false);
 });
 
 test("a logout ends every live view of that session at once, and no other", () => {

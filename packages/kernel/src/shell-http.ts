@@ -180,7 +180,15 @@ export function createShell(
   origin: string,
   store: Pick<
     Store,
-    "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints" | "agentProfiles" | "isAgentProfileOff" | "live"
+    | "chats"
+    | "appDrafts"
+    | "appAccess"
+    | "chatShares"
+    | "blueprints"
+    | "agentProfiles"
+    | "isAgentProfileOff"
+    | "live"
+    | "identity"
   >,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
@@ -285,6 +293,7 @@ export function createShell(
           },
           close: () => response.end(),
           sessionActive: () => oidc.sessionActive(session),
+          sessionExpires: store.identity.sessionExpires(user.orgId, session),
         });
         if (opened === "closed") return response.writeHead(503).end();
         if (opened === "limit") {

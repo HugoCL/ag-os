@@ -34,9 +34,15 @@ export type LiveEvent = { type: "stale"; live: string } | { type: "ended"; live:
 
 /**
  * Where a stream's events go. `send` may throw when the connection is gone, and the hub then closes the stream.
- * `sessionActive` asks about the session that opened the stream.
+ * `sessionActive` asks about the session that opened the stream, and `sessionExpires` is when that session ends, in
+ * milliseconds since the epoch. The hub ends the stream at that moment, with no write and no sweep.
  */
-export type LiveSink = { send(event: LiveEvent): void; close(): void; sessionActive(): boolean };
+export type LiveSink = {
+  send(event: LiveEvent): void;
+  close(): void;
+  sessionActive(): boolean;
+  sessionExpires?: number | undefined;
+};
 
 /** Who may use a stream: the session that opened it, the surface that serves it, and its origin. */
 export type LiveBinding = { session: string; surface: "shell" | "gateway"; origin: string };
@@ -76,6 +82,8 @@ type Stream = {
   binding: LiveBinding;
   sink: LiveSink;
   views: Map<string, View>;
+  /** Ends the stream when its session reaches its deadline. */
+  expiry: NodeJS.Timeout | undefined;
 };
 
 type View = {
@@ -95,6 +103,9 @@ type View = {
   started: number;
   applied: number;
 };
+
+/** The longest delay that `setTimeout` takes. A session lasts at most a day. */
+const MAX_DELAY_MS = 2 ** 31 - 1;
 
 /** A stream ends with an `ended` event for each live view and its connection closed, or because it is already gone. */
 const TOLD = { notify: true, close: true };
@@ -168,7 +179,15 @@ export class LiveHub {
     const person = `${user.orgId}:${user.id}`;
     if ((this.#streamsOf.get(person) ?? 0) >= this.#limits.streamsPerUser) return "limit";
     const id = randomBytes(32).toString("base64url");
-    this.#streams.set(id, { id, user, binding: { ...binding }, sink, views: new Map() });
+    const stream: Stream = { id, user, binding: { ...binding }, sink, views: new Map(), expiry: undefined };
+    if (sink.sessionExpires !== undefined) {
+      const delay = Math.min(Math.max(sink.sessionExpires - Date.now(), 0), MAX_DELAY_MS);
+      stream.expiry = setTimeout(() => {
+        // The sweep stays the backstop for a session that ends any other way.
+        if (!this.#sessionActive(stream)) this.#endStream(stream, "session_ended", TOLD);
+      }, delay).unref();
+    }
+    this.#streams.set(id, stream);
     this.#streamsOf.set(person, (this.#streamsOf.get(person) ?? 0) + 1);
     this.#startTimers();
     return { id };
@@ -417,6 +436,7 @@ export class LiveHub {
     if (this.#streams.get(stream.id) !== stream) return;
     // Out of the table first, so that a sink that throws while it gets the events cannot end the stream twice.
     this.#streams.delete(stream.id);
+    clearTimeout(stream.expiry);
     this.#decrement(this.#streamsOf, `${stream.user.orgId}:${stream.user.id}`);
     for (const view of [...stream.views.values()]) this.#endView(view, reason, notify);
     if (close) {
