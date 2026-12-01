@@ -1,4 +1,4 @@
-import { type FormEvent, type Ref, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, type Ref, useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
 import {
@@ -65,56 +65,78 @@ const failureOf = async (response: Response, fallback: string): Promise<Failure>
   ineligible: response.status === 409,
 });
 
-export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose: () => void }) {
-  const [preview, setPreview] = useState<Preview>();
-  const [grants, setGrants] = useState<Grant[]>();
-  const [failure, setFailure] = useState<Failure>();
-  const [issued, setIssued] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const grantList = useRef<HTMLUListElement>(null);
+/** Sharing one chat or app: its preview loads, the owner names a recipient, and a private link comes back. */
+export type LinkState =
+  | { step: "loading" }
+  | { step: "unavailable"; failure: Failure }
+  | { step: "recipient"; preview: Preview; sending: boolean; failure?: Failure }
+  | { step: "issued"; preview: Preview; link: string; copied: boolean };
 
-  const { id, kind } = target;
-  const blueprint = kind === "blueprint";
-  const sharedPath = blueprint ? "/shell/shared-blueprints" : "/shell/shared-chats";
-  const endpoint = blueprint
-    ? id
-      ? `/shell/api/apps/${id}/blueprint`
-      : "/shell/api/blueprint-grants"
-    : id
-      ? `/shell/api/chats/${id}/share`
-      : "/shell/api/share-grants";
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      setFailure(undefined);
-      const fallback = "No se pudo cargar la información para compartir.";
-      try {
-        const response = await fetch(endpoint, { signal: signal ?? null });
-        if (!response.ok) {
-          const failure = await failureOf(response, fallback);
-          if (!signal?.aborted) setFailure(failure);
-        } else if (id) {
-          setPreview((await response.json()) as Preview);
-        } else {
-          setGrants(((await response.json()) as { grants: Grant[] }).grants);
-        }
-      } catch {
-        if (!signal?.aborted) setFailure({ message: fallback, ineligible: false });
-      }
-    },
-    [id, endpoint],
-  );
+/** The links already sent, each revocable until it is revoked. */
+export type GrantsState =
+  | { step: "loading" }
+  | { step: "failed"; failure: Failure }
+  | { step: "listed"; grants: Grant[]; revoking: boolean; failure?: Failure };
+type Listed = Extract<GrantsState, { step: "listed" }>;
+
+const loadFallback = "No se pudo cargar la información para compartir.";
+
+/** GETs what a share dialog shows. `undefined` means the dialog closed first. */
+async function loadShare<T>(
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ data: T } | { failure: Failure } | undefined> {
+  try {
+    const response = await fetch(path, { signal: signal ?? null });
+    if (response.ok) return { data: (await response.json()) as T };
+    const failure = await failureOf(response, loadFallback);
+    return signal?.aborted ? undefined : { failure };
+  } catch {
+    return signal?.aborted ? undefined : { failure: { message: loadFallback, ineligible: false } };
+  }
+}
+
+/** Loads when the dialog opens; closing it aborts the request. */
+function useLoad(load: (signal?: AbortSignal) => Promise<void>) {
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+}
+
+export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose: () => void }) {
+  return target.id ? (
+    <ShareLink kind={target.kind} id={target.id} onClose={onClose} />
+  ) : (
+    <ShareGrants kind={target.kind} onClose={onClose} />
+  );
+}
+
+function ShareLink({ kind, id, onClose }: { kind: ShareTarget["kind"]; id: string; onClose: () => void }) {
+  const [state, setState] = useState<LinkState>({ step: "loading" });
+  const blueprint = kind === "blueprint";
+  const endpoint = blueprint ? `/shell/api/apps/${id}/blueprint` : `/shell/api/chats/${id}/share`;
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      setState({ step: "loading" });
+      const result = await loadShare<Preview>(endpoint, signal);
+      if (!result) return;
+      setState(
+        "data" in result
+          ? { step: "recipient", preview: result.data, sending: false }
+          : { step: "unavailable", failure: result.failure },
+      );
+    },
+    [endpoint],
+  );
+  useLoad(load);
 
   async function issue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!preview || busy) return;
-    setBusy(true);
-    setFailure(undefined);
+    if (state.step !== "recipient" || state.sending) return;
+    const { preview } = state;
+    setState({ step: "recipient", preview, sending: true });
     const email = String(new FormData(event.currentTarget).get("email") ?? "").trim();
     const fallback = "No se pudo crear el enlace.";
     try {
@@ -124,23 +146,69 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
         body: JSON.stringify({ email, version: preview.version }),
       });
       if (!response.ok) {
-        if (response.status === 409) setPreview(undefined);
-        return setFailure(await failureOf(response, fallback));
+        const failure = await failureOf(response, fallback);
+        return setState(
+          response.status === 409
+            ? { step: "unavailable", failure }
+            : { step: "recipient", preview, sending: false, failure },
+        );
       }
-      const { id } = (await response.json()) as { id: string };
-      flushSync(() => setIssued(new URL(`${sharedPath}/${id}`, window.location.origin).href));
+      const { id: grant } = (await response.json()) as { id: string };
+      const sharedPath = blueprint ? "/shell/shared-blueprints" : "/shell/shared-chats";
+      const link = new URL(`${sharedPath}/${grant}`, window.location.origin).href;
+      flushSync(() => setState({ step: "issued", preview, link, copied: false }));
       // The recipient field went away with its form; a person who sent from it lands on the link.
       if (document.activeElement === document.body) document.getElementById("share-link")?.focus();
     } catch {
-      setFailure({ message: fallback, ineligible: false });
-    } finally {
-      setBusy(false);
+      setState({ step: "recipient", preview, sending: false, failure: { message: fallback, ineligible: false } });
     }
   }
 
+  function copy() {
+    if (state.step !== "issued") return;
+    void navigator.clipboard
+      .writeText(state.link)
+      .then(() => setState((current) => (current.step === "issued" ? { ...current, copied: true } : current)))
+      .catch(() => document.getElementById("share-link")?.focus());
+  }
+
+  return (
+    <ShareLinkView
+      kind={kind}
+      state={state}
+      onRecheck={() => void load()}
+      onIssue={(event) => void issue(event)}
+      onCopy={copy}
+      onClose={onClose}
+    />
+  );
+}
+
+function ShareGrants({ kind, onClose }: { kind: ShareTarget["kind"]; onClose: () => void }) {
+  const [state, setState] = useState<GrantsState>({ step: "loading" });
+  const grantList = useRef<HTMLUListElement>(null);
+  const blueprint = kind === "blueprint";
+  const endpoint = blueprint ? "/shell/api/blueprint-grants" : "/shell/api/share-grants";
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      setState({ step: "loading" });
+      const result = await loadShare<{ grants: Grant[] }>(endpoint, signal);
+      if (!result) return;
+      setState(
+        "data" in result
+          ? { step: "listed", grants: result.data.grants, revoking: false }
+          : { step: "failed", failure: result.failure },
+      );
+    },
+    [endpoint],
+  );
+  useLoad(load);
+
+  const listed = (next: (state: Listed) => Listed) =>
+    setState((current) => (current.step === "listed" ? next(current) : current));
+
   async function revoke(id: string) {
-    setBusy(true);
-    setFailure(undefined);
+    listed(({ grants }) => ({ step: "listed", grants, revoking: true }));
     try {
       const response = await fetch(`/shell/api/${blueprint ? "shared-blueprints" : "shared-chats"}/${id}`, {
         method: "DELETE",
@@ -148,118 +216,51 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
       if (!response.ok) throw new Error();
       // Revocar acceso goes away with the grant; focus stays on its row, which now says the access is revoked.
       flushSync(() =>
-        setGrants((current) =>
-          current?.map((grant) => (grant.id === id ? { ...grant, revokedAt: Date.now() } : grant)),
-        ),
+        listed(({ grants }) => ({
+          step: "listed",
+          revoking: false,
+          grants: grants.map((grant) => (grant.id === id ? { ...grant, revokedAt: Date.now() } : grant)),
+        })),
       );
       grantList.current?.querySelector<HTMLElement>(`[data-grant="${id}"]`)?.focus();
     } catch {
-      setFailure({ message: "No se pudo revocar el acceso.", ineligible: false });
-    } finally {
-      setBusy(false);
+      listed(({ grants }) => ({
+        step: "listed",
+        grants,
+        revoking: false,
+        failure: { message: "No se pudo revocar el acceso.", ineligible: false },
+      }));
     }
   }
 
-  function copy() {
-    void navigator.clipboard
-      .writeText(issued)
-      .then(() => setCopied(true))
-      .catch(() => document.getElementById("share-link")?.focus());
-  }
-
   return (
-    <ShareDialogView
+    <ShareGrantsView
       kind={kind}
-      sharing={Boolean(id)}
-      preview={preview}
-      grants={grants}
-      failure={failure}
-      issued={issued}
-      copied={copied}
-      busy={busy}
+      state={state}
       grantList={grantList}
-      onRecheck={() => void load()}
-      onIssue={(event) => void issue(event)}
-      onCopy={copy}
+      onRetry={() => void load()}
       onRevoke={(grant) => void revoke(grant)}
       onClose={onClose}
     />
   );
 }
 
-export type ShareDialogViewProps = {
-  kind: ShareTarget["kind"];
-  /** Sharing one chat or app, rather than listing the links already sent. */
-  sharing: boolean;
-  preview: Preview | undefined;
-  grants: Grant[] | undefined;
-  failure: Failure | undefined;
-  issued: string;
-  copied: boolean;
-  busy: boolean;
-  grantList?: Ref<HTMLUListElement>;
-  onRecheck: () => void;
-  onIssue: (event: FormEvent<HTMLFormElement>) => void;
-  onCopy: () => void;
-  onRevoke: (grant: string) => void;
-  onClose: () => void;
-};
-
 const shareForm = "share-form";
 
-/**
- * What the owner sees: what the copy includes, then the recipient, then one ink button that names the outcome.
- * Stateless, so every state renders under test.
- */
-export function ShareDialogView({
-  kind,
-  sharing,
-  preview,
-  grants,
-  failure,
-  issued,
-  copied,
-  busy,
-  grantList,
-  onRecheck,
-  onIssue,
-  onCopy,
-  onRevoke,
+/** The frame both share dialogs use: Cancelar or Cerrar closes natively, then at most one ink button. */
+function ShareFrame({
+  title,
+  closeLabel,
+  outcome,
   onClose,
-}: ShareDialogViewProps) {
-  const blueprint = kind === "blueprint";
-  const title = blueprint
-    ? sharing
-      ? "Compartir como Blueprint"
-      : "Accesos a Blueprints"
-    : sharing
-      ? "Compartir chat"
-      : "Accesos compartidos";
-  const alert = failure && (
-    <Alert
-      role="alert"
-      tone={failure.ineligible ? "warning" : "destructive"}
-      title={failure.message}
-      action={
-        (sharing ? !preview : !grants) ? (
-          <Button variant="outline" size="sm" onClick={onRecheck}>
-            {sharing ? "Volver a comprobar" : "Reintentar"}
-          </Button>
-        ) : undefined
-      }
-    />
-  );
-  const outcome = issued ? (
-    <Button key="outcome" icon="copy" onClick={onCopy}>
-      Copiar enlace
-    </Button>
-  ) : (
-    preview && (
-      <Button key="outcome" type="submit" form={shareForm} aria-disabled={busy || undefined}>
-        Crear enlace privado
-      </Button>
-    )
-  );
+  children,
+}: {
+  title: string;
+  closeLabel: "Cancelar" | "Cerrar";
+  outcome?: ReactNode;
+  onClose: () => void;
+  children: ReactNode;
+}) {
   return (
     <Dialog
       open
@@ -273,131 +274,236 @@ export function ShareDialogView({
         <>
           <form method="dialog">
             <Button type="submit" variant="outline">
-              {sharing && !issued ? "Cancelar" : "Cerrar"}
+              {closeLabel}
             </Button>
           </form>
           {outcome}
         </>
       }
     >
-      {!failure && !preview && !grants && (
+      {children}
+    </Dialog>
+  );
+}
+
+function ShareLoading({ height }: { height: string }) {
+  return (
+    <>
+      <p className="ag-hint" role="status">
+        Cargando…
+      </p>
+      <Skeleton height={height} radius="var(--radius-lg)" />
+    </>
+  );
+}
+
+function FailureAlert({ failure, action }: { failure: Failure; action?: ReactNode }) {
+  return (
+    <Alert role="alert" tone={failure.ineligible ? "warning" : "destructive"} title={failure.message} action={action} />
+  );
+}
+
+export type ShareLinkViewProps = {
+  kind: ShareTarget["kind"];
+  state: LinkState;
+  onRecheck: () => void;
+  onIssue: (event: FormEvent<HTMLFormElement>) => void;
+  onCopy: () => void;
+  onClose: () => void;
+};
+
+/**
+ * Sharing one chat or app: what the copy includes, then the recipient, then one ink button that names the outcome.
+ * Stateless, so every state renders under test.
+ */
+export function ShareLinkView({ kind, state, onRecheck, onIssue, onCopy, onClose }: ShareLinkViewProps) {
+  const outcome =
+    state.step === "issued" ? (
+      <Button key="outcome" icon="copy" onClick={onCopy}>
+        Copiar enlace
+      </Button>
+    ) : state.step === "recipient" ? (
+      <Button key="outcome" type="submit" form={shareForm} aria-disabled={state.sending || undefined}>
+        Crear enlace privado
+      </Button>
+    ) : undefined;
+  return (
+    <ShareFrame
+      title={kind === "blueprint" ? "Compartir como Blueprint" : "Compartir chat"}
+      closeLabel={state.step === "issued" ? "Cerrar" : "Cancelar"}
+      outcome={outcome}
+      onClose={onClose}
+    >
+      {state.step === "loading" && <ShareLoading height="9rem" />}
+      {state.step === "unavailable" && (
+        <FailureAlert
+          failure={state.failure}
+          action={
+            <Button variant="outline" size="sm" onClick={onRecheck}>
+              Volver a comprobar
+            </Button>
+          }
+        />
+      )}
+      {(state.step === "recipient" || state.step === "issued") && (
         <>
-          <p className="ag-hint" role="status">
-            Cargando…
-          </p>
-          <Skeleton height={sharing ? "9rem" : "3.5rem"} radius="var(--radius-lg)" />
+          <SharePreview preview={state.preview} />
+          {state.step === "recipient" && (
+            <>
+              {state.failure && <FailureAlert failure={state.failure} />}
+              <form id={shareForm} onSubmit={onIssue}>
+                <Field
+                  label="Correo del destinatario"
+                  hint="El destinatario debe haber iniciado sesión en tu organización."
+                >
+                  <Input
+                    id="share-email"
+                    name="email"
+                    type="text"
+                    inputMode="email"
+                    pattern=".+@.+"
+                    required
+                    maxLength={254}
+                  />
+                </Field>
+              </form>
+            </>
+          )}
         </>
       )}
-      {!preview && alert}
-      {preview && (
-        <>
-          {"spec" in preview ? (
-            <div className="share-terms">
-              <p>
-                El destinatario podrá instalar una copia vacía en su propio espacio de trabajo. No se compartirán tus
-                tareas ni tu historial.
-              </p>
-              <p>
-                Si revocas el acceso, el destinatario no podrá ver el Blueprint ni instalar otra copia. Las copias ya
-                instaladas seguirán funcionando.
-              </p>
-            </div>
-          ) : (
-            <div className="share-terms">
-              <p>Se compartirá solo esta copia de texto. No incluye futuros mensajes ni acceso al chat original.</p>
-              {preview.sources.length > 0 && (
-                <Alert tone="warning">
-                  <p>
-                    Este chat leyó datos de estas fuentes. Solo podrá abrir la copia quien pueda leerlas directamente.
-                    Si pierde ese acceso, no podrá volver a abrir la copia.
-                  </p>
-                  <ul aria-label="Fuentes del chat">
-                    {preview.sources.map((label) => (
-                      <li key={label}>{label}</li>
-                    ))}
-                  </ul>
-                </Alert>
-              )}
-            </div>
-          )}
-          {/* biome-ignore lint/a11y/noNoninteractiveTabindex: the copy scrolls inside the dialog, and Safari does not focus a scroll container on its own. */}
-          <section className="share-preview" aria-labelledby="share-preview-title" tabIndex={0}>
-            <h3 className="ag-card-title" id="share-preview-title">
-              {"spec" in preview ? preview.spec.title : preview.snapshot.title}
-            </h3>
-            {"spec" in preview ? (
-              <BlueprintDetails spec={preview.spec} />
-            ) : (
-              <SnapshotTranscript snapshot={preview.snapshot} />
-            )}
-          </section>
-          {alert}
-          {!issued && (
-            <form id={shareForm} onSubmit={onIssue}>
-              <Field
-                label="Correo del destinatario"
-                hint="El destinatario debe haber iniciado sesión en tu organización."
-              >
-                <Input
-                  id="share-email"
-                  name="email"
-                  type="text"
-                  inputMode="email"
-                  pattern=".+@.+"
-                  required
-                  maxLength={254}
-                />
-              </Field>
-            </form>
-          )}
-        </>
-      )}
-      {issued && (
+      {state.step === "issued" && (
         <div className="share-issued">
           <p className="ag-hint" role="status">
-            {copied ? "Enlace copiado." : "Envía este enlace al destinatario que elegiste."}
+            {state.copied ? "Enlace copiado." : "Envía este enlace al destinatario que elegiste."}
           </p>
           <Field label="Enlace privado">
-            <Input id="share-link" value={issued} readOnly onFocus={(event) => event.currentTarget.select()} />
+            <Input id="share-link" value={state.link} readOnly onFocus={(event) => event.currentTarget.select()} />
           </Field>
         </div>
       )}
-      {grants &&
-        (grants.length ? (
-          <ul ref={grantList} className="share-grants">
-            {grants.map((grant) => (
-              <li key={grant.id} data-grant={grant.id} tabIndex={-1}>
-                <div className="share-grant">
-                  <strong>{grant.title}</strong>
-                  <span>{grant.recipientEmail}</span>
-                  <span className="ag-hint">
-                    Creado el{" "}
-                    <time dateTime={new Date(grant.createdAt).toISOString()}>{grantDate.format(grant.createdAt)}</time>
-                    {" · Ref. "}
-                    {grant.id.slice(0, 8)}
-                  </span>
-                </div>
-                {grant.revokedAt ? (
-                  <Badge>Acceso revocado</Badge>
-                ) : (
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    aria-disabled={busy || undefined}
-                    onClick={() => onRevoke(grant.id)}
-                  >
-                    Revocar acceso
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="ag-muted">
-            {blueprint ? "Todavía no has compartido ningún Blueprint." : "Todavía no has compartido ningún chat."}
+    </ShareFrame>
+  );
+}
+
+/** What the copy includes and the copy itself, read before the recipient is chosen. */
+function SharePreview({ preview }: { preview: Preview }) {
+  return (
+    <>
+      {"spec" in preview ? (
+        <div className="share-terms">
+          <p>
+            El destinatario podrá instalar una copia vacía en su propio espacio de trabajo. No se compartirán tus tareas
+            ni tu historial.
           </p>
-        ))}
-    </Dialog>
+          <p>
+            Si revocas el acceso, el destinatario no podrá ver el Blueprint ni instalar otra copia. Las copias ya
+            instaladas seguirán funcionando.
+          </p>
+        </div>
+      ) : (
+        <div className="share-terms">
+          <p>Se compartirá solo esta copia de texto. No incluye futuros mensajes ni acceso al chat original.</p>
+          {preview.sources.length > 0 && (
+            <Alert tone="warning">
+              <p>
+                Este chat leyó datos de estas fuentes. Solo podrá abrir la copia quien pueda leerlas directamente. Si
+                pierde ese acceso, no podrá volver a abrir la copia.
+              </p>
+              <ul aria-label="Fuentes del chat">
+                {preview.sources.map((label) => (
+                  <li key={label}>{label}</li>
+                ))}
+              </ul>
+            </Alert>
+          )}
+        </div>
+      )}
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: the copy scrolls inside the dialog, and Safari does not focus a scroll container on its own. */}
+      <section className="share-preview" aria-labelledby="share-preview-title" tabIndex={0}>
+        <h3 className="ag-card-title" id="share-preview-title">
+          {"spec" in preview ? preview.spec.title : preview.snapshot.title}
+        </h3>
+        {"spec" in preview ? (
+          <BlueprintDetails spec={preview.spec} />
+        ) : (
+          <SnapshotTranscript snapshot={preview.snapshot} />
+        )}
+      </section>
+    </>
+  );
+}
+
+export type ShareGrantsViewProps = {
+  kind: ShareTarget["kind"];
+  state: GrantsState;
+  grantList?: Ref<HTMLUListElement>;
+  onRetry: () => void;
+  onRevoke: (grant: string) => void;
+  onClose: () => void;
+};
+
+/** The links already sent, newest first, with Revocar acceso on each live one. Stateless, like `ShareLinkView`. */
+export function ShareGrantsView({ kind, state, grantList, onRetry, onRevoke, onClose }: ShareGrantsViewProps) {
+  const blueprint = kind === "blueprint";
+  return (
+    <ShareFrame
+      title={blueprint ? "Accesos a Blueprints" : "Accesos compartidos"}
+      closeLabel="Cerrar"
+      onClose={onClose}
+    >
+      {state.step === "loading" && <ShareLoading height="3.5rem" />}
+      {state.step === "failed" && (
+        <FailureAlert
+          failure={state.failure}
+          action={
+            <Button variant="outline" size="sm" onClick={onRetry}>
+              Reintentar
+            </Button>
+          }
+        />
+      )}
+      {state.step === "listed" && (
+        <>
+          {state.failure && <FailureAlert failure={state.failure} />}
+          {state.grants.length ? (
+            <ul ref={grantList} className="share-grants">
+              {state.grants.map((grant) => (
+                <li key={grant.id} data-grant={grant.id} tabIndex={-1}>
+                  <div className="share-grant">
+                    <strong>{grant.title}</strong>
+                    <span>{grant.recipientEmail}</span>
+                    <span className="ag-hint">
+                      Creado el{" "}
+                      <time dateTime={new Date(grant.createdAt).toISOString()}>
+                        {grantDate.format(grant.createdAt)}
+                      </time>
+                      {" · Ref. "}
+                      {grant.id.slice(0, 8)}
+                    </span>
+                  </div>
+                  {grant.revokedAt ? (
+                    <Badge>Acceso revocado</Badge>
+                  ) : (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      aria-disabled={state.revoking || undefined}
+                      onClick={() => onRevoke(grant.id)}
+                    >
+                      Revocar acceso
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="ag-muted">
+              {blueprint ? "Todavía no has compartido ningún Blueprint." : "Todavía no has compartido ningún chat."}
+            </p>
+          )}
+        </>
+      )}
+    </ShareFrame>
   );
 }
 
