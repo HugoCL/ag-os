@@ -137,6 +137,15 @@ export function SourceCitations({
   const request = useRef<AbortController | undefined>(undefined);
   const shown = useRef<SourceLabel>(undefined);
   const excerpt = useRef<HTMLParagraphElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+
+  /** A failed load replaces the excerpt with an Alert; focus waiting on the excerpt moves to what the Alert leaves. */
+  function fail(why: "missing" | "transient") {
+    const waiting = document.activeElement === excerpt.current;
+    flushSync(() => setFailure(why));
+    if (waiting) (retryButton.current ?? closeButton.current)?.focus();
+  }
 
   function close() {
     request.current?.abort();
@@ -159,14 +168,14 @@ export function SourceCitations({
       const response = await fetch(`/shell/api/source-results/${encodeURIComponent(reference.id)}`, {
         signal: controller.signal,
       });
-      if (response.status === 404) return setFailure("missing");
+      if (response.status === 404) return fail("missing");
       if (!response.ok) throw new Error();
       const data = (await response.json()) as { label: string; excerpt: string; rows?: SourceRow[] };
       if (controller.signal.aborted) return;
       setDetail({ label: data.label, text: data.excerpt });
       if (data.rows?.length) setResult({ id: reference.id, rows: data.rows });
     } catch {
-      if (!controller.signal.aborted) setFailure("transient");
+      if (!controller.signal.aborted) fail("transient");
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -225,7 +234,7 @@ export function SourceCitations({
         title={detail.label}
         footer={
           <>
-            <Button variant="outline" aria-disabled={pending || undefined} onClick={close}>
+            <Button ref={closeButton} variant="outline" aria-disabled={pending || undefined} onClick={close}>
               Cerrar fuente
             </Button>
             {result && chatId && (
@@ -242,7 +251,7 @@ export function SourceCitations({
             title={failure === "missing" ? "Fuente no disponible." : "No se pudo cargar el extracto."}
             action={
               failure === "transient" && (
-                <Button variant="outline" size="sm" onClick={retry}>
+                <Button ref={retryButton} variant="outline" size="sm" onClick={retry}>
                   Reintentar
                 </Button>
               )
