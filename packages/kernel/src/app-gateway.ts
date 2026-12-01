@@ -90,8 +90,8 @@ const RENDERER = `<!doctype html>
 <link rel="stylesheet" href="/.agos/renderer.css"><script type="module" src="/.agos/renderer.js"></script></head>
 <body><main>
 <header><h1 tabindex="-1">Notas</h1><form method="post" action="/.agos/logout"><button>Salir</button></form></header>
-<form id="add"><input name="text" maxlength="500" placeholder="Nueva nota" required autocomplete="off"><button>Agregar</button></form>
-<p id="status" role="status"></p><ul id="notes"></ul>
+<form id="add"><input name="text" maxlength="500" placeholder="Nueva nota" aria-label="Nueva nota" required autocomplete="off"><button>Agregar</button></form>
+<p id="status" role="status"></p><p id="changes" class="sr" role="status"></p><ul id="notes"></ul>
 </main></body></html>`;
 
 /**
@@ -112,9 +112,14 @@ let watch;
 ${render}
 /** The view on screen, as its JSON. A reload that changes nothing leaves the page alone, focus included. */
 let shown;
-const display = (view) => {
+const changes = document.getElementById("changes");
+/** Shows a view. A reload that changes what is on screen came from someone else, and assistive tech hears it once. */
+const display = (view, reloaded) => {
   const text = JSON.stringify(view);
   if (text === shown) return;
+  // The same text again would not be heard, so a second change alternates a trailing space.
+  if (reloaded && shown !== undefined)
+    changes.textContent = changes.textContent === "La lista cambió." ? "La lista cambió.\u00a0" : "La lista cambió.";
   shown = text;
   // A checkbox that had focus keeps it in the new list, by its place.
   const focused = [...list.querySelectorAll("input")].indexOf(document.activeElement);
@@ -130,6 +135,7 @@ function lose() {
   form.remove();
   list.remove();
   status.remove();
+  changes.remove();
   const alert = Object.assign(document.createElement("p"), { textContent: "Ya no tienes acceso a esta app." });
   alert.setAttribute("role", "alert");
   heading.parentElement.after(alert);
@@ -148,7 +154,7 @@ const loads = serialLoads(async () => {
       failed = true;
       return false;
     }
-    display(await response.json());
+    display(await response.json(), true);
     // A load that works replaces the error of an earlier one. The result of an action stays.
     if (failed) status.textContent = "";
     failed = false;
@@ -196,11 +202,12 @@ const RENDERER_CSS = `body{font-family:system-ui,sans-serif;margin:0;background:
 main{max-width:36rem;margin:3rem auto;padding:1.5rem;background:#fff;border-radius:.75rem;box-shadow:0 1px 3px #0002}
 header{display:flex;justify-content:space-between;align-items:center}form#add{display:flex;gap:.5rem}
 form#add[hidden]{display:none}
-input{flex:1;padding:.5rem;font:inherit}button{padding:.5rem .9rem;font:inherit;cursor:pointer}li{padding:.35rem 0}`;
+input{flex:1;padding:.5rem;font:inherit}button{padding:.5rem .9rem;font:inherit;cursor:pointer}li{padding:.35rem 0}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}`;
 
 const CHECKLIST = RENDERER.replace(">Notas</h1>", ">Lista de tareas</h1>").replace(
-  '<input name="text" maxlength="500" placeholder="Nueva nota"',
-  '<input name="text" maxlength="120" placeholder="Nueva tarea"',
+  '<input name="text" maxlength="500" placeholder="Nueva nota" aria-label="Nueva nota"',
+  '<input name="text" maxlength="120" placeholder="Nueva tarea" aria-label="Nueva tarea"',
 );
 const CHECKLIST_JS = PAGE_JS(
   "/.agos/api/view",
