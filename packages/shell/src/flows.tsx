@@ -442,7 +442,7 @@ export function FlowEditor({
           tone="warning"
           action={
             <Button size="sm" variant="outline" onClick={() => change(discardDrafts(canvas))}>
-              Descartar los valores no válidos
+              Descartar
             </Button>
           }
         >
