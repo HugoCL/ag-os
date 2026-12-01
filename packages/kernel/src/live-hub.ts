@@ -321,16 +321,17 @@ export class LiveHub {
   /**
    * A write set committed. Each live view whose last render read something it changed starts its window. A write to the
    * whole App may be a grant or a revoke, so the live views of that App take its grants again: the reload that it pushes
-   * may fail before its render starts.
+   * may fail before its render starts. The write set does not tell a grant from other writes to the whole App, so the
+   * grants are looked up once per write, for all the live views of the App, whether the lookup works or not.
    */
   written(writeSet: ChangeSet): void {
     const { orgId, appId } = writeSet;
     const lifecycle = writeSet.entries.some(({ kind }) => kind === "app");
-    let granted: ReadonlySet<string> | undefined;
+    let granted: { now: ReadonlySet<string> | undefined } | undefined;
     for (const view of this.#views.values()) {
       if (lifecycle && view.app === appId && view.stream.user.orgId === orgId) {
-        granted ??= this.#granted(orgId, appId);
-        if (granted) view.granted = granted;
+        granted ??= { now: this.#granted(orgId, appId) };
+        if (granted.now) view.granted = granted.now;
       }
       if (!reaches(writeSet, view)) continue;
       view.marked = true;

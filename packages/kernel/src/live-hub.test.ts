@@ -522,6 +522,31 @@ test("a revoke stops a live view from refreshing for a resource its last render 
   }
 });
 
+test("a write to the whole App looks up its grants once for all its live views, though the lookup fails", () => {
+  for (const fails of [true, false]) {
+    mock.timers.reset();
+    let calls = 0;
+    let failing = false;
+    const { hub, tab } = setup({
+      sequences: () => {
+        calls++;
+        if (failing) throw new Error("store");
+        return { app: 0, resources: new Map([["r1", 0]]) };
+      },
+    });
+    const views = ["ana", "ben", "eva"].map((name) => {
+      const user = tab(person(name), `session-${name}`);
+      return { user, live: user.open() };
+    });
+    failing = fails;
+    calls = 0;
+    hub.written(writeOf({ kind: "app" }));
+    assert.equal(calls, 1, fails ? "a failed lookup is not tried again for each view" : "one lookup");
+    mock.timers.tick(100);
+    for (const { user, live } of views) assert.deepEqual(user.stale(), [{ type: "stale", live }]);
+  }
+});
+
 test("a render that ended after a newer one does not replace its read set", () => {
   const { hub, tab } = setup();
   const ana = tab();
