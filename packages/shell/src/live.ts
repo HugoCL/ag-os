@@ -75,20 +75,22 @@ export function createLiveViews(deps: LiveDeps) {
   let failures = 0;
   let retry: unknown = null;
   let linger: unknown = null;
-  /** The opens and closes of each App, one after another. */
+  /** The opens and closes of each App on each stream, one after another. */
   const queues = new Map<string, Promise<void>>();
 
   /**
-   * Runs the step after the earlier opens and closes of the same App. The kernel holds one live view per App on a
-   * stream and an open replaces it, so an older open that reached it last would take the place of the newer one.
+   * Runs the step after the earlier opens and closes of the same App on the same stream. The kernel holds one live view
+   * per App on a stream and an open replaces it, so an older open that reached it last would take the place of the
+   * newer one. Another stream holds its own live views, so an open stuck on an old stream holds nothing back.
    */
-  function serial(appId: string, step: () => Promise<void>) {
+  function serial(on: string | null, appId: string, step: () => Promise<void>) {
+    const key = `${on} ${appId}`;
     // With nothing before it, the step starts at once, so a close as the page goes still sends its request.
-    const before = queues.get(appId);
+    const before = queues.get(key);
     const run = (before ? before.then(step) : step()).catch(() => {});
-    queues.set(appId, run);
+    queues.set(key, run);
     void run.finally(() => {
-      if (queues.get(appId) === run) queues.delete(appId);
+      if (queues.get(key) === run) queues.delete(key);
     });
   }
 
@@ -103,12 +105,12 @@ export function createLiveViews(deps: LiveDeps) {
     const live = view.live;
     if (!live) return;
     view.live = null;
-    serial(view.appId, () => remove(view.appId, live));
+    serial(stream, view.appId, () => remove(view.appId, live));
   }
 
   function open(view: View) {
     const on = stream;
-    serial(view.appId, () => opening(view, on));
+    serial(on, view.appId, () => opening(view, on));
   }
 
   async function opening(view: View, on: string | null) {

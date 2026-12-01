@@ -286,6 +286,28 @@ for (const order of ["oldest", "newest"] as const) {
   });
 }
 
+test("an open stuck on a stream that ended does not hold the open on the next stream", async () => {
+  const f = fixture();
+  f.holdOpens();
+  const a = f.watch("a");
+  await tick();
+  f.stream("s1");
+  await tick();
+  f.streams[0]?.end();
+  await tick();
+  f.fire();
+  await tick();
+  f.stream("s2");
+  await tick();
+  await tick();
+  assert.equal(f.requests.filter((request) => request === "POST /shell/api/apps/a/live").length, 2);
+  // The new stream's open reaches the kernel while the old one is still stuck.
+  f.held.pop()?.();
+  for (let step = 0; step < 6; step++) await tick();
+  assert.equal(a.live(), f.hub.get("a"));
+  assert.ok(a.live());
+});
+
 test("serverEvents reads events split across chunks and skips keepalives", async () => {
   const chunks = ["event: st", 'ale\ndata: {"live":"x"}\n', "\n: keepalive\n\n", 'data: {"a":1}\r\n\r\n'];
   const body = new ReadableStream<Uint8Array>({
