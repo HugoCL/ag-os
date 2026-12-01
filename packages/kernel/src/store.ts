@@ -270,12 +270,13 @@ export class Store {
       audit: (org, kind, subject, detail, actor) => void this.#appendAudit(org, kind, subject, detail, actor),
       sequences: (org, app) => this.changeSequences(org, app),
     });
-    // A Shell does not serve a published App, so a publish ends the live views of that App there.
+    // A Shell does not serve a published App, so a publish ends the live views of that App there. An unpublish or a
+    // change of its sign-in ends its App sessions, and with them its live views on the App Gateway.
     this.appAccess = new AppAccess(
       this.#db,
       (...args) => this.#appendAudit(...args),
       options.clock,
-      (org, app) => void this.live.end({ org, app }, "published"),
+      (org, app, reason) => void this.live.end({ org, app }, reason),
     );
     const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) =>
       this.#write(() => {

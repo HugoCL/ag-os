@@ -7,8 +7,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
-import type { AppId, JsonValue } from "@ag-os/protocol";
+import type { AppId, Identity, JsonValue } from "@ag-os/protocol";
+import { sha256 } from "@ag-os/protocol";
 import { createAppGateway } from "./app-gateway.ts";
+import type { LiveEvent } from "./live-hub.ts";
 import { Store } from "./store.ts";
 
 const OLD = "https://old-issuer.test";
@@ -179,4 +181,76 @@ test("a failed audit insert keeps the App session when it ends", (t) => {
     WHEN NEW.kind = 'app_session.end' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
   assert.throws(() => store.appAccess.endSession(origin, value), /audit unavailable/);
   assert.equal(typeof store.appAccess.authorize(origin, value), "object");
+});
+
+/** A live view of the App open on the App Gateway, as a tab on its origin holds it. */
+function gatewayView(store: Store, owner: Identity, origin: string, value: string, app: AppId) {
+  const events: LiveEvent[] = [];
+  const binding = { session: sha256(value), surface: "gateway" as const, origin };
+  const stream = store.live.openStream(owner, binding, {
+    send: (event) => void events.push(event),
+    close() {},
+    sessionActive: () => typeof store.appAccess.authorize(origin, value) !== "string",
+  });
+  assert.equal(typeof stream, "object");
+  const view = store.live.openView((stream as { id: string }).id, owner, binding, app, () => ({
+    status: "allowed",
+    level: "owner",
+  }));
+  assert.equal(typeof view, "object");
+  const live = (view as { id: string }).id;
+  return { events, ended: [{ type: "ended", live, reason: "session_ended" }] };
+}
+
+test("an unpublish ends the live views of that App at once, after it commits, and a publish that rolls back ends none", (t) => {
+  const origin = "https://notes.apps.example";
+  const { store, org, owner, app, routes, session } = fixture(t, origin);
+  t.after(() => store.live.close());
+  const view = gatewayView(store, owner, origin, session("a"), app.id);
+  // The controls: the same routes again end nothing, and a publish that fails rolls the unpublish back with it.
+  store.appAccess.publish(org, routes);
+  assert.throws(() => store.appAccess.publish(org, new Map([["https://other.apps.example", "missing" as AppId]])));
+  assert.equal(store.appAccess.route(origin)?.appId, app.id);
+  assert.deepEqual(view.events, []);
+  store.appAccess.publish(org, new Map());
+  assert.deepEqual(view.events, [{ ...view.ended[0], reason: "unpublished" }]);
+});
+
+test("a provider switch, an unlinked identity, and a removed provider end the live views of the App at once", (t) => {
+  const origin = "https://notes.apps.example";
+  const { store, org, owner, app, session } = fixture(t, origin);
+  t.after(() => store.live.close());
+  const access = store.appAccess;
+  const provider = { id: "alt", key: "approved-client", label: "Alt" };
+  access.configureProviders(org, new Map([[app.id, [provider]]]));
+
+  // An unlink, even of an identity that was never linked, ends every App session of the App.
+  let view = gatewayView(store, owner, origin, session("a"), app.id);
+  // The control: a policy change to the policy in force changes nothing.
+  assert.equal(access.changePolicy(owner, app.id, null), true);
+  assert.deepEqual(view.events, []);
+  assert.equal(access.unlink(owner, app.id, provider.id), true);
+  assert.deepEqual(view.events, view.ended);
+
+  // A provider switch. A link alone ends nothing.
+  view = gatewayView(store, owner, origin, session("b"), app.id);
+  const publication = access.route(origin);
+  assert.ok(publication);
+  const code = new URL(access.startLink(owner, app.id, provider.id, "the-browser") as string).searchParams.get("code");
+  const attempt = access.spendLink(publication, code as string);
+  assert.ok(attempt);
+  const proof = access.verifyLink(publication, attempt, { iss: NEW, sub: "verified" });
+  assert.equal(access.completeLink(owner, app.id, proof as string, "the-browser"), true);
+  assert.deepEqual(view.events, []);
+  assert.equal(access.changePolicy(owner, app.id, provider.id), true);
+  assert.deepEqual(view.events, view.ended);
+
+  // A provider that the operator removes. The control: the same providers again end nothing.
+  const signedIn = access.signIn(publication, access.policy(publication), { iss: NEW, sub: "verified" }, 60_000);
+  assert.equal(typeof signedIn, "object");
+  view = gatewayView(store, owner, origin, (signedIn as { value: string }).value, app.id);
+  access.configureProviders(org, new Map([[app.id, [provider]]]));
+  assert.deepEqual(view.events, []);
+  access.configureProviders(org, new Map());
+  assert.deepEqual(view.events, view.ended);
 });
