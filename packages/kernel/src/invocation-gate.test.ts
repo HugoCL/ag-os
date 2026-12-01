@@ -637,7 +637,7 @@ test("a person revoked while queued gets the denial of the decision, and a perso
   assert.deepEqual(guest.methods, ["hold", "toggle"], "the revoked invocation never reached the App");
 });
 
-test("a person revoked between two writes of one invocation is denied the second", async (t) => {
+test("an invocation keeps the first denial after access is restored", async (t) => {
   const { start, invoke, parked, call } = fixture(t);
   const { process, guest } = await start();
   let decision: AccessDecision = { status: "allowed", level: "user" };
@@ -650,6 +650,8 @@ test("a person revoked between two writes of one invocation is denied the second
     code: "access_revoked",
     message: "Ya no tienes acceso.",
   });
+  decision = { status: "allowed", level: "user" };
+  const afterRestore = await call(guest, live.invocation, "put", "b", 2);
   assert.deepEqual(await call(guest, live.invocation, "get", "a"), { status: "done", value: 1 }, "reads are not asked");
   live.release();
   // The route's own denial is the answer, even if the App swallowed the refusal of the write.
@@ -658,6 +660,28 @@ test("a person revoked between two writes of one invocation is denied the second
     assert.equal(error.code, "access_revoked");
     return true;
   });
+  assert.deepEqual(afterRestore, {
+    status: "error",
+    code: "access_revoked",
+    message: "Ya no tienes acceso.",
+  });
+});
+
+test("an invocation stays read-only after its caller regains write access", async (t) => {
+  const { start, invoke, parked, call } = fixture(t);
+  const { process, guest } = await start();
+  let decision: AccessDecision = { status: "allowed", level: "user" };
+  const running = invoke(process.id, "hold", { actor: person("user-luz", "user"), access: () => decision });
+  const live = await parked(guest, 1);
+  const put = (key: string) => call(guest, live.invocation, "put", key, 1);
+  assert.deepEqual(await put("before"), { status: "done", value: null });
+  decision = { status: "allowed", level: "reader" };
+  assert.deepEqual(await put("during"), readOnlyRefusal);
+  decision = { status: "allowed", level: "user" };
+  const afterRestore = await put("after");
+  live.release();
+  assert.equal(await running, "hold");
+  assert.deepEqual(afterRestore, readOnlyRefusal);
 });
 
 test("an invocation that is queued as a reader stays one when the decision later says owner", async (t) => {

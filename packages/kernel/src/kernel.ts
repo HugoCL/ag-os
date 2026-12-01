@@ -318,14 +318,21 @@ export class Kernel {
     const { org } = scopeOf(scope);
     let actor = context.actor ?? actorOf(running.scope);
     let readOnly = isReadOnly(actor, context.readOnly);
-    // The first denial of the route, at the start or before a write. It outlasts the App, which may swallow a refusal.
+    // Once access narrows, later route decisions cannot restore write access to this invocation.
     let lapsed: AccessDeniedError | undefined;
+    let level = actor.kind === "person" ? actor.level : "owner";
+    const decide = context.access;
     const access =
-      context.access &&
-      (() => {
-        const decision = (context.access as () => AccessDecision)();
-        if (decision.status === "denied") lapsed ??= new AccessDeniedError(decision.code, decision.message);
-        return decision;
+      decide &&
+      ((): AccessDecision => {
+        if (lapsed) return { status: "denied", code: lapsed.code, message: lapsed.message };
+        const decision = decide();
+        if (decision.status === "denied") {
+          lapsed = new AccessDeniedError(decision.code, decision.message);
+          return decision;
+        }
+        if (level === "owner" || decision.level === "reader") level = decision.level;
+        return { status: "allowed", level };
       });
     const wait = this.#store.gateWait(org, waiterOf(actor), running.limits.invokeMs);
     let release: GateRelease;
