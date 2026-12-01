@@ -128,7 +128,9 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
         return setFailure(await failureOf(response, fallback));
       }
       const { id } = (await response.json()) as { id: string };
-      setIssued(new URL(`${sharedPath}/${id}`, window.location.origin).href);
+      flushSync(() => setIssued(new URL(`${sharedPath}/${id}`, window.location.origin).href));
+      // The recipient field went away with its form; a person who sent from it lands on the link.
+      if (document.activeElement === document.body) document.getElementById("share-link")?.focus();
     } catch {
       setFailure({ message: fallback, ineligible: false });
     } finally {
