@@ -894,3 +894,68 @@ test("RPC asks again for the token when an invoke that waited in the gate starts
   assert.deepEqual(await writing, ["lenta"], "control: a valid token's invoke writes");
   assert.deepEqual(await first.invoke(id, "list", []), ["lenta"]);
 });
+
+test("a flow route withholds the run when the session ends while the flow calls its App", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  runs.binding = "ITEMS";
+  t.after(() => {
+    runs.binding = "NOTES";
+  });
+  const owner = await g.signIn(OWNER);
+  const call = (cookie: string, path: string, body?: unknown) =>
+    g.send(
+      new URL(`/shell/api/${path}`, g.control),
+      { cookie, origin: g.control, "content-type": "application/json" },
+      body === undefined ? "GET" : "POST",
+      body === undefined ? undefined : JSON.stringify(body),
+    );
+  const read = (id: string) => ({ id, kind: "app.invoke", appId: g.shellAppId, method: "view", arguments: [] });
+  const spec = {
+    version: 1,
+    nodes: [{ id: "start", kind: "trigger.manual" }, read("read"), { id: "ask", kind: "approval" }, read("again")],
+    edges: [
+      { from: "start", to: "read" },
+      { from: "read", to: "ask" },
+      { from: "ask", to: "again" },
+    ],
+  };
+  const created = await call(owner, "flows", { workspaceId: g.workspace, name: "Lectura", spec });
+  assert.equal(created.status, 201);
+  const flowId = (JSON.parse(created.body) as { flow: { id: string } }).flow.id;
+  assert.equal((await call(owner, `flows/${flowId}/enable`, {})).status, 200);
+  type Ran = { run: { id: string; state: string; steps: { id: string; nodeId: string }[] }; spec: unknown };
+  /** Sends one flow action while the App holds its view, and ends the session of `cookie` before the App answers. */
+  async function lapse(path: string) {
+    const cookie = await g.signIn(OWNER);
+    const release = holdInvocation(t, "view");
+    const answer = call(cookie, path, {});
+    while (runs.holding < 1) await setImmediate();
+    const out = await g.send(new URL("/auth/logout", g.control), { cookie, origin: g.control }, "POST");
+    assert.equal(out.status, 204);
+    release();
+    return answer;
+  }
+
+  const ranLapsed = await lapse(`flows/${flowId}/run`);
+  assert.equal(ranLapsed.status, 401, "a run that finished after sign-out answers no flow data");
+  assert.equal(ranLapsed.body, "");
+  // Control: the same run with the session alive answers its steps and the spec.
+  const ran = await call(owner, `flows/${flowId}/run`, {});
+  assert.equal(ran.status, 200);
+  const view = JSON.parse(ran.body) as Ran;
+  assert.equal(view.run.state, "waiting");
+  assert.deepEqual(view.spec, spec);
+
+  const history = JSON.parse((await call(owner, `flows/${flowId}/runs`)).body) as { runs: { id: string }[] };
+  const lapsedRun = history.runs.find(({ id }) => id !== view.run.id);
+  assert.ok(lapsedRun, "the lapsed request still ran the flow");
+  const ask = (run: Ran) => run.run.steps.find(({ nodeId }) => nodeId === "ask")?.id;
+  const lapsedView = JSON.parse((await call(owner, `flow-runs/${lapsedRun.id}`)).body) as Ran;
+  const approveLapsed = await lapse(`flow-runs/${lapsedRun.id}/steps/${ask(lapsedView)}/approve`);
+  assert.equal(approveLapsed.status, 401, "an approval that finished after sign-out answers no flow data");
+  assert.equal(approveLapsed.body, "");
+  // Control: an approval with the session alive answers the run.
+  const approved = await call(owner, `flow-runs/${view.run.id}/steps/${ask(view)}/approve`, {});
+  assert.equal(approved.status, 200);
+  assert.equal((JSON.parse(approved.body) as Ran).run.state, "done");
+});

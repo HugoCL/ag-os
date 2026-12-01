@@ -16,8 +16,19 @@ import type { IconName } from "./ui/icons.ts";
 export type { BranchCase, Comparison, FlowArgument, FlowNode, FlowReference, FlowSpec };
 export type NodeKind = FlowNode["kind"];
 export type Point = { x: number; y: number };
-/** A flow on the canvas: the spec the kernel saves, and where each node sits for this viewer. */
-export type Canvas = { spec: FlowSpec; positions: Record<string, Point> };
+/**
+ * A flow on the canvas: the spec the kernel saves, and where each node sits for this viewer. Every dictionary keyed by
+ * a node id is a Map, because an id such as `__proto__` is valid in the kernel and breaks a plain object.
+ */
+export type Canvas = { spec: FlowSpec; positions: ReadonlyMap<string, Point>; drafts?: Drafts };
+type Positions = Canvas["positions"];
+/**
+ * What the owner typed in a field that does not hold a valid value yet, by node id and then by field: `minutes`,
+ * `arguments.0`, `cases.1.value`. The spec keeps the last valid value, so a draft blocks saving until it is fixed or
+ * discarded.
+ */
+export type FieldDraft = { text: string; type?: ConstantType; error: string };
+export type Drafts = ReadonlyMap<string, ReadonlyMap<string, FieldDraft>>;
 export type FlowApp = { id: string; name: string; methods?: { name: string; params: string[] }[] };
 
 export const NODE_WIDTH = 216;
@@ -120,7 +131,7 @@ export const successors = (spec: FlowSpec, id: string) =>
   spec.edges.filter((edge) => edge.from === id).map((edge) => edge.to);
 
 /** Each node's layer is its longest path from a root, so every edge points down. Layers are centred on the widest. */
-export function layout(spec: FlowSpec): Record<string, Point> {
+export function layout(spec: FlowSpec): Map<string, Point> {
   const incoming = incomingOf(spec);
   const depth = new Map<string, number>();
   const visiting = new Set<string>();
@@ -137,35 +148,55 @@ export function layout(spec: FlowSpec): Record<string, Point> {
   };
   const layers = Map.groupBy(spec.nodes, (node) => depthOf(node.id));
   const widest = Math.max(1, ...[...layers.values()].map((layer) => layer.length));
-  const positions: Record<string, Point> = {};
+  const positions = new Map<string, Point>();
   for (const [row, layer] of layers) {
     const offset = ((widest - layer.length) * (NODE_WIDTH + GAP_X)) / 2;
     layer.forEach(({ id }, column) => {
-      positions[id] = {
+      positions.set(id, {
         x: PADDING + offset + column * (NODE_WIDTH + GAP_X),
         y: PADDING + row * (NODE_HEIGHT + GAP_Y),
-      };
+      });
     });
   }
   return positions;
 }
 
 /** The saved positions of nodes that still exist, over the computed layout for the rest. */
-export function placeNodes(spec: FlowSpec, saved: Record<string, Point> | undefined): Record<string, Point> {
+export function placeNodes(spec: FlowSpec, saved: Positions | undefined): Map<string, Point> {
   const positions = layout(spec);
   for (const node of spec.nodes) {
-    const point = saved?.[node.id];
-    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) positions[node.id] = point;
+    const point = saved?.get(node.id);
+    if (point) positions.set(node.id, point);
   }
   return positions;
+}
+
+const isPoint = (value: unknown): value is Point =>
+  typeof value === "object" &&
+  value !== null &&
+  Number.isFinite((value as Point).x) &&
+  Number.isFinite((value as Point).y);
+
+/** A layout as this viewer's browser stores it: an object of points by node id. */
+export const serializeLayout = (positions: Positions) => JSON.stringify(Object.fromEntries(positions));
+
+/** The points of a stored layout, or `undefined` when it is not one. JSON.parse keeps `__proto__` as an own key. */
+export function parseLayout(raw: string): Map<string, Point> | undefined {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    return new Map(Object.entries(value).filter((entry): entry is [string, Point] => isPoint(entry[1])));
+  } catch {
+    return undefined;
+  }
 }
 
 const overlaps = (a: Point, b: Point) =>
   Math.abs(a.x - b.x) < NODE_WIDTH + GAP_X / 2 && Math.abs(a.y - b.y) < NODE_HEIGHT + GAP_Y / 2;
 
 /** The first spot at or to the right of `near` that no node covers. */
-export function freeSpot(positions: Record<string, Point>, near: Point): Point {
-  const taken = Object.values(positions);
+export function freeSpot(positions: Positions, near: Point): Point {
+  const taken = [...positions.values()];
   let spot = near;
   while (taken.some((point) => overlaps(point, spot))) spot = { x: spot.x + NODE_WIDTH + GAP_X, y: spot.y };
   return spot;
@@ -189,10 +220,10 @@ export function keyMove(key: string, shift: boolean): Point | undefined {
 }
 
 export function moveNode(canvas: Canvas, id: string, by: Point): Canvas {
-  const at = canvas.positions[id];
+  const at = canvas.positions.get(id);
   if (!at) return canvas;
   const next = { x: Math.max(0, at.x + by.x), y: Math.max(0, at.y + by.y) };
-  return { ...canvas, positions: { ...canvas.positions, [id]: next } };
+  return { ...canvas, positions: new Map(canvas.positions).set(id, next) };
 }
 
 /** Adds a node. A step added after another node is connected from it and placed below it. */
@@ -200,8 +231,8 @@ export function addNode(canvas: Canvas, kind: NodeKind, wanted?: string): { canv
   const id = nextId(canvas.spec, kind);
   // A node that is gone, such as one just deleted, connects nothing.
   const after = canvas.spec.nodes.some((node) => node.id === wanted) ? wanted : undefined;
-  const parent = after === undefined ? undefined : canvas.positions[after];
-  const lowest = Math.max(PADDING - NODE_HEIGHT - GAP_Y, ...Object.values(canvas.positions).map((point) => point.y));
+  const parent = after === undefined ? undefined : canvas.positions.get(after);
+  const lowest = Math.max(PADDING - NODE_HEIGHT - GAP_Y, ...[...canvas.positions.values()].map((point) => point.y));
   const near = parent
     ? { x: parent.x, y: parent.y + NODE_HEIGHT + GAP_Y }
     : { x: PADDING, y: lowest + NODE_HEIGHT + GAP_Y };
@@ -210,7 +241,8 @@ export function addNode(canvas: Canvas, kind: NodeKind, wanted?: string): { canv
     nodes: [...canvas.spec.nodes, blankNode(kind, id)],
     edges: after === undefined ? canvas.spec.edges : [...canvas.spec.edges, { from: after, to: id }],
   };
-  return { canvas: { spec, positions: { ...canvas.positions, [id]: freeSpot(canvas.positions, near) } }, id };
+  const positions = new Map(canvas.positions).set(id, freeSpot(canvas.positions, near));
+  return { canvas: { ...canvas, spec, positions }, id };
 }
 
 /** Swaps the kind of the flow's trigger and keeps its id and its edges. */
@@ -239,14 +271,31 @@ function pruneBranches(spec: FlowSpec): FlowSpec {
   return { ...spec, nodes };
 }
 
+/** The canvas with `spec` pruned, and the drafts of each dropped case dropped too, so later drafts keep their case. */
+function pruned(canvas: Canvas, spec: FlowSpec): Canvas {
+  let next: Canvas = { ...canvas, spec: pruneBranches(spec) };
+  for (const node of spec.nodes) {
+    if (node.kind !== "branch") continue;
+    const targets = successors(spec, node.id);
+    const dropped = node.cases.flatMap((item, index) => (targets.includes(item.to) ? [] : [index]));
+    for (const index of dropped.reverse()) next = shiftDrafts(next, node.id, "cases", index);
+  }
+  return next;
+}
+
 export function removeNode(canvas: Canvas, id: string): Canvas {
-  const spec = pruneBranches({
-    ...canvas.spec,
-    nodes: canvas.spec.nodes.filter((node) => node.id !== id),
-    edges: canvas.spec.edges.filter((edge) => edge.from !== id && edge.to !== id),
-  });
-  const { [id]: _, ...positions } = canvas.positions;
-  return { spec, positions };
+  const positions = new Map(canvas.positions);
+  positions.delete(id);
+  const drafts = new Map(canvas.drafts);
+  drafts.delete(id);
+  return pruned(
+    { ...canvas, positions, drafts },
+    {
+      ...canvas.spec,
+      nodes: canvas.spec.nodes.filter((node) => node.id !== id),
+      edges: canvas.spec.edges.filter((edge) => edge.from !== id && edge.to !== id),
+    },
+  );
 }
 
 /** Connects two nodes, or says in Spanish why not. The kernel still checks the graph on save. */
@@ -260,11 +309,10 @@ export function connect(canvas: Canvas, from: string, to: string): Canvas | stri
 }
 
 export function disconnect(canvas: Canvas, from: string, to: string): Canvas {
-  const spec = pruneBranches({
+  return pruned(canvas, {
     ...canvas.spec,
     edges: canvas.spec.edges.filter((edge) => edge.from !== from || edge.to !== to),
   });
-  return { ...canvas, spec };
 }
 
 /** Why a new node id is refused, in Spanish, or `undefined` when it is free and valid. */
@@ -305,14 +353,16 @@ export function renameNode(canvas: Canvas, from: string, to: string): Canvas {
         return { ...node, id };
     }
   });
-  const { [from]: at, ...positions } = canvas.positions;
+  const positions = new Map([...canvas.positions].map(([id, point]) => [swap(id), point]));
+  const drafts = new Map([...(canvas.drafts ?? [])].map(([id, fields]) => [swap(id), fields]));
   return {
+    drafts,
     spec: {
       ...canvas.spec,
       nodes,
       edges: canvas.spec.edges.map((edge) => ({ from: swap(edge.from), to: swap(edge.to) })),
     },
-    positions: at ? { ...positions, [to]: at } : positions,
+    positions,
   };
 }
 
@@ -554,7 +604,7 @@ export const runStates: Record<string, StateInfo> = {
 };
 
 export const stateOf = (table: Record<string, StateInfo>, state: string): StateInfo =>
-  table[state] ?? { label: state, icon: "circle", tone: "neutral" };
+  (Object.hasOwn(table, state) ? table[state] : undefined) ?? { label: state, icon: "circle", tone: "neutral" };
 
 /** A run that can still change, so its view refreshes. */
 export const runIsOpen = (state: string) => state === "active" || state === "waiting" || state === "paused";
@@ -564,3 +614,57 @@ export const triggerLabels: Record<string, string> = {
   "trigger.schedule": "Horario",
   "trigger.change": "Cambio de datos",
 };
+
+/** The draft of one field, or `undefined` when the field holds a valid value. */
+export const draftOf = (canvas: Canvas, nodeId: string, field: string) => canvas.drafts?.get(nodeId)?.get(field);
+
+/** Sets or clears the draft of one field. */
+export function setDraft(canvas: Canvas, nodeId: string, field: string, draft: FieldDraft | undefined): Canvas {
+  const fields = new Map(canvas.drafts?.get(nodeId));
+  if (draft) fields.set(field, draft);
+  else fields.delete(field);
+  const drafts = new Map(canvas.drafts);
+  if (fields.size) drafts.set(nodeId, fields);
+  else drafts.delete(nodeId);
+  return { ...canvas, drafts };
+}
+
+/**
+ * After the item at `removed` of a positional list (`arguments`, `cases`) is removed, its drafts go and the drafts of
+ * the items after it move up one place.
+ */
+export function shiftDrafts(canvas: Canvas, nodeId: string, list: string, removed: number): Canvas {
+  const current = canvas.drafts?.get(nodeId);
+  if (!current) return canvas;
+  const pattern = new RegExp(`^${list}\\.(\\d+)(.*)$`, "u");
+  const fields = new Map<string, FieldDraft>();
+  for (const [field, draft] of current) {
+    const match = field.match(pattern);
+    const index = match ? Number(match[1]) : undefined;
+    if (index === undefined) fields.set(field, draft);
+    else if (index > removed) fields.set(`${list}.${index - 1}${match?.[2] ?? ""}`, draft);
+    else if (index < removed) fields.set(field, draft);
+  }
+  const drafts = new Map(canvas.drafts);
+  if (fields.size) drafts.set(nodeId, fields);
+  else drafts.delete(nodeId);
+  return { ...canvas, drafts };
+}
+
+/** The nodes with a draft, each with the message its node shows. */
+export function invalidDrafts(canvas: Canvas): Map<string, string> {
+  const nodes = new Set(canvas.spec.nodes.map((node) => node.id));
+  return new Map(
+    [...(canvas.drafts ?? [])]
+      .filter(([id, fields]) => fields.size && nodes.has(id))
+      .map(([id]) => [id, "Corrige o descarta el valor no válido de este paso."]),
+  );
+}
+
+/** Drops the drafts of one node, or of every node, so each field shows the value the spec keeps. */
+export function discardDrafts(canvas: Canvas, nodeId?: string): Canvas {
+  if (nodeId === undefined) return { ...canvas, drafts: new Map() };
+  const drafts = new Map(canvas.drafts);
+  drafts.delete(nodeId);
+  return { ...canvas, drafts };
+}

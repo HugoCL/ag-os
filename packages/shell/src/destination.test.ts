@@ -4,6 +4,8 @@ import {
   type Destination,
   destinationPath,
   destinationTitle,
+  LEAVE_UNSAVED_FLOW,
+  mayLeave,
   parseDestination,
   promoteDraft,
   railCurrent,
@@ -84,4 +86,17 @@ test("a draft becomes its created chat in the same thread, only while it is stil
   assert.equal(promoteDraft(viewAt("/shell/apps", "", 4), draft.thread, "c7"), null, "the person opened Apps");
   assert.equal(promoteDraft(viewAt("/shell/chats/c1", "", 4), draft.thread, "c7"), null, "the person opened a chat");
   assert.equal(promoteDraft(viewAt("/shell", "", 4), draft.thread, "c7"), null, "the person opened another new chat");
+});
+
+test("the Shell leaves an unsaved flow only when the person confirms", () => {
+  const asked: string[] = [];
+  const answer = (value: boolean) => (message: string) => {
+    asked.push(message);
+    return value;
+  };
+  assert.equal(mayLeave(false, answer(false)), true);
+  assert.deepEqual(asked, [], "a saved flow asks nothing");
+  assert.equal(mayLeave(true, answer(false)), false);
+  assert.equal(mayLeave(true, answer(true)), true);
+  assert.deepEqual(asked, [LEAVE_UNSAVED_FLOW, LEAVE_UNSAVED_FLOW]);
 });

@@ -262,10 +262,11 @@ export function createShell(
         if (request.method === "POST") {
           const body = await write(maxFlowBytes);
           if (!body) return;
-          if (Object.keys(body).length !== 3 || !("workspaceId" in body) || !("name" in body) || !("spec" in body)) {
-            return response.writeHead(400).end();
-          }
-          const flow = flows.create(user, body.workspaceId, body.name, body.spec);
+          const keys = Object.keys(body).length - ("workspaceId" in body ? 1 : 0);
+          if (keys !== 2 || !("name" in body) || !("spec" in body)) return response.writeHead(400).end();
+          // A first flow, like a first chat, provisions the owner's personal workspace.
+          const target = "workspaceId" in body ? body.workspaceId : chats.ensureWorkspace(user).id;
+          const flow = flows.create(user, target, body.name, body.spec);
           return sendJson(response, 201, flows.read(user, flow.id));
         }
         return response.writeHead(405).end();
@@ -273,7 +274,12 @@ export function createShell(
       const flowMatch = path.match(/^\/shell\/api\/flows\/([0-9a-f-]{36})(?:\/(enable|disable|run|runs))?$/u);
       if (flowMatch?.[1]) {
         const [, flowId, action] = flowMatch;
-        if (!action && request.method === "GET") return sendJson(response, 200, flows.read(user, flowId));
+        if (!action && request.method === "GET") {
+          const version = url.searchParams.get("version");
+          const selected =
+            version === null ? undefined : /^[1-9][0-9]{0,8}$/u.test(version) ? Number(version) : version;
+          return sendJson(response, 200, flows.read(user, flowId, selected));
+        }
         if (!action && request.method === "PATCH") {
           const body = await write(maxFlowBytes);
           if (!body) return;
@@ -297,11 +303,14 @@ export function createShell(
           if (!body) return;
           if (action === "run") {
             if (Object.keys(body).some((key) => key !== "input")) return response.writeHead(400).end();
-            return sendJson(response, 200, runView(await flows.run(user, flowId, body.input ?? null)));
+            const ran = await flows.run(user, flowId, body.input ?? null);
+            if (!sessionActive()) return response.writeHead(401).end();
+            return sendJson(response, 200, runView(ran));
           }
           if (Object.keys(body).length !== 0) return response.writeHead(400).end();
           if (action === "enable") await flows.enable(user, flowId);
           else flows.disable(user, flowId);
+          if (!sessionActive()) return response.writeHead(401).end();
           return sendJson(response, 200, flows.read(user, flowId));
         }
         return response.writeHead(405).end();
@@ -327,10 +336,13 @@ export function createShell(
               : decision === "approve"
                 ? await flows.approve(user, runId, stepId)
                 : await flows.deny(user, runId, stepId);
+        if (!sessionActive()) return response.writeHead(401).end();
         return sendJson(response, 200, runView(run));
       }
       return response.writeHead(404).end();
     } catch (error) {
+      // An action can end after the session did. Ask again before any other answer, as the Shell App route does.
+      if (!sessionActive()) return response.writeHead(401).end();
       if (!(error instanceof StoreInputError)) throw error;
       if (error.message === FLOW_UNAVAILABLE || error.message === PROPOSAL_UNAVAILABLE) {
         return sendJson(response, 404, { error: error.message });

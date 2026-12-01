@@ -1,65 +1,37 @@
-import {
-  type KeyboardEvent,
-  type PointerEvent,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import type { FlowInfo, FlowRunSummary, FlowRunView, FlowStepView } from "../../protocol/src/store-api.ts";
+import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { FlowInfo } from "../../protocol/src/store-api.ts";
+import { type Detail, type RunDetail, request } from "./flow-api.ts";
+import { afterSave, exclusive, parseRunInput, runTarget, unsaved } from "./flow-editing.ts";
 import {
   addNode,
-  ancestors,
   blame,
   type Canvas,
-  comparisons,
-  connect,
-  constantDraft,
-  constantTypes,
-  constantValue,
-  disconnect,
+  discardDrafts,
   edgeLabel,
   emptySpec,
   type FlowApp,
-  type FlowArgument,
   type FlowNode,
-  type FlowReference,
   type FlowSpec,
-  idProblem,
-  isTriggerKind,
-  type Json,
+  invalidDrafts,
   keyMove,
   kinds,
-  MAX_DELAY,
-  MIN_DELAY,
   moveNode,
   NODE_HEIGHT,
   NODE_WIDTH,
   nodeSummary,
   PADDING,
   type Point,
+  parseLayout,
   placeNodes,
-  removeNode,
-  renameNode,
-  replaceNode,
-  runIsOpen,
-  runStates,
   type StateInfo,
-  setTrigger,
-  stateOf,
+  serializeLayout,
   stepKinds,
-  stepStates,
-  successors,
-  triggerKinds,
-  triggerLabels,
 } from "./flow-model.ts";
-import { Alert, Badge, Button, Dialog, Field, Icon, Input, Select, Tabs } from "./ui";
+import { FlowRuns, StateBadge } from "./flow-runs.tsx";
+import { NodePanel } from "./flow-settings.tsx";
+import { Alert, Badge, Button, Dialog, Field, Icon, Input, Tabs } from "./ui";
 import "./flows.css";
 
-type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec; sourced?: boolean };
 type Proposal = {
   id: string;
   chatId: string;
@@ -69,54 +41,22 @@ type Proposal = {
   spec: FlowSpec;
   sourced: boolean;
 };
-type RunRow = FlowRunSummary & { trigger?: string };
-type RunDetail = { run: FlowRunView; spec: FlowSpec };
-type Result<T> = { ok: true; data: T } | { ok: false; status: number; error: string | undefined };
-
-const OTHER_METHOD = "\u0000otro";
-const POLL_MS = 4_000;
-const when = new Intl.DateTimeFormat("es", { dateStyle: "medium", timeStyle: "short" });
-const clock = new Intl.DateTimeFormat("es", { timeStyle: "short" });
-
-async function request<T>(path: string, method = "GET", body?: unknown): Promise<Result<T>> {
-  try {
-    const response = await fetch(
-      path,
-      body === undefined && method === "GET"
-        ? {}
-        : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) },
-    );
-    if (response.ok) return { ok: true, data: (await response.json()) as T };
-    const payload = (await response.json().catch(() => ({}))) as { error?: string };
-    return { ok: false, status: response.status, error: payload.error };
-  } catch {
-    return { ok: false, status: 0, error: undefined };
-  }
-}
 
 const layoutKey = (flowId: string) => `ag-os.flow-layout.${flowId}`;
 
-function savedLayout(flowId: string): Record<string, Point> | undefined {
+function savedLayout(flowId: string): Canvas["positions"] | undefined {
   try {
     const raw = localStorage.getItem(layoutKey(flowId));
-    return raw ? (JSON.parse(raw) as Record<string, Point>) : undefined;
+    return raw ? parseLayout(raw) : undefined;
   } catch {
     return undefined;
   }
 }
 
-function saveLayout(flowId: string, positions: Record<string, Point>) {
+function saveLayout(flowId: string, positions: Canvas["positions"]) {
   try {
-    localStorage.setItem(layoutKey(flowId), JSON.stringify(positions));
+    localStorage.setItem(layoutKey(flowId), serializeLayout(positions));
   } catch {}
-}
-
-function StateBadge({ info }: { info: StateInfo }) {
-  return (
-    <Badge tone={info.tone} icon={info.icon} className="flow-state">
-      {info.label}
-    </Badge>
-  );
 }
 
 const enabledInfo = (enabled: boolean): StateInfo =>
@@ -124,13 +64,23 @@ const enabledInfo = (enabled: boolean): StateInfo =>
     ? { label: "Activo", icon: "circle-check", tone: "success" }
     : { label: "Inactivo", icon: "circle-dot", tone: "neutral" };
 
-/** The flows of one workspace and the way to start a new one. */
-export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; onOpen: (flowId: string) => void }) {
+/**
+ * The flows of one workspace and the way to start a new one. With no workspace yet, a new flow provisions the
+ * personal one, as a first chat does, and `onOpen` names it so the Shell selects it.
+ */
+export function FlowList({
+  workspaceId,
+  onOpen,
+}: {
+  workspaceId: string | null;
+  onOpen: (flowId: string, workspaceId: string) => void;
+}) {
   const [flows, setFlows] = useState<FlowInfo[] | "failed">();
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [nameError, setNameError] = useState<string>();
   const [pending, setPending] = useState(false);
+  const creation = useRef(false);
   const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
 
   useEffect(() => {
@@ -143,22 +93,23 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
     };
   }, [query]);
 
-  async function create() {
-    if (!name.trim()) {
-      setNameError("Escribe un nombre para el flujo.");
-      return;
-    }
-    if (!workspaceId) return;
-    setPending(true);
-    const result = await request<Detail>("/shell/api/flows", "POST", {
-      workspaceId,
-      name: name.trim(),
-      spec: emptySpec(),
+  // The button and Enter in the form both create, so one guard covers both.
+  const create = () =>
+    exclusive(creation, async () => {
+      if (!name.trim()) {
+        setNameError("Escribe un nombre para el flujo.");
+        return;
+      }
+      setPending(true);
+      const result = await request<Detail>("/shell/api/flows", "POST", {
+        ...(workspaceId ? { workspaceId } : {}),
+        name: name.trim(),
+        spec: emptySpec(),
+      });
+      setPending(false);
+      if (result.ok) onOpen(result.data.flow.id, result.data.flow.workspaceId);
+      else setNameError(result.error ?? "No se pudo crear el flujo.");
     });
-    setPending(false);
-    if (result.ok) onOpen(result.data.flow.id);
-    else setNameError(result.error ?? "No se pudo crear el flujo.");
-  }
 
   return (
     <section className="flows" aria-labelledby="flows-heading">
@@ -170,7 +121,7 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
             aprobación.
           </p>
         </div>
-        <Button icon="plus" onClick={() => setCreating(true)} disabled={!workspaceId}>
+        <Button icon="plus" onClick={() => setCreating(true)}>
           Nuevo flujo
         </Button>
       </header>
@@ -192,7 +143,7 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
                 onClick={(event) => {
                   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                   event.preventDefault();
-                  onOpen(flow.id);
+                  onOpen(flow.id, flow.workspaceId);
                 }}
               >
                 <span className="flow-row-name">{flow.name}</span>
@@ -216,7 +167,7 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
             <Button variant="ghost" onClick={() => setCreating(false)}>
               Cancelar
             </Button>
-            <Button loading={pending} onClick={() => void create()}>
+            <Button loading={pending} disabled={pending} onClick={() => void create()}>
               Crear flujo
             </Button>
           </>
@@ -244,19 +195,33 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
   );
 }
 
-/** One flow: its canvas and its runs. */
-export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => void }) {
+/** One flow: its canvas and its runs. `onUnsavedChange` lets the Shell ask before it navigates away. */
+export function FlowEditor({
+  flowId,
+  onBack,
+  onUnsavedChange,
+}: {
+  flowId: string;
+  onBack: () => void;
+  onUnsavedChange?: (unsaved: boolean) => void;
+}) {
   const [detail, setDetail] = useState<Detail | "failed" | "missing">();
   const [apps, setApps] = useState<FlowApp[]>([]);
   const [canvas, setCanvas] = useState<Canvas>();
   const [saved, setSaved] = useState("");
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [flowError, setFlowError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [busy, setBusy] = useState<"save" | "enable" | "disable" | "run">();
   const [tab, setTab] = useState("canvas");
   const [openRun, setOpenRun] = useState<string>();
   const [runsVersion, setRunsVersion] = useState(0);
+  // The spec of the enabled version when it is older than the latest saved one.
+  const [enabledSpec, setEnabledSpec] = useState<{ version: number; spec: FlowSpec }>();
+  const [asking, setAsking] = useState(false);
+  const [input, setInput] = useState("");
+  const [inputError, setInputError] = useState<string>();
+  const running = useRef(false);
 
   const adopt = useCallback(
     (next: Detail) => {
@@ -289,17 +254,34 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
     };
   }, [flowId, adopt]);
 
+  const older =
+    detail && typeof detail === "object" && detail.flow.enabled && detail.flow.version !== detail.latest
+      ? detail.flow.version
+      : undefined;
+  useEffect(() => {
+    if (older === undefined) return;
+    let cancelled = false;
+    void request<Detail>(`/shell/api/flows/${flowId}?version=${older}`).then((result) => {
+      if (!cancelled && result.ok) setEnabledSpec({ version: result.data.version, spec: result.data.spec });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [flowId, older]);
+
   useEffect(() => {
     if (canvas) saveLayout(flowId, canvas.positions);
   }, [flowId, canvas]);
 
-  const unsaved = canvas !== undefined && JSON.stringify(canvas.spec) !== saved;
+  const dirty = canvas !== undefined && unsaved(canvas, saved);
   useEffect(() => {
-    if (!unsaved) return;
+    onUnsavedChange?.(dirty);
+    if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [unsaved]);
+  }, [dirty, onUnsavedChange]);
+  useEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 
   if (detail === "missing" || detail === "failed") {
     return (
@@ -319,34 +301,41 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   }
 
   const { flow } = detail;
-  const dirty = unsaved;
-  const trigger = canvas.spec.nodes.find((node) => isTriggerKind(node.kind));
+  const invalid = invalidDrafts(canvas);
+  const target = runTarget(detail, enabledSpec?.version === flow.version ? enabledSpec.spec : undefined);
   const staleVersion = flow.enabled && detail.latest > flow.version;
 
   function change(next: Canvas, touched?: string) {
     setCanvas(next);
     setNotice(undefined);
-    if (touched && errors[touched]) {
-      const { [touched]: _, ...rest } = errors;
+    if (touched && errors.has(touched)) {
+      const rest = new Map(errors);
+      rest.delete(touched);
       setErrors(rest);
     }
   }
 
   async function save() {
-    if (!canvas) return;
+    if (!canvas || invalidDrafts(canvas).size) return;
+    const sent = canvas.spec;
+    const sentText = JSON.stringify(sent);
     setBusy("save");
     setFlowError(undefined);
-    const result = await request<Detail>(`/shell/api/flows/${flowId}`, "PATCH", { spec: canvas.spec });
+    const result = await request<Detail>(`/shell/api/flows/${flowId}`, "PATCH", { spec: sent });
     setBusy(undefined);
     if (result.ok) {
-      adopt(result.data);
-      setErrors({});
-      setNotice(`Guardado como versión ${result.data.latest}.`);
+      const next = result.data;
+      setDetail(next);
+      setSaved(JSON.stringify(next.spec));
+      // Edits made while the save was pending stay, and keep the flow unsaved.
+      setCanvas((current) => current && afterSave(sentText, current, next.spec));
+      setErrors(new Map());
+      setNotice(`Guardado como versión ${next.latest}.`);
       return;
     }
     const message = result.error ?? "No se pudo guardar el flujo.";
-    const nodes = blame(canvas.spec, message, new Set(apps.map(({ id }) => id)));
-    setErrors(Object.fromEntries(nodes.map((id) => [id, message])));
+    const nodes = blame(sent, message, new Set(apps.map(({ id }) => id)));
+    setErrors(new Map(nodes.map((id) => [id, message])));
     setFlowError(nodes.length ? "El flujo no se guardó. Revisa los pasos marcados." : message);
   }
 
@@ -361,19 +350,26 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
     } else setFlowError(result.error ?? "No se pudo cambiar el flujo.");
   }
 
-  async function run() {
-    setBusy("run");
-    setFlowError(undefined);
-    const result = await request<RunDetail>(`/shell/api/flows/${flowId}/run`, "POST");
-    setBusy(undefined);
-    if (!result.ok) {
-      setFlowError(result.error ?? "No se pudo ejecutar el flujo.");
-      return;
-    }
-    setOpenRun(result.data.run.id);
-    setRunsVersion((value) => value + 1);
-    setTab("runs");
-  }
+  const run = () =>
+    exclusive(running, async () => {
+      const parsed = parseRunInput(input);
+      if (!parsed.ok) {
+        setInputError(parsed.error);
+        return;
+      }
+      setBusy("run");
+      setFlowError(undefined);
+      const result = await request<RunDetail>(`/shell/api/flows/${flowId}/run`, "POST", { input: parsed.value });
+      setBusy(undefined);
+      setAsking(false);
+      if (!result.ok) {
+        setFlowError(result.error ?? "No se pudo ejecutar el flujo.");
+        return;
+      }
+      setOpenRun(result.data.run.id);
+      setRunsVersion((value) => value + 1);
+      setTab("runs");
+    });
 
   return (
     <section className="flows flow-editor" aria-labelledby="flow-heading">
@@ -404,7 +400,8 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           <Button
             variant={dirty ? "default" : "outline"}
             loading={busy === "save"}
-            disabled={!dirty}
+            disabled={!dirty || invalid.size > 0 || busy === "save"}
+            title={invalid.size ? "Corrige o descarta los valores no válidos para guardar." : undefined}
             onClick={() => void save()}
           >
             Guardar
@@ -418,21 +415,52 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
               Activar
             </Button>
           )}
-          {trigger?.kind === "trigger.manual" ? (
+          {target?.manual ? (
             <Button
               variant="outline"
               icon="play"
               loading={busy === "run"}
-              aria-disabled={!flow.enabled || undefined}
-              title={flow.enabled ? undefined : "Activa el flujo para ejecutarlo."}
-              onClick={() => void run()}
+              disabled={busy === "run"}
+              aria-disabled={!target.enabled || undefined}
+              aria-describedby="flow-run-version"
+              title={target.enabled ? undefined : "Activa el flujo para ejecutarlo."}
+              onClick={() => {
+                if (!target.enabled) {
+                  setFlowError("Activa el flujo para ejecutarlo.");
+                  return;
+                }
+                setInputError(undefined);
+                setAsking(true);
+              }}
             >
               Ejecutar
             </Button>
           ) : null}
         </div>
       </header>
+      {target?.manual ? (
+        <p className="ag-hint flow-run-version" id="flow-run-version">
+          {target.enabled
+            ? `Ejecuta la versión ${target.version}.`
+            : `Activa el flujo para ejecutarlo. Ejecutará la versión ${target.version}.`}
+          {dirty && target.enabled ? " Los cambios sin guardar no se ejecutan." : ""}
+        </p>
+      ) : null}
       {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
+      {invalid.size ? (
+        <Alert
+          tone="warning"
+          action={
+            <Button size="sm" variant="outline" onClick={() => change(discardDrafts(canvas))}>
+              Descartar
+            </Button>
+          }
+        >
+          {invalid.size === 1
+            ? "Un paso tiene un valor no válido. Corrígelo o descártalo para guardar."
+            : `${invalid.size} pasos tienen valores no válidos. Corrígelos o descártalos para guardar.`}
+        </Alert>
+      ) : null}
       {notice ? (
         <p className="ag-hint flow-notice" role="status">
           {notice}
@@ -457,9 +485,47 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           para siempre.
         </Alert>
       ) : null}
-      {!flow.enabled && trigger?.kind === "trigger.manual" ? (
-        <p className="ag-hint">Activa el flujo para ejecutarlo.</p>
-      ) : null}
+      <Dialog
+        open={asking}
+        onOpenChange={(open) => {
+          if (!open && busy !== "run") setAsking(false);
+        }}
+        title={`Ejecutar la versión ${target?.version ?? flow.version}`}
+        description="Los pasos pueden leer esta entrada con «Entrada del flujo». Déjala vacía para no enviar nada."
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" disabled={busy === "run"} onClick={() => setAsking(false)}>
+              Cancelar
+            </Button>
+            <Button icon="play" loading={busy === "run"} disabled={busy === "run"} onClick={() => void run()}>
+              Ejecutar
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void run();
+          }}
+        >
+          <Field label="Entrada (JSON, opcional)" error={inputError}>
+            <Input
+              value={input}
+              className="flow-mono"
+              spellCheck={false}
+              autoComplete="off"
+              translate="no"
+              placeholder='{"nombre": "Mudanza"}'
+              onChange={(event) => {
+                setInput(event.target.value);
+                setInputError(undefined);
+              }}
+            />
+          </Field>
+        </form>
+      </Dialog>
       <Tabs
         label="Vista del flujo"
         value={tab}
@@ -510,7 +576,7 @@ export function FlowProposalEditor({
   const [canvas, setCanvas] = useState<Canvas>();
   const [name, setName] = useState("Flujo propuesto");
   const [nameError, setNameError] = useState<string>();
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [flowError, setFlowError] = useState<string>();
   const [busy, setBusy] = useState<"confirm" | "cancel">();
   const confirmed = useRef(onConfirmed);
@@ -588,8 +654,9 @@ export function FlowProposalEditor({
 
   function change(next: Canvas, touched?: string) {
     setCanvas(next);
-    if (touched && errors[touched]) {
-      const { [touched]: _, ...rest } = errors;
+    if (touched && errors.has(touched)) {
+      const rest = new Map(errors);
+      rest.delete(touched);
       setErrors(rest);
     }
   }
@@ -618,7 +685,7 @@ export function FlowProposalEditor({
       return;
     }
     const nodes = blame(canvas.spec, message, new Set(apps.map(({ id }) => id)));
-    setErrors(Object.fromEntries(nodes.map((id) => [id, message])));
+    setErrors(new Map(nodes.map((id) => [id, message])));
     setFlowError(nodes.length ? "El flujo no se creó. Revisa los pasos marcados." : message);
   }
 
@@ -718,7 +785,7 @@ const edgePath = (from: Point, to: Point) => {
 const ERROR_HEIGHT = 44;
 
 /** The SVG canvas. Each node is a focusable control: arrows move it, Enter opens its settings. */
-function FlowCanvas({
+export function FlowCanvas({
   canvas,
   apps,
   errors,
@@ -726,7 +793,7 @@ function FlowCanvas({
 }: {
   canvas: Canvas;
   apps: FlowApp[];
-  errors: Record<string, string>;
+  errors: ReadonlyMap<string, string>;
   onChange: (next: Canvas, touched?: string) => void;
 }) {
   const [selected, setSelected] = useState<string>();
@@ -745,8 +812,11 @@ function FlowCanvas({
     setFocusId(undefined);
   }, [focusId]);
 
+  // A kernel refusal and a field that holds an invalid draft both flag the node; the refusal is the newer news.
+  const flags = new Map([...invalidDrafts(canvas), ...errors]);
+
   const bounds = useMemo(() => {
-    const points = Object.values(canvas.positions);
+    const points = [...canvas.positions.values()];
     return {
       width: Math.max(...points.map((point) => point.x + NODE_WIDTH), NODE_WIDTH) + PADDING,
       height: Math.max(...points.map((point) => point.y + NODE_HEIGHT), NODE_HEIGHT) + PADDING + ERROR_HEIGHT,
@@ -778,7 +848,7 @@ function FlowCanvas({
 
   const pointerDown = (id: string) => (event: PointerEvent<SVGGElement>) => {
     if (event.button !== 0) return;
-    const origin = canvas.positions[id];
+    const origin = canvas.positions.get(id);
     if (!origin) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = { id, start: { x: event.clientX, y: event.clientY }, origin, moved: false };
@@ -790,7 +860,7 @@ function FlowCanvas({
     const dy = event.clientY - current.start.y;
     if (!current.moved && Math.hypot(dx, dy) < 4) return;
     current.moved = true;
-    const at = canvas.positions[current.id] ?? current.origin;
+    const at = canvas.positions.get(current.id) ?? current.origin;
     onChange(moveNode(canvas, current.id, { x: current.origin.x + dx - at.x, y: current.origin.y + dy - at.y }));
   };
   const pointerUp = (id: string) => () => {
@@ -834,8 +904,8 @@ function FlowCanvas({
             </marker>
           </defs>
           {canvas.spec.edges.map((edge) => {
-            const from = canvas.positions[edge.from];
-            const to = canvas.positions[edge.to];
+            const from = canvas.positions.get(edge.from);
+            const to = canvas.positions.get(edge.to);
             if (!from || !to) return null;
             const { d, mid } = edgePath(from, to);
             const label = edgeLabel(canvas.spec, edge.from, edge.to);
@@ -855,10 +925,10 @@ function FlowCanvas({
             );
           })}
           {canvas.spec.nodes.map((node) => {
-            const at = canvas.positions[node.id];
+            const at = canvas.positions.get(node.id);
             if (!at) return null;
             const info = kinds[node.kind];
-            const error = errors[node.id];
+            const error = flags.get(node.id);
             const errorId = `${hintId}-${node.id}-error`;
             return (
               // biome-ignore lint/a11y/useSemanticElements: an SVG node cannot be a <button>; the role, the tab stop, and the keys make it one.
@@ -922,7 +992,7 @@ function FlowCanvas({
           canvas={canvas}
           node={editingNode}
           apps={apps}
-          error={errors[editingNode.id]}
+          error={errors.get(editingNode.id)}
           onChange={onChange}
           onRenamed={(id) => {
             setEditing((current) => current && { ...current, id });
@@ -936,899 +1006,5 @@ function FlowCanvas({
         />
       ) : null}
     </div>
-  );
-}
-
-/** A node's settings, in a sheet over the canvas. */
-function NodePanel({
-  canvas,
-  node,
-  apps,
-  error,
-  onChange,
-  onRenamed,
-  onRemoved,
-  onClose,
-}: {
-  canvas: Canvas;
-  node: FlowNode;
-  apps: FlowApp[];
-  error: string | undefined;
-  onChange: (next: Canvas, touched?: string) => void;
-  onRenamed: (id: string) => void;
-  onRemoved: () => void;
-  onClose: (focus?: string) => void;
-}) {
-  const [name, setName] = useState(node.id);
-  const [linkTo, setLinkTo] = useState<string>();
-  const [linkError, setLinkError] = useState<string>();
-  const problem = idProblem(canvas.spec, node.id, name);
-  const update = (next: FlowNode) => onChange(replaceNode(canvas, next), node.id);
-  const readable = [...ancestors(canvas.spec, node.id)];
-  const next = successors(canvas.spec, node.id);
-  const candidates = canvas.spec.nodes.filter(
-    (item) => item.id !== node.id && !next.includes(item.id) && !isTriggerKind(item.kind),
-  );
-
-  const rename = () => {
-    if (problem || name === node.id) return;
-    onChange(renameNode(canvas, node.id, name), node.id);
-    onRenamed(name);
-  };
-
-  return (
-    <Dialog
-      open
-      onOpenChange={() => onClose(node.id)}
-      title={kinds[node.kind].label}
-      description={isTriggerKind(node.kind) ? "El disparador inicia cada ejecución." : undefined}
-      className="flow-sheet"
-      footer={
-        <>
-          {isTriggerKind(node.kind) ? null : (
-            <Button
-              variant="destructive"
-              onClick={() => {
-                const parent = canvas.spec.edges.find((edge) => edge.to === node.id)?.from;
-                onChange(removeNode(canvas, node.id));
-                onRemoved();
-                onClose(parent);
-              }}
-            >
-              Eliminar paso
-            </Button>
-          )}
-          <Button onClick={() => onClose(node.id)}>Listo</Button>
-        </>
-      }
-    >
-      <div className="flow-form">
-        {error ? <Alert tone="destructive">{error}</Alert> : null}
-        <Field label="Nombre del paso" hint="Otros pasos lo usan para leer su salida." error={problem}>
-          <Input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            onBlur={rename}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") rename();
-            }}
-          />
-        </Field>
-        <NodeFields node={node} apps={apps} canvas={canvas} readable={readable} onChange={update} />
-        <fieldset className="flow-group">
-          <legend className="ag-label">Pasos siguientes</legend>
-          {next.length ? (
-            <ul className="flow-links">
-              {next.map((target) => (
-                <li key={target}>
-                  <span>
-                    <Icon name="arrow-down" size={14} /> {target}
-                  </span>
-                  <Button variant="ghost" size="sm" onClick={() => onChange(disconnect(canvas, node.id, target))}>
-                    Quitar
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="ag-hint">Ningún paso sigue a este.</p>
-          )}
-          {candidates.length ? (
-            <div className="flow-inline">
-              <Select
-                aria-label="Paso que sigue"
-                placeholder="Elige un paso…"
-                value={linkTo}
-                options={candidates.map((item) => ({
-                  value: item.id,
-                  label: `${item.id} · ${kinds[item.kind].label}`,
-                }))}
-                onValueChange={(value) => {
-                  setLinkTo(value);
-                  setLinkError(undefined);
-                }}
-              />
-              <Button
-                variant="outline"
-                disabled={!linkTo}
-                onClick={() => {
-                  if (!linkTo) return;
-                  const joined = connect(canvas, node.id, linkTo);
-                  if (typeof joined === "string") setLinkError(joined);
-                  else {
-                    onChange(joined);
-                    setLinkTo(undefined);
-                  }
-                }}
-              >
-                Conectar
-              </Button>
-            </div>
-          ) : null}
-          {linkError ? (
-            <p className="ag-error" role="alert">
-              <Icon name="circle-alert" size={14} />
-              {linkError}
-            </p>
-          ) : null}
-        </fieldset>
-      </div>
-    </Dialog>
-  );
-}
-
-function NodeFields({
-  node,
-  apps,
-  canvas,
-  readable,
-  onChange,
-}: {
-  node: FlowNode;
-  apps: FlowApp[];
-  canvas: Canvas;
-  readable: string[];
-  onChange: (node: FlowNode) => void;
-}) {
-  const triggerSelect = (
-    <Field label="Tipo de disparador">
-      <Select
-        value={node.kind}
-        options={triggerKinds.map((kind) => ({ value: kind, label: kinds[kind].label }))}
-        onValueChange={(kind) => {
-          const swapped = setTrigger(canvas, kind as (typeof triggerKinds)[number]).spec.nodes.find(
-            (item) => item.id === node.id,
-          );
-          if (swapped) onChange(swapped);
-        }}
-      />
-    </Field>
-  );
-  switch (node.kind) {
-    case "trigger.manual":
-      return (
-        <>
-          {triggerSelect}
-          <p className="ag-hint">Ejecutas el flujo con el botón Ejecutar.</p>
-        </>
-      );
-    case "trigger.schedule":
-      return (
-        <>
-          {triggerSelect}
-          <Field label="Horario (cron)" hint="Cinco campos en UTC: minuto, hora, día, mes y día de la semana.">
-            <Input
-              value={node.cron}
-              className="flow-mono"
-              spellCheck={false}
-              autoComplete="off"
-              translate="no"
-              onChange={(event) => onChange({ ...node, cron: event.target.value })}
-            />
-          </Field>
-        </>
-      );
-    case "trigger.change": {
-      const { watch } = node;
-      const list = (value: string) =>
-        value
-          .split(",")
-          .map((item) => item.trim())
-          .filter(Boolean);
-      return (
-        <>
-          {triggerSelect}
-          <Field label="Qué cambio lo inicia">
-            <Select
-              value={watch.kind}
-              options={[
-                { value: "kv", label: "Claves de un recurso kv" },
-                { value: "sqlite", label: "Tablas de una app" },
-              ]}
-              onValueChange={(kind) =>
-                onChange({
-                  ...node,
-                  watch:
-                    kind === "kv"
-                      ? { kind: "kv", resourceId: "", keys: ["items"] }
-                      : { kind: "sqlite", appId: apps[0]?.id ?? "", tables: ["items"] },
-                })
-              }
-            />
-          </Field>
-          {watch.kind === "kv" ? (
-            <>
-              <Field label="Id del recurso kv">
-                <Input
-                  value={watch.resourceId}
-                  className="flow-mono"
-                  spellCheck={false}
-                  autoComplete="off"
-                  translate="no"
-                  onChange={(event) =>
-                    onChange({ ...node, watch: { ...watch, resourceId: event.target.value.trim() } })
-                  }
-                />
-              </Field>
-              <Field label="Claves" hint="Separadas por comas.">
-                <Input
-                  defaultValue={watch.keys.join(", ")}
-                  onChange={(event) => onChange({ ...node, watch: { ...watch, keys: list(event.target.value) } })}
-                />
-              </Field>
-            </>
-          ) : (
-            <>
-              <AppPicker
-                apps={apps}
-                value={watch.appId}
-                onChange={(appId) => onChange({ ...node, watch: { ...watch, appId } })}
-              />
-              <Field label="Tablas" hint="Separadas por comas.">
-                <Input
-                  defaultValue={watch.tables.join(", ")}
-                  onChange={(event) => onChange({ ...node, watch: { ...watch, tables: list(event.target.value) } })}
-                />
-              </Field>
-            </>
-          )}
-        </>
-      );
-    }
-    case "app.invoke":
-      return <InvokeFields node={node} apps={apps} readable={readable} onChange={onChange} />;
-    case "branch":
-      return <BranchFields node={node} canvas={canvas} readable={readable} onChange={onChange} />;
-    case "delay":
-      return <DelayField node={node} onChange={onChange} />;
-    case "approval":
-      return (
-        <p className="ag-hint">
-          El flujo se detiene aquí hasta que apruebes o rechaces el paso en Ejecuciones. Si lo rechazas, la ejecución
-          falla.
-        </p>
-      );
-  }
-}
-
-function DelayField({
-  node,
-  onChange,
-}: {
-  node: Extract<FlowNode, { kind: "delay" }>;
-  onChange: (node: FlowNode) => void;
-}) {
-  const [text, setText] = useState(String(node.minutes));
-  const minutes = Number(text);
-  const invalid = !Number.isInteger(minutes) || minutes < MIN_DELAY || minutes > MAX_DELAY;
-  return (
-    <Field
-      label="Minutos de espera"
-      hint="De 1 minuto a 30 días (43 200 minutos)."
-      error={invalid ? "Escribe un número entero de 1 a 43 200." : undefined}
-    >
-      <Input
-        type="number"
-        inputMode="numeric"
-        min={MIN_DELAY}
-        max={MAX_DELAY}
-        value={text}
-        onChange={(event) => {
-          setText(event.target.value);
-          const value = Number(event.target.value);
-          if (event.target.value.trim() && Number.isFinite(value)) onChange({ ...node, minutes: value });
-        }}
-      />
-    </Field>
-  );
-}
-
-function AppPicker({ apps, value, onChange }: { apps: FlowApp[]; value: string; onChange: (appId: string) => void }) {
-  if (!apps.length) {
-    return (
-      <Field label="Id de la app" hint="Este workspace no tiene apps que puedas elegir de una lista.">
-        <Input
-          value={value}
-          className="flow-mono"
-          spellCheck={false}
-          autoComplete="off"
-          translate="no"
-          onChange={(event) => onChange(event.target.value.trim())}
-        />
-      </Field>
-    );
-  }
-  return (
-    <Field label="App">
-      <Select
-        value={value || undefined}
-        placeholder="Elige una app…"
-        options={apps.map((app) => ({ value: app.id, label: app.name }))}
-        onValueChange={onChange}
-      />
-    </Field>
-  );
-}
-
-function InvokeFields({
-  node,
-  apps,
-  readable,
-  onChange,
-}: {
-  node: Extract<FlowNode, { kind: "app.invoke" }>;
-  apps: FlowApp[];
-  readable: string[];
-  onChange: (node: FlowNode) => void;
-}) {
-  const methods = apps.find((app) => app.id === node.appId)?.methods;
-  const known = methods?.find((method) => method.name === node.method);
-  const [typing, setTyping] = useState(Boolean(node.method) && !known);
-  const params = known?.params ?? [];
-  const setArgument = (index: number, value: FlowArgument) =>
-    onChange({ ...node, arguments: node.arguments.map((item, at) => (at === index ? value : item)) });
-
-  return (
-    <>
-      <AppPicker apps={apps} value={node.appId} onChange={(appId) => onChange({ ...node, appId })} />
-      {methods && !typing ? (
-        <Field label="Método" hint="Los métodos que conoce la plantilla de esta app.">
-          <Select
-            value={node.method || undefined}
-            placeholder="Elige un método…"
-            options={[
-              ...methods.map((method) => ({
-                value: method.name,
-                label: method.name,
-                ...(method.params.length ? { description: `Recibe ${method.params.join(" y ")}` } : {}),
-              })),
-              { value: OTHER_METHOD, label: "Otro método…" },
-            ]}
-            onValueChange={(value) => {
-              if (value === OTHER_METHOD) {
-                setTyping(true);
-                onChange({ ...node, method: "" });
-              } else onChange({ ...node, method: value });
-            }}
-          />
-        </Field>
-      ) : (
-        <Field
-          label="Método"
-          hint={methods ? "Escribe el nombre exacto del método." : "Escribe el nombre del método que la app expone."}
-        >
-          <Input
-            value={node.method}
-            className="flow-mono"
-            spellCheck={false}
-            autoComplete="off"
-            translate="no"
-            onChange={(event) => onChange({ ...node, method: event.target.value.trim() })}
-          />
-        </Field>
-      )}
-      {methods && typing ? (
-        <Button variant="link" size="sm" onClick={() => setTyping(false)}>
-          Elegir de la lista
-        </Button>
-      ) : null}
-      <fieldset className="flow-group">
-        <legend className="ag-label">Argumentos</legend>
-        {node.arguments.length === 0 ? <p className="ag-hint">Este paso no envía argumentos.</p> : null}
-        {node.arguments.map((item, index) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: arguments are positional, so the position is the identity.
-          <div className="flow-argument" key={`${node.id}-${index}`}>
-            <div className="flow-argument-head">
-              <span className="flow-argument-name">
-                {params[index] ? `${index + 1}. ${params[index]}` : `${index + 1}.`}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => onChange({ ...node, arguments: node.arguments.filter((_, at) => at !== index) })}
-              >
-                Quitar
-              </Button>
-            </div>
-            <ArgumentEditor value={item} readable={readable} onChange={(value) => setArgument(index, value)} />
-          </div>
-        ))}
-        <Button
-          variant="outline"
-          size="sm"
-          icon="plus"
-          onClick={() => onChange({ ...node, arguments: [...node.arguments, { constant: "" }] })}
-        >
-          Añadir argumento
-        </Button>
-      </fieldset>
-    </>
-  );
-}
-
-const sourceOptions = (readable: string[]) => [
-  { value: "\u0000input", label: "Entrada del flujo" },
-  ...readable.map((id) => ({ value: id, label: `Salida de ${id}` })),
-];
-
-function ReferenceEditor({
-  value,
-  readable,
-  onChange,
-}: {
-  value: FlowReference;
-  readable: string[];
-  onChange: (value: FlowReference) => void;
-}) {
-  return (
-    <>
-      <Field label="De dónde lee">
-        <Select
-          value={value.source === "input" ? "\u0000input" : value.node}
-          options={sourceOptions(readable)}
-          onValueChange={(source) =>
-            onChange(
-              source === "\u0000input"
-                ? { source: "input", pointer: value.pointer }
-                : { source: "node", node: source, pointer: value.pointer },
-            )
-          }
-        />
-      </Field>
-      <Field label="Puntero JSON" hint="Vacío para todo el valor; /items/2 para el tercer elemento.">
-        <Input
-          value={value.pointer}
-          className="flow-mono"
-          spellCheck={false}
-          autoComplete="off"
-          translate="no"
-          placeholder="/items/0"
-          onChange={(event) => onChange({ ...value, pointer: event.target.value })}
-        />
-      </Field>
-    </>
-  );
-}
-
-function ConstantEditor({ value, onChange }: { value: unknown; onChange: (value: Json) => void }) {
-  const [draft, setDraft] = useState(() => constantDraft(value));
-  const parsed = constantValue(draft.type, draft.text);
-  // The list above can shift, as when an earlier argument is removed. A valid draft that no longer matches its value
-  // takes the value's form again; an invalid draft is still being typed and stays.
-  if (parsed !== undefined && JSON.stringify(parsed) !== JSON.stringify(value)) setDraft(constantDraft(value));
-  const set = (next: typeof draft) => {
-    setDraft(next);
-    const result = constantValue(next.type, next.text);
-    if (result !== undefined) onChange(result);
-  };
-  return (
-    <div className="flow-constant">
-      <Field label="Tipo">
-        <Select
-          value={draft.type}
-          options={constantTypes}
-          onValueChange={(type) =>
-            set({ type: type as typeof draft.type, text: type === "boolean" ? "true" : type === "number" ? "0" : "" })
-          }
-        />
-      </Field>
-      {draft.type === "boolean" ? (
-        <Field label="Valor">
-          <Select
-            value={draft.text}
-            options={[
-              { value: "true", label: "Sí" },
-              { value: "false", label: "No" },
-            ]}
-            onValueChange={(text) => set({ ...draft, text })}
-          />
-        </Field>
-      ) : (
-        <Field
-          label="Valor"
-          error={
-            parsed === undefined ? (draft.type === "number" ? "Escribe un número." : "Escribe JSON válido.") : undefined
-          }
-        >
-          <Input
-            value={draft.text}
-            className={draft.type === "json" ? "flow-mono" : undefined}
-            inputMode={draft.type === "number" ? "decimal" : undefined}
-            onChange={(event) => set({ ...draft, text: event.target.value })}
-          />
-        </Field>
-      )}
-    </div>
-  );
-}
-
-function ArgumentEditor({
-  value,
-  readable,
-  onChange,
-}: {
-  value: FlowArgument;
-  readable: string[];
-  onChange: (value: FlowArgument) => void;
-}) {
-  const constant = "constant" in value;
-  return (
-    <>
-      <Field label="Origen">
-        <Select
-          value={constant ? "constant" : "reference"}
-          options={[
-            { value: "constant", label: "Un valor fijo" },
-            { value: "reference", label: "Un valor leído" },
-          ]}
-          onValueChange={(kind) => onChange(kind === "constant" ? { constant: "" } : { source: "input", pointer: "" })}
-        />
-      </Field>
-      {constant ? (
-        <ConstantEditor value={value.constant} onChange={(next) => onChange({ constant: next })} />
-      ) : (
-        <ReferenceEditor value={value} readable={readable} onChange={onChange} />
-      )}
-    </>
-  );
-}
-
-function BranchFields({
-  node,
-  canvas,
-  readable,
-  onChange,
-}: {
-  node: Extract<FlowNode, { kind: "branch" }>;
-  canvas: Canvas;
-  readable: string[];
-  onChange: (node: FlowNode) => void;
-}) {
-  const targets = successors(canvas.spec, node.id);
-  const targetOptions = targets.map((id) => ({ value: id, label: id }));
-  const setCase = (index: number, item: (typeof node.cases)[number]) =>
-    onChange({ ...node, cases: node.cases.map((current, at) => (at === index ? item : current)) });
-  const { default: fallback, ...rest } = node;
-  return (
-    <>
-      <p className="ag-hint">
-        La bifurcación sigue el primer caso que se cumple. Los pasos de los otros caminos quedan omitidos.
-      </p>
-      {node.cases.map((item, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: the kernel takes the first case that holds, so order is identity.
-        <fieldset className="flow-group" key={`${node.id}-case-${index}`}>
-          <legend className="ag-label">Caso {index + 1}</legend>
-          <ReferenceEditor
-            value={item.read}
-            readable={readable}
-            onChange={(read) => setCase(index, { ...item, read })}
-          />
-          <Field label="Comparación">
-            <Select
-              value={item.compare}
-              options={comparisons}
-              onValueChange={(compare) => {
-                const { value: _, ...base } = item;
-                const typed = compare as (typeof comparisons)[number]["value"];
-                setCase(
-                  index,
-                  typed === "exists"
-                    ? { ...base, compare: typed }
-                    : {
-                        ...base,
-                        compare: typed,
-                        value:
-                          typed === "less_than" || typed === "greater_than"
-                            ? typeof item.value === "number"
-                              ? item.value
-                              : 0
-                            : (item.value ?? ""),
-                      },
-                );
-              }}
-            />
-          </Field>
-          {item.compare === "exists" ? null : (
-            <ConstantEditor
-              key={item.compare}
-              value={item.value}
-              onChange={(value) => setCase(index, { ...item, value })}
-            />
-          )}
-          <Field label="Ir a">
-            <Select
-              value={item.to || undefined}
-              placeholder="Elige un paso siguiente…"
-              options={targetOptions}
-              onValueChange={(to) => setCase(index, { ...item, to })}
-            />
-          </Field>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => onChange({ ...node, cases: node.cases.filter((_, at) => at !== index) })}
-          >
-            Quitar el caso {index + 1}
-          </Button>
-        </fieldset>
-      ))}
-      {targets.length ? (
-        <Button
-          variant="outline"
-          size="sm"
-          icon="plus"
-          onClick={() =>
-            onChange({
-              ...node,
-              cases: [
-                ...node.cases,
-                { read: { source: "input", pointer: "" }, compare: "exists", to: targets[0] as string },
-              ],
-            })
-          }
-        >
-          Añadir caso
-        </Button>
-      ) : (
-        <p className="ag-hint">Conecta primero los pasos que siguen a la bifurcación.</p>
-      )}
-      <Field label="Si ningún caso se cumple">
-        <Select
-          value={fallback ?? "\u0000none"}
-          options={[{ value: "\u0000none", label: "No seguir" }, ...targetOptions]}
-          onValueChange={(value) => onChange(value === "\u0000none" ? rest : { ...rest, default: value })}
-        />
-      </Field>
-    </>
-  );
-}
-
-/** The run history of one flow, and the run the owner opened. */
-function FlowRuns({
-  flowId,
-  apps,
-  open,
-  onOpen,
-  version,
-  onChanged,
-}: {
-  flowId: string;
-  apps: FlowApp[];
-  open: string | undefined;
-  onOpen: (runId: string | undefined) => void;
-  version: number;
-  onChanged: () => void;
-}) {
-  const [runs, setRuns] = useState<RunRow[] | "failed">();
-  const [reloads, setReloads] = useState(0);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `version` and `reloads` ask for a fresh list.
-  useEffect(() => {
-    let cancelled = false;
-    void request<{ runs: RunRow[] }>(`/shell/api/flows/${flowId}/runs`).then((result) => {
-      if (!cancelled) setRuns(result.ok ? result.data.runs : "failed");
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [flowId, version, reloads]);
-
-  return (
-    <div className="flow-runs">
-      <div className="flow-runs-head">
-        <h3>Historial</h3>
-        <Button variant="ghost" size="sm" icon="refresh-cw" onClick={() => setReloads((value) => value + 1)}>
-          Actualizar
-        </Button>
-      </div>
-      {runs === "failed" ? (
-        <Alert tone="destructive">No se pudo cargar el historial.</Alert>
-      ) : !runs ? (
-        <p role="status" className="ag-hint">
-          Cargando ejecuciones…
-        </p>
-      ) : runs.length === 0 ? (
-        <p className="ag-hint">Este flujo aún no tiene ejecuciones.</p>
-      ) : (
-        <ol className="flow-run-rows">
-          {runs.map((run) => (
-            <li key={run.id}>
-              <button
-                type="button"
-                className="flow-run-row"
-                aria-expanded={open === run.id}
-                onClick={() => onOpen(open === run.id ? undefined : run.id)}
-              >
-                <span className="flow-run-trigger">
-                  <Icon name={run.trigger ? kinds[run.trigger as FlowNode["kind"]].icon : "play"} size={14} />
-                  {triggerLabels[run.trigger ?? ""] ?? "Disparador"}
-                </span>
-                <StateBadge info={stateOf(runStates, run.state)} />
-                <time dateTime={run.createdAt} className="ag-hint">
-                  {when.format(new Date(run.createdAt))}
-                </time>
-                <span className="ag-hint flow-run-version">v{run.version}</span>
-              </button>
-              {open === run.id ? <RunView runId={run.id} apps={apps} onChanged={onChanged} /> : null}
-            </li>
-          ))}
-        </ol>
-      )}
-    </div>
-  );
-}
-
-function stepTitle(spec: FlowSpec, nodeId: string): { node: FlowNode | undefined; title: string } {
-  const node = spec.nodes.find((item) => item.id === nodeId);
-  return { node, title: node ? `${kinds[node.kind].label} · ${node.id}` : nodeId };
-}
-
-/** One run, step by step. It reloads while the run can still change. */
-function RunView({ runId, apps, onChanged }: { runId: string; apps: FlowApp[]; onChanged: () => void }) {
-  const [detail, setDetail] = useState<RunDetail | "failed">();
-  const [acting, setActing] = useState<string>();
-  const [error, setError] = useState<string>();
-  const state = detail && detail !== "failed" ? detail.run.state : undefined;
-
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = async () => {
-      const result = await request<RunDetail>(`/shell/api/flow-runs/${runId}`);
-      if (cancelled) return;
-      setDetail((current) => (result.ok ? result.data : (current ?? "failed")));
-      if (result.ok && runIsOpen(result.data.run.state)) timer = setTimeout(load, POLL_MS);
-    };
-    if (state === undefined || runIsOpen(state)) void load();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [runId, state]);
-
-  if (detail === "failed") return <Alert tone="destructive">No se pudo cargar la ejecución.</Alert>;
-  if (!detail) {
-    return (
-      <p role="status" className="ag-hint">
-        Cargando la ejecución…
-      </p>
-    );
-  }
-
-  async function act(key: string, path: string) {
-    setActing(key);
-    setError(undefined);
-    const result = await request<RunDetail>(`/shell/api/flow-runs/${runId}/${path}`, "POST");
-    setActing(undefined);
-    if (result.ok) {
-      setDetail(result.data);
-      onChanged();
-    } else setError(result.error ?? "No se pudo completar la acción.");
-  }
-
-  const { run, spec } = detail;
-  return (
-    <section className="flow-run" aria-label="Pasos de la ejecución">
-      {error ? <Alert tone="destructive">{error}</Alert> : null}
-      <ol className="flow-steps">
-        {run.steps.map((step) => (
-          <StepRow
-            key={step.id}
-            step={step}
-            spec={spec}
-            apps={apps}
-            acting={acting}
-            onAct={(key, path) => void act(key, path)}
-          />
-        ))}
-      </ol>
-    </section>
-  );
-}
-
-function StepRow({
-  step,
-  spec,
-  apps,
-  acting,
-  onAct,
-}: {
-  step: FlowStepView;
-  spec: FlowSpec;
-  apps: FlowApp[];
-  acting: string | undefined;
-  onAct: (key: string, path: string) => void;
-}) {
-  const { node, title } = stepTitle(spec, step.nodeId);
-  const info = stateOf(stepStates, step.state);
-  const awaitingApproval = node?.kind === "approval" && step.state === "waiting";
-  let body: ReactNode = null;
-  if (awaitingApproval) {
-    body = (
-      <div className="flow-step-actions">
-        <Button
-          icon="check"
-          loading={acting === `approve-${step.id}`}
-          onClick={() => onAct(`approve-${step.id}`, `steps/${step.id}/approve`)}
-        >
-          Aprobar
-        </Button>
-        <Button
-          variant="outline"
-          icon="x"
-          loading={acting === `deny-${step.id}`}
-          onClick={() => onAct(`deny-${step.id}`, `steps/${step.id}/deny`)}
-        >
-          Rechazar
-        </Button>
-      </div>
-    );
-  } else if (step.state === "unknown") {
-    body = (
-      <Alert
-        tone="warning"
-        action={
-          <div className="flow-step-actions">
-            <Button size="sm" icon="rotate-ccw" loading={acting === "retry"} onClick={() => onAct("retry", "retry")}>
-              Reintentar
-            </Button>
-            <Button size="sm" variant="outline" loading={acting === "drop"} onClick={() => onAct("drop", "drop")}>
-              Descartar
-            </Button>
-          </div>
-        }
-      >
-        Este paso pudo haberse aplicado. Reintentarlo puede repetir su efecto.
-      </Alert>
-    );
-  }
-  return (
-    <li className="flow-step" data-state={step.state}>
-      <div className="flow-step-head">
-        <span className="flow-step-title">
-          {node ? <Icon name={kinds[node.kind].icon} size={14} /> : null}
-          {title}
-        </span>
-        <StateBadge info={info} />
-      </div>
-      {node ? <p className="ag-hint">{nodeSummary(node, apps)}</p> : null}
-      {step.until ? <p className="ag-hint">Termina a las {clock.format(new Date(step.until))}.</p> : null}
-      {step.decision ? (
-        <p className="ag-hint">{step.decision === "approved" ? "Lo aprobaste." : "Lo rechazaste."}</p>
-      ) : null}
-      {step.error ? (
-        <p className="ag-error">
-          <Icon name="circle-alert" size={14} />
-          {step.error}
-        </p>
-      ) : null}
-      {step.output !== null && node?.kind !== "trigger.manual" ? (
-        <details className="flow-output">
-          <summary>Salida</summary>
-          <pre>{JSON.stringify(step.output, null, 2)}</pre>
-        </details>
-      ) : null}
-      {body}
-    </li>
   );
 }
