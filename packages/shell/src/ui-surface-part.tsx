@@ -1,29 +1,29 @@
 import type { ToolUIPart } from "ai";
-import { useId, useRef } from "react";
+import { useState } from "react";
 import { uiSurfaceSchema } from "../../agent/src/ui-surface";
-import { UiSurface } from "./ui-surface";
+import { Button, Dialog, UiSurface } from "./ui";
 
+/** A `displayUi` result: the model's payload, validated against catalog version 1, or the refusal. */
 export function UiSurfacePart({ part }: { part: ToolUIPart }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const title = useId();
+  const [previewing, setPreviewing] = useState(false);
   if (part.state !== "output-available" && part.state !== "output-error") return null;
   const surface = part.state === "output-available" ? uiSurfaceSchema.safeParse(part.output) : undefined;
-  if (!surface?.success) return <p role="status">No se pudo mostrar la vista generada.</p>;
+  if (!surface?.success) return <UiSurface surface={undefined} />;
 
   return (
-    <>
+    <div className="ag-generated">
       <UiSurface surface={surface.data} />
-      <button type="button" onClick={() => dialog.current?.showModal()}>
+      <Button variant="outline" size="sm" onClick={() => setPreviewing(true)}>
         Vista previa de app
-      </button>
-      <dialog ref={dialog} className="ui-preview" aria-labelledby={title}>
-        <h2 id={title}>Vista previa de app</h2>
-        <p className="muted">Solo lectura. No se ha creado ninguna app.</p>
+      </Button>
+      <Dialog
+        open={previewing}
+        onOpenChange={setPreviewing}
+        title="Vista previa de app"
+        description="Solo lectura. No se ha creado ninguna app."
+      >
         <UiSurface surface={surface.data} />
-        <form method="dialog">
-          <button type="submit">Cerrar vista previa</button>
-        </form>
-      </dialog>
-    </>
+      </Dialog>
+    </div>
   );
 }

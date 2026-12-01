@@ -2,6 +2,7 @@ import { defaultPreset, presets } from "virtual:ag-os-theme";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
@@ -38,6 +39,8 @@ import "virtual:ag-os-theme.css";
 import "./legacy.css";
 
 const loginPath = "/auth/shell/login";
+/** The width at which an open draft replaces the chat. Same value as `ui.css`. */
+const draftReplacesChat = "(max-width: 900px)";
 const suggestions = ["Ayúdame a organizar mis ideas", "Explícame algo nuevo", "Dame ideas para empezar"];
 
 type Workspace = { id: string; name: string };
@@ -135,6 +138,7 @@ function ChatThread({
   const [externallySourced, setExternallySourced] = useState(false);
   const [agent, setAgent] = useState<ChatAgent | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
+  const draftOpener = useRef<HTMLButtonElement>(null);
   const appDraft = appDrafts.findLast(({ state }) => state === "previewed");
   const sourceWorkspaceId = chatId ? null : workspaceId;
   const [sourceSelection, setSourceSelection] = useState<SourceSelection>({
@@ -293,7 +297,7 @@ function ChatThread({
   useEffect(() => {
     if (!draftOpen) return;
     document.getElementById("app-draft-heading")?.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
+    if (window.matchMedia(draftReplacesChat).matches) window.scrollTo(0, 0);
   }, [draftOpen]);
 
   const busy = status === "submitted" || status === "streaming";
@@ -391,8 +395,8 @@ function ChatThread({
 
   const lastMessage = messages.at(-1);
   return (
-    <div className={appDraft ? `chat-layout has-draft ${draftOpen ? "draft-open" : ""}` : "chat-layout"}>
-      <div className="chat-thread">
+    <div className="ag-chat-layout" data-draft={appDraft ? (draftOpen ? "open" : "closed") : undefined}>
+      <div className="ag-chat-thread">
         {started ? (
           <Conversation ref={conversation}>
             {messages.map((message) => {
@@ -461,9 +465,15 @@ function ChatThread({
           </ConversationEmptyState>
         )}
         {appDraft && (
-          <button type="button" className="draft-open-button" onClick={() => setDraftOpen(true)}>
+          <Button
+            ref={draftOpener}
+            variant="outline"
+            size="sm"
+            className="ag-draft-open"
+            onClick={() => setDraftOpen(true)}
+          >
             Ver app en borrador
-          </button>
+          </Button>
         )}
         <PromptInput
           ref={composer}
@@ -493,11 +503,18 @@ function ChatThread({
           key={appDraft.id}
           draft={appDraft}
           externallySourced={externallySourced}
-          onBack={() => setDraftOpen(false)}
+          onBack={() => {
+            // The control that was pressed is hidden now: focus goes to the one that opens the draft again.
+            flushSync(() => setDraftOpen(false));
+            draftOpener.current?.focus();
+          }}
           onCancel={() => {
-            setAppDrafts((current) => current.filter(({ id }) => id !== appDraft.id));
-            setDraftOpen(false);
-            setNotice("Borrador cancelado.");
+            flushSync(() => {
+              setAppDrafts((current) => current.filter(({ id }) => id !== appDraft.id));
+              setDraftOpen(false);
+              setNotice("Borrador cancelado.");
+            });
+            composer.current?.querySelector("textarea")?.focus();
           }}
         />
       )}

@@ -6,3 +6,6 @@
 .app-list-view:focus {
   outline: none;
 }
+.app-view > .ag-surface {
+  margin-block: var(--space-3);
+}
