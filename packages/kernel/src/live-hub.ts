@@ -494,13 +494,17 @@ export class LiveHub {
 
   /**
    * Checks the session and the decision, and pushes `stale` or ends the live view. A Gateway stream that lost access
-   * sends nothing here: the commit that took the access already ended it, and a change that landed out of band waits
-   * for the recheck. Sending `ended` from this push would tell the browser that a write just happened.
+   * sends nothing here: the commit that took the access already ended it, and a session that ended out of band waits
+   * for the expiry timer, the sweep, or the recheck. Sending `ended` from this push would tell the browser that a
+   * write just happened.
    */
   #push(view: View) {
     this.#unmark(view);
     const stream = view.stream;
-    if (!this.#sessionActive(stream)) return this.#endStream(stream, "session_ended", TOLD);
+    if (!this.#sessionActive(stream)) {
+      if (stream.binding.surface === "gateway") return;
+      return this.#endStream(stream, "session_ended", TOLD);
+    }
     const lapsed = this.#lapse(view);
     if (lapsed) {
       if (stream.binding.surface === "gateway") return;

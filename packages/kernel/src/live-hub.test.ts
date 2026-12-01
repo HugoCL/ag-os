@@ -372,6 +372,41 @@ test("a write tells a gateway stream nothing after access was lost, and the rech
   assert.equal(kept.sink.closed, false);
 });
 
+test("a write tells a gateway stream nothing when its session ended out of band, and the sweep closes it", () => {
+  const { hub } = setup({ sweepMs: 1_000, recheckMs: 60_000 });
+  const open = (name: string) => {
+    const user = person(name);
+    const events: LiveEvent[] = [];
+    const sink = { active: true, closed: false };
+    const bound = { session: name, surface: "gateway" as const, origin: "https://notes.apps.example", app: APP };
+    const stream = hub.openStream(user, bound, {
+      send: (event) => events.push(event),
+      close: () => {
+        sink.closed = true;
+      },
+      sessionActive: () => sink.active,
+    });
+    assert.equal(typeof stream, "object");
+    const view = hub.openView((stream as { id: string }).id, user, bound, APP, () => allowed);
+    assert.equal(typeof view, "object");
+    return { events, sink, live: (view as { id: string }).id };
+  };
+  const lost = open("ana");
+  const kept = open("ben");
+  lost.sink.active = false;
+  hub.written(writeOf({ kind: "app" }));
+  mock.timers.tick(100);
+  assert.deepEqual(lost.events, [], "a write sends nothing when the session is already gone");
+  assert.equal(lost.sink.closed, false);
+  assert.deepEqual(kept.events, [{ type: "stale", live: kept.live }], "control: a valid session still gets stale");
+  assert.equal(kept.sink.closed, false);
+  mock.timers.tick(900);
+  assert.deepEqual(lost.events, [{ type: "ended", live: lost.live, reason: "session_ended" }]);
+  assert.equal(lost.sink.closed, true);
+  assert.deepEqual(kept.events, [{ type: "stale", live: kept.live }]);
+  assert.equal(kept.sink.closed, false);
+});
+
 test("a revoke ends the live view of that person", { todo: "waits for read-through sharing 04" }, () => {
   assert.fail("revoke is not on main");
 });
