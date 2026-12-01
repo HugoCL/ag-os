@@ -73,7 +73,10 @@ function fixture(t: TestContext, now = () => Date.now(), options?: { timers?: bo
   const dir = mkdtempSync(join(homedir(), ".agos-flow-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "control.sqlite");
-  const store = new Store(path, { clock: options?.timers ? undefined : now, freeDiskFraction: () => 1 });
+  const store = new Store(path, {
+    freeDiskFraction: () => 1,
+    ...(options?.timers ? {} : { clock: now }),
+  });
   const db = new DatabaseSync(path);
   t.after(async () => {
     db.close();
@@ -2362,7 +2365,7 @@ test("a busy step retries on its timer while another run is still in flight", { 
     } finally {
       release();
     }
-    const pending = [busyRun, slowRun].filter((id): id is string => id !== undefined);
+    const pending = [busyRun, slowRun].filter((id) => id !== undefined);
     for (let turn = 0; turn < 150 && pending.some((id) => store.flows.show(org, id).state === "active"); turn += 1) {
       await pause(20);
     }

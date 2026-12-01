@@ -158,7 +158,10 @@ export class Flows {
   #busy = new Set<string>();
   /** A save the scheduler gave up on. Only an owner already waiting receives it, and a pause drops it. */
   #failures = new Map<string, Error>();
-  #waiters = new Map<string, Array<{ resolve: () => void; reject: (error: StoreInputError) => void }>>();
+  #waiters = new Map<
+    string,
+    Array<{ resolve: () => void; reject: (error: StoreInputError) => void; hearsFailure: boolean }>
+  >();
   #timer: NodeJS.Timeout | undefined;
   /** Consecutive background-pump read failures. Reset when a pump finishes. */
   #pumpFailures = 0;
