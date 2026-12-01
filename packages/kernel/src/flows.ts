@@ -30,6 +30,8 @@ export const HISTORY_MS = 30 * 24 * 60 * 60 * 1000;
 export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
 /** A save that failed, before or after the App ran. One second, doubling, and then 30. */
 export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
+/** After that backoff, the terminal start-failure write keeps being retried at this steady interval. */
+export const FAILURE_RETRY_MS = 30_000;
 
 export type StepState = "ready" | "started" | "waiting" | "skipped" | "done" | "failed" | "unknown";
 
@@ -154,8 +156,8 @@ export class Flows {
   #timer: NodeJS.Timeout | undefined;
   #closed = false;
   /**
-   * Runs whose start could not be recorded and whose failure could not be recorded either.
-   * They stay out of the candidate set until restart.
+   * Runs whose start could not be recorded and whose failure is still being recorded.
+   * They stay out of the candidate set until that write lands, or the run pauses or is dropped.
    */
   #unstartable = new Set<string>();
   #retryCancels: Array<() => void> = [];
@@ -520,9 +522,14 @@ export class Flows {
     return !this.#busy.has(runId) && !this.#hasDueStep(runId);
   }
 
+  /** A step the scheduler would start now. The same check gates launching and settling a waiter. */
+  #due(job: Job, now: number): boolean {
+    return !this.#closed && !this.#unstartable.has(job.runId) && job.enabled === 1 && job.notBefore <= now;
+  }
+
   #hasDueStep(runId: string): boolean {
     const now = this.#now();
-    return this.#candidates().some((job) => job.runId === runId && job.enabled === 1 && job.notBefore <= now);
+    return this.#candidates().some((job) => job.runId === runId && this.#due(job, now));
   }
 
   /**
@@ -537,14 +544,14 @@ export class Flows {
     for (;;) {
       let paused = false;
       for (const job of this.#candidates()) {
-        if (this.#busy.has(job.runId) || this.#unstartable.has(job.runId)) continue;
-        if (job.enabled !== 1) {
-          this.#pause(job);
-          paused = true;
-          continue;
-        }
-        if (job.notBefore > now) {
-          earliest = earliest === undefined ? job.notBefore : Math.min(earliest, job.notBefore);
+        if (this.#busy.has(job.runId)) continue;
+        if (!this.#due(job, now)) {
+          if (!this.#unstartable.has(job.runId) && job.enabled !== 1) {
+            this.#pause(job);
+            paused = true;
+          } else if (!this.#unstartable.has(job.runId) && job.notBefore > now) {
+            earliest = earliest === undefined ? job.notBefore : Math.min(earliest, job.notBefore);
+          }
           continue;
         }
         this.#busy.add(job.runId);
@@ -608,7 +615,7 @@ export class Flows {
   /**
    * Plans the step and records `started`. A failed write rolls back, so the step stays `ready` and nothing ran.
    * The run stays in flight during the save backoff, so this cycle does not pick the step again. When the attempts
-   * run out, fail the run if that write succeeds. If it does not, hold the run out of the candidate set until restart.
+   * run out, keep recording `failed` until that write lands. The App is not invoked.
    */
   async #claim(job: Job) {
     for (let attempt = 0; ; attempt++) {
@@ -627,7 +634,13 @@ export class Flows {
         if (!claimed) return;
         return plan;
       } catch (error) {
-        const outcome = await this.#waitOrGiveUp(attempt, error, () => this.#giveUpOnStart(job, error), job.runId);
+        if (SAVE_BACKOFF_MS[attempt] === undefined) {
+          if (this.#closed) throw saveFailure(error);
+          const persisted = await this.#persistStartFailure(job, error);
+          if (persisted === "aborted") return;
+          throw saveFailure(error);
+        }
+        const outcome = await this.#waitOrGiveUp(attempt, error, undefined, job.runId);
         if (outcome === "aborted") return;
       }
     }
@@ -648,17 +661,42 @@ export class Flows {
     }
   }
 
-  #giveUpOnStart(job: Job, error: unknown) {
-    try {
-      transaction(this.#db, () => {
-        const step = this.#step(job.orgId, job.stepId);
-        if (step?.state !== "ready") return;
-        if (this.#runState(job.orgId, job.runId) !== "active") return;
-        this.#failRun(job, step, saveFailure(error).message);
-      });
-    } catch {
-      // The start was not recorded, and the failure could not be recorded either. The step stays `ready`.
-      this.#unstartable.add(job.runId);
+  /**
+   * Records `failed` for a start that never committed. The App is not invoked. A refused write is retried on the
+   * save backoff and then at a steady interval, until it lands, the run is no longer active, or shutdown.
+   */
+  async #persistStartFailure(job: Job, error: unknown): Promise<"saved" | "aborted"> {
+    const message = saveFailure(error).message;
+    for (let index = 0; ; index++) {
+      if (this.#closed) throw saveFailure(error);
+      try {
+        const outcome = transaction(this.#db, () => {
+          const step = this.#step(job.orgId, job.stepId);
+          if (step?.state !== "ready") return "gone" as const;
+          if (this.#runState(job.orgId, job.runId) !== "active") return "inactive" as const;
+          this.#failRun(job, step, message);
+          return "saved" as const;
+        });
+        this.#unstartable.delete(job.runId);
+        switch (outcome) {
+          case "saved":
+            return "saved";
+          case "gone":
+          case "inactive":
+            return "aborted";
+          default: {
+            const unreachable: never = outcome;
+            throw unreachable;
+          }
+        }
+      } catch (writeError) {
+        this.#unstartable.add(job.runId);
+        const delay = SAVE_BACKOFF_MS[index] ?? FAILURE_RETRY_MS;
+        if (await this.#delay(delay, writeError, job.runId)) {
+          this.#unstartable.delete(job.runId);
+          return "aborted";
+        }
+      }
     }
   }
 

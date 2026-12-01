@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
@@ -1616,4 +1617,126 @@ test("a paused run is not started when its save retry fires", async (t) => {
   assert.equal(controlStarts, 1, "an active run's retry still starts the step");
   release();
   await Promise.all([victimRun, controlRun, resumedRun, ...fillers].map((pending) => pending.catch(() => undefined)));
+});
+
+test("a start failure is saved when storage recovers and frees the slot", async (t) => {
+  const { store, db, org, workspace, otherWorkspace, app } = fixture(t);
+  const local = app("Notas");
+  const elsewhere = app("Otra", otherWorkspace.id);
+  const following = app("Sigue");
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  let failingId = "";
+  let nextId = "";
+  let parkedId = "";
+  let blockedInvokes = 0;
+  let nextInvokes = 0;
+  store.flows.bind(async (_scope, _appId, method, _args, actor, onInvocation) => {
+    const invocationId = `inv-${blockedInvokes + nextInvokes + 1}`;
+    onInvocation(invocationId);
+    if (actor.kind === "flow" && (actor.flowId === failingId || actor.flowId === parkedId)) blockedInvokes += 1;
+    if (actor.kind === "flow" && actor.flowId === nextId) nextInvokes += 1;
+    return done({ method }, invocationId);
+  });
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  const failing = store.flows.create(org, workspace.id, "Falla", spec(local.id));
+  const next = store.flows.create(org, workspace.id, "Sigue", spec(following.id));
+  const parked = store.flows.create(org, otherWorkspace.id, "Quieta", spec(elsewhere.id));
+  failingId = failing.id;
+  nextId = next.id;
+  parkedId = parked.id;
+  for (const item of [failing, next, parked]) await store.flows.enable(org, item.id);
+  const parkedRunId = randomUUID();
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+  ).run(org, parkedRunId, parked.id, parked.version, otherWorkspace.id, now, now);
+  const insertStep = db.prepare(
+    `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+  );
+  insertStep.run(org, randomUUID(), parkedRunId, "start", 0);
+  insertStep.run(org, randomUUID(), parkedRunId, "write", 1);
+  const prepare = DatabaseSync.prototype.prepare;
+  let recordFailure = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    const started = sql === "UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?";
+    const settled = sql.includes("UPDATE flow_step SET state = ?, error = ?, output = ?");
+    if (!started && !settled) return statement;
+    const run = statement.run;
+    const ownerOf = prepare.call(
+      this,
+      `SELECT r.flow_id AS flowId FROM flow_step s
+       JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id WHERE s.id = ?`,
+    );
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      if (recordFailure) return Reflect.apply(run, statement, args);
+      const stepId = started ? args[1] : args[4];
+      const row = typeof stepId === "string" ? (ownerOf.get(stepId) as { flowId: string } | undefined) : undefined;
+      const blocked = row?.flowId === failingId || row?.flowId === parkedId;
+      if (blocked && (started || args[0] === "failed")) throw new Error("sqlite refuses");
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let pumpDone = false;
+  const pumping = store.flows.pump().then(
+    () => {
+      pumpDone = true;
+    },
+    () => {
+      pumpDone = true;
+    },
+  );
+  await flush();
+  let settled = 0;
+  const pending = [];
+  for (let index = 0; index < MAX_IN_FLIGHT; index++) {
+    pending.push(
+      store.flows.run(org, failing.id, null).then(
+        () => {
+          settled += 1;
+          return "ok";
+        },
+        (error: unknown) => {
+          settled += 1;
+          return error;
+        },
+      ),
+    );
+    await flush();
+  }
+  for (const delay of SAVE_BACKOFF_MS) {
+    t.mock.timers.tick(delay);
+    await flush();
+  }
+  await flush();
+  assert.equal(settled, 0, "the waiter stays until the failure is saved");
+  assert.equal(blockedInvokes, 0, "the App is not invoked to record the failure");
+  await assert.rejects(store.flows.run(org, failing.id, null), /flow_busy/);
+  recordFailure = true;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  for (let turn = 0; turn < 40 && (settled < MAX_IN_FLIGHT || !pumpDone); turn++) await flush();
+  assert.equal(pumpDone, true, "pump does not hang");
+  const errors = await Promise.all(pending);
+  for (const error of errors) assert.match(String(error), /No se pudo guardar el paso/);
+  const states = db.prepare("SELECT state FROM flow_run WHERE flow_id = ?").all(failing.id) as { state: string }[];
+  assert.equal(states.length, MAX_IN_FLIGHT);
+  assert.ok(states.every((row) => row.state === "failed"));
+  assert.equal(
+    (db.prepare("SELECT state FROM flow_run WHERE id = ?").get(parkedRunId) as { state: string }).state,
+    "failed",
+  );
+  assert.equal((await store.flows.run(org, next.id, null)).state, "done");
+  assert.equal(nextInvokes, 1, "a new run proceeds once the slot is free");
+  assert.equal(blockedInvokes, 0);
+  await pumping;
 });
