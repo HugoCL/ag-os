@@ -4,7 +4,7 @@
 
 **Blocked by:** [07](./07-run-a-flow-by-hand.md), [08](./08-start-a-flow-on-a-schedule-or-a-change.md), whose scheduler loop also wakes a `delay`
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/68
 
