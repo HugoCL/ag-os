@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { CallResult, JsonValue } from "@ag-os/protocol";
+import { CHANGE_SET_LIMIT } from "./change-sets.ts";
 
 export const SQL_WORKERS = 4;
 export const SQL_TIMEOUT = 5_000;
@@ -11,7 +12,13 @@ const MAX_QUEUED_TOTAL = SQL_WORKERS * MAX_QUEUED_PER_APP;
 
 export type SqlMode = "query" | "exec";
 export type SqlRequest = { path: string; mode: SqlMode; args: JsonValue[] };
-type Job = { request: SqlRequest; finish: (result: CallResult) => void };
+export type SqlOutcome = {
+  result: CallResult;
+  /** Absent for work that never started. Null means the worker died or the whole App was touched. */
+  tables?: string[] | null | undefined;
+  lost?: true | undefined;
+};
+type Job = { request: SqlRequest; finish: (outcome: SqlOutcome) => void };
 type Slot = { child: ChildProcess; job?: Job; timer?: NodeJS.Timeout; failure?: CallResult };
 
 const messages = {
@@ -27,7 +34,7 @@ const messages = {
   sql_worker: "El worker de SQL se detuvo.",
 } as const;
 
-type WorkerResult = { value: JsonValue } | { error: keyof typeof messages };
+type WorkerResult = ({ value: JsonValue } | { error: keyof typeof messages }) & { tables?: string[] | null };
 
 const sqlError = (code: keyof typeof messages): CallResult => ({
   status: "error",
@@ -41,13 +48,13 @@ export class SqlPool {
   #pending: Job[] = [];
   #closed = false;
 
-  run(request: SqlRequest): Promise<CallResult> {
-    if (this.#closed) return Promise.resolve(sqlError("sql_cancelled"));
+  run(request: SqlRequest): Promise<SqlOutcome> {
+    if (this.#closed) return Promise.resolve({ result: sqlError("sql_cancelled") });
     if (
       this.#pending.length >= MAX_QUEUED_TOTAL ||
       this.#pending.filter(({ request: queued }) => queued.path === request.path).length >= MAX_QUEUED_PER_APP
     ) {
-      return Promise.resolve(sqlError("sql_busy"));
+      return Promise.resolve({ result: sqlError("sql_busy") });
     }
     return new Promise((finish) => {
       this.#pending.push({ request, finish });
@@ -57,7 +64,7 @@ export class SqlPool {
 
   async close(): Promise<void> {
     this.#closed = true;
-    for (const job of this.#pending.splice(0)) job.finish(sqlError("sql_cancelled"));
+    for (const job of this.#pending.splice(0)) job.finish({ result: sqlError("sql_cancelled") });
     await Promise.all(
       [...this.#slots].map(
         ({ child }) =>
@@ -94,23 +101,23 @@ export class SqlPool {
         child.kill("SIGKILL");
         return;
       }
-      this.#finish(slot, outcome);
+      this.#finish(slot, { result: outcome, tables: result.tables });
       this.#drain();
     });
     child.on("error", () => child.kill("SIGKILL"));
     child.on("close", () => {
       this.#slots.delete(slot);
-      this.#finish(slot, slot.failure ?? sqlError("sql_worker"));
+      this.#finish(slot, { result: slot.failure ?? sqlError("sql_worker"), tables: null, lost: true });
       this.#drain();
     });
     return slot;
   }
 
-  #finish(slot: Slot, result: CallResult) {
+  #finish(slot: Slot, outcome: SqlOutcome) {
     if (!slot.job) return;
     clearTimeout(slot.timer);
     this.#busy.delete(slot.job.request.path);
-    slot.job.finish(result);
+    slot.job.finish(outcome);
     delete slot.timer;
     delete slot.job;
   }
@@ -130,7 +137,7 @@ export class SqlPool {
         slot.failure ??= sqlError("sql_timeout");
         slot.child.kill("SIGKILL");
       }, SQL_TIMEOUT);
-      slot.child.send(job.request, (error) => {
+      slot.child.send({ ...job.request, changeSetLimit: CHANGE_SET_LIMIT }, (error) => {
         if (error) slot.child.kill("SIGKILL");
       });
     }

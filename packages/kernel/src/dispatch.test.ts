@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { CallResult, JsonValue, OrgId, ProcessId, UserId } from "../../protocol/src/index.ts";
 import { sha256 } from "../../protocol/src/index.ts";
+import { type ChangeSet, ChangeSetBuilder, meets } from "./change-sets.ts";
 import { migrate } from "./migrations.ts";
 import { KV_LIST_PAGE_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
 import { type AccessDecision, type InvocationActor, LOCAL_OWNER, Store, type StoreOptions } from "./store.ts";
@@ -103,7 +104,14 @@ test("dispatch refuses every call it cannot trace to a live grant on a running p
   assert.deepEqual(await call("get", ["a"], "NOTES", other.id), error("process_stopped"));
   const calls = store.listAudit(org).filter((event) => event.kind === "capability.call");
   assert.equal(calls.length, 14);
-  assert.deepEqual(calls[0]?.detail, { binding: "NOTES", method: "put", status: "done", actor: LOCAL_OWNER });
+  assert.deepEqual(calls[0]?.detail, {
+    binding: "NOTES",
+    method: "put",
+    status: "done",
+    actor: LOCAL_OWNER,
+    writeSet: writeSet(calls[0]?.detail),
+  });
+  assert.equal(writeSet(calls[0]?.detail)?.entries[0]?.kind, "kv-key");
   assert.deepEqual(calls.at(-1)?.detail, {
     binding: "NOTES",
     method: "get",
@@ -360,9 +368,15 @@ test("an approved write keeps the actor that proposed it, not the person who app
       [first.actionId, "user-ana"],
     ],
   );
+  assert.ok(applied.every((event) => writeSet(event.detail)?.entries[0]?.kind === "kv-key"));
   assert.ok(applied[1]);
   assert.deepEqual((applied[1].detail as { actor: unknown }).actor, ana);
   const proposals = store.listAudit(org).filter((event) => event.kind === "capability.call");
+  assert.ok(
+    proposals
+      .filter((event) => (event.detail as { status: string }).status === "pending")
+      .every((event) => writeSet(event.detail) === undefined),
+  );
   assert.equal(proposals.filter((event) => (event.detail as { status: string }).status === "pending").length, 2);
   assert.deepEqual(
     proposals.filter((event) => (event.detail as { status: string }).status === "pending").map((e) => e.actorId),
@@ -537,5 +551,131 @@ test("a person who lapsed gets the denial of the route's decision before a write
   assert.deepEqual(
     pick(await store.dispatch(org, process.id, "NOTES", "put", ["a", 3], luz, { access })),
     error("read_only_caller"),
+  );
+});
+
+test("a shared KV put advances both sequences and keeps the key out of audit", async (t) => {
+  const { store, org, workspace, app, path } = fixture(t, { freeDiskFraction: () => 1 });
+  const writer = app();
+  const reader = app("Otra");
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, writer.id, resource.id, "KV", ["put"]);
+  store.createGrant(org, reader.id, resource.id, "KV", ["get"]);
+  const { process } = store.startProcess(org, writer.id);
+  const key = "private-kv-key";
+  const event = () =>
+    store
+      .listAudit(org)
+      .filter(({ kind }) => kind === "capability.call")
+      .at(-1)?.detail;
+  const write = (readOnly: boolean) =>
+    store.dispatch(org, process.id, "KV", "put", [key, 1], LOCAL_OWNER, { readOnly });
+
+  assert.deepEqual(pick(await write(true)), error("read_only_caller"));
+  assert.ok(!Object.hasOwn(event() as object, "writeSet"));
+  assert.deepEqual(await write(false), { status: "done", value: null });
+  assert.ok(Object.hasOwn(event() as object, "writeSet"), "the accepted write has a write set");
+  assert.ok(!JSON.stringify(event()).includes(key));
+
+  const db = new DatabaseSync(path, { readOnly: true });
+  t.after(() => db.close());
+  assert.equal(db.prepare("SELECT change_sequence FROM resource WHERE id = ?").get(resource.id)?.change_sequence, 1);
+  assert.equal(db.prepare("SELECT change_sequence FROM app WHERE id = ?").get(writer.id)?.change_sequence, 3);
+  assert.equal(db.prepare("SELECT change_sequence FROM app WHERE id = ?").get(reader.id)?.change_sequence, 1);
+});
+
+function writeSet(detail: unknown): ChangeSet | undefined {
+  return (detail as { writeSet?: ChangeSet } | undefined)?.writeSet;
+}
+
+test("KV get, list, put and delete match by resource and keep stable hashes across a reopen", async (t) => {
+  const { path, store, org, workspace, app } = fixture(t, { freeDiskFraction: () => 1 });
+  const notes = app();
+  const alpha = store.createResource(org, workspace.id, "kv");
+  const beta = store.createResource(org, workspace.id, "kv");
+  for (const [binding, resource] of [
+    ["A", alpha],
+    ["B", beta],
+  ] as const) {
+    store.createGrant(org, notes.id, resource.id, binding, ["put", "get", "delete", "list"]);
+  }
+  const { process } = store.startProcess(org, notes.id);
+  const auditWrite = (active: Store) =>
+    writeSet(active.listAudit(org).findLast(({ kind }) => kind === "capability.call")?.detail);
+  const read = async (binding: string, method: string, args: JsonValue[]) => {
+    const reads = new ChangeSetBuilder(org, notes.id);
+    assert.equal((await store.dispatch(org, process.id, binding, method, args, LOCAL_OWNER, { reads })).status, "done");
+    assert.equal(auditWrite(store), undefined);
+    return reads.seal();
+  };
+  const key = ["shared-name"];
+  const getA = await read("A", "get", key);
+  const getB = await read("B", "get", key);
+  const listA = await read("A", "list", []);
+  assert.equal(listA.entries[0]?.kind, "kv-resource");
+  assert.notDeepEqual(getA.entries, getB.entries);
+  assert.equal((await store.dispatch(org, process.id, "A", "put", [...key, 1])).status, "done");
+  const putA = auditWrite(store);
+  assert.ok(putA);
+  assert.deepEqual(putA.entries, getA.entries);
+  assert.ok(meets(putA, getA));
+  assert.ok(meets(putA, listA));
+  assert.ok(!meets(putA, getB));
+  const reopened = new Store(path, { freeDiskFraction: () => 1 });
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.dispatch(org, process.id, "A", "delete", key), { status: "done", value: true });
+  assert.deepEqual(auditWrite(reopened)?.entries, putA.entries);
+});
+
+test("read sets collapse only when they exceed 1000 distinct entries and are immutable after sealing", async (t) => {
+  const { store, org, workspace, app } = fixture(t, { freeDiskFraction: () => 1 });
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "KV", ["get"]);
+  const { process } = store.startProcess(org, notes.id);
+  const collect = async (count: number) => {
+    const reads = new ChangeSetBuilder(org, notes.id);
+    for (let i = 0; i < count; i++) {
+      assert.equal(
+        (await store.dispatch(org, process.id, "KV", "get", [String(i)], LOCAL_OWNER, { reads })).status,
+        "done",
+      );
+    }
+    const sealed = reads.seal();
+    reads.add({ kind: "app" });
+    assert.equal(reads.seal(), sealed);
+    assert.ok(Object.isFrozen(sealed.entries));
+    return sealed.entries;
+  };
+  assert.equal((await collect(1000)).length, 1000);
+  assert.deepEqual(await collect(1001), [{ kind: "kv-resource", resourceId: resource.id }]);
+});
+
+test("grants, process restarts and init writes carry lifecycle change sets", async (t) => {
+  const { store, org, workspace, app } = fixture(t, { freeDiskFraction: () => 1 });
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  const grant = store.createGrant(org, notes.id, resource.id, "KV", ["put"]);
+  const { process } = store.startProcess(org, notes.id);
+  assert.equal((await store.dispatch(org, process.id, "KV", "put", ["key", 1], { kind: "lifecycle" })).status, "done");
+  store.endProcess(org, process.id, "stopped");
+  store.startProcess(org, notes.id);
+  store.revokeGrant(org, grant.id);
+  const events = store
+    .listAudit(org)
+    .filter(({ kind }) => ["grant.create", "grant.revoke", "process.start", "capability.call"].includes(kind));
+  assert.deepEqual(
+    events.map(({ kind, detail }) => [
+      kind,
+      (detail as { lifecycle?: boolean }).lifecycle,
+      writeSet(detail)?.entries[0]?.kind,
+    ]),
+    [
+      ["grant.create", true, "app"],
+      ["process.start", true, "app"],
+      ["capability.call", true, "kv-key"],
+      ["process.start", true, "app"],
+      ["grant.revoke", true, "app"],
+    ],
   );
 });

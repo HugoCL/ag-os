@@ -79,7 +79,7 @@ function crashDuringApproval(path: string, org: string, id: string, type: string
     SqlPool.prototype.run = async function (request) {
       const result = await run.call(this, request);
       if (point === "effect") {
-        assert.equal(result.status, "done");
+        assert.equal(result.result.status, "done");
         process.kill(process.pid, "SIGKILL");
       }
       return result;
@@ -276,8 +276,8 @@ for (const code of ["sql_timeout", "sql_worker"]) {
     t.after(() => store.close());
     const run = SqlPool.prototype.run;
     t.mock.method(SqlPool.prototype, "run", async function (this: SqlPool, request: Parameters<typeof run>[0]) {
-      assert.equal((await run.call(this, request)).status, "done");
-      return { status: "error", code, message: code };
+      assert.equal((await run.call(this, request)).result.status, "done");
+      return { result: { status: "error", code, message: code }, tables: null, lost: true };
     });
     assert.equal((await store.decideAction(org, id, "approve")).state, "unknown");
     assert.equal(count(), 1);

@@ -4,10 +4,8 @@ import { DatabaseSync, constants as sqlite } from "node:sqlite";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
 const READ = new Set([sqlite.SQLITE_SELECT, sqlite.SQLITE_READ, sqlite.SQLITE_RECURSIVE]);
-const WRITE = new Set([
-  sqlite.SQLITE_INSERT,
-  sqlite.SQLITE_UPDATE,
-  sqlite.SQLITE_DELETE,
+const DATA_WRITE = new Set([sqlite.SQLITE_INSERT, sqlite.SQLITE_UPDATE, sqlite.SQLITE_DELETE]);
+const SCHEMA_WRITE = new Set([
   sqlite.SQLITE_CREATE_TABLE,
   sqlite.SQLITE_DROP_TABLE,
   sqlite.SQLITE_ALTER_TABLE,
@@ -15,6 +13,10 @@ const WRITE = new Set([
   sqlite.SQLITE_DROP_INDEX,
   sqlite.SQLITE_CREATE_VIEW,
   sqlite.SQLITE_DROP_VIEW,
+]);
+const WRITE = new Set([
+  ...DATA_WRITE,
+  ...SCHEMA_WRITE,
   sqlite.SQLITE_REINDEX,
   sqlite.SQLITE_ANALYZE,
   sqlite.SQLITE_TRANSACTION,
@@ -67,15 +69,26 @@ function encode(value) {
   return value instanceof Uint8Array ? { blob: Buffer.from(value).toString("base64") } : value;
 }
 
-function run({ path, mode, args }) {
+function run({ path, mode, args, changeSetLimit }) {
   const { databaseBytes, resultBytes } = workerData;
   const maxPages = Math.floor((databaseBytes - WAL_OVERHEAD) / (2 * PAGE_SIZE + 24));
   const readOnly = mode === "query";
+  const tables = new Set();
+  let wholeApp = false;
+  const addTable = (name) => {
+    if (wholeApp) return;
+    tables.add(name);
+    if (tables.size > changeSetLimit) {
+      wholeApp = true;
+      tables.clear();
+    }
+  };
+  const result = (outcome) => ({ ...outcome, tables: wholeApp ? null : [...tables] });
   let params;
   try {
     params = (args[1] ?? []).map(bind);
   } catch {
-    return { error: "invalid_arguments" };
+    return result({ error: "invalid_arguments" });
   }
   let db;
   let denied = false;
@@ -86,7 +99,7 @@ function run({ path, mode, args }) {
         (sum, file) => sum + (statSync(file, { throwIfNoEntry: false })?.size ?? 0),
         0,
       );
-      if (bytes >= databaseBytes) return { error: "sql_quota" };
+      if (bytes >= databaseBytes) return result({ error: "sql_quota" });
     }
     db = new DatabaseSync(readOnly && !existsSync(path) ? ":memory:" : path, {
       readOnly,
@@ -101,37 +114,54 @@ function run({ path, mode, args }) {
       db.exec("PRAGMA query_only = ON");
     }
     db.setAuthorizer((action, first, second) => {
-      if (READ.has(action) || (!readOnly && WRITE.has(action))) return sqlite.SQLITE_OK;
+      if (READ.has(action)) {
+        if (readOnly && action === sqlite.SQLITE_READ && first) addTable(first);
+        return sqlite.SQLITE_OK;
+      }
+      if (!readOnly && WRITE.has(action)) {
+        if (SCHEMA_WRITE.has(action)) wholeApp = true;
+        if (DATA_WRITE.has(action) && first) {
+          addTable(first);
+          if (action === sqlite.SQLITE_INSERT && !first.toLowerCase().startsWith("sqlite_")) {
+            addTable("sqlite_sequence");
+          }
+        }
+        if (action === sqlite.SQLITE_ANALYZE) addTable("sqlite_stat1");
+        return sqlite.SQLITE_OK;
+      }
       if (action === sqlite.SQLITE_FUNCTION && second?.toLowerCase() !== "load_extension") return sqlite.SQLITE_OK;
-      if (action === sqlite.SQLITE_PRAGMA && first && PRAGMAS.has(first.toLowerCase())) return sqlite.SQLITE_OK;
+      if (action === sqlite.SQLITE_PRAGMA && first && PRAGMAS.has(first.toLowerCase())) {
+        if (readOnly) addTable("sqlite_schema");
+        return sqlite.SQLITE_OK;
+      }
       denied = true;
       return sqlite.SQLITE_DENY;
     });
     const sql = args[0];
     const statement = db.prepare(sql);
     if (sql.slice(statement.sourceSQL.length).trim() || !bindsExactly(statement, params.length)) {
-      return { error: "invalid_arguments" };
+      return result({ error: "invalid_arguments" });
     }
     if (!readOnly) {
       statement.run(...params);
-      return { value: null };
+      return result({ value: null });
     }
     const rows = [];
     let bytes = 2;
     for (const row of statement.iterate(...params)) {
       const encoded = Object.fromEntries(Object.entries(row).map(([column, value]) => [column, encode(value)]));
       bytes += Buffer.byteLength(JSON.stringify(encoded)) + (rows.length ? 1 : 0);
-      if (bytes > resultBytes) return { error: "sql_result_limit" };
+      if (bytes > resultBytes) return result({ error: "sql_result_limit" });
       rows.push(encoded);
     }
-    return { value: rows };
+    return result({ value: rows });
   } catch (error) {
     const code = error instanceof Error && "errcode" in error ? Number(error.errcode) & 255 : 0;
-    if (code === 7) return { error: "sql_memory" };
-    if (code === 13) return { error: "sql_quota" };
-    if (denied || code === 8 || code === 23) return { error: "sql_denied" };
-    if (code === 18 && readOnly) return { error: "sql_result_limit" };
-    return { error: "sql_error" };
+    if (code === 7) return result({ error: "sql_memory" });
+    if (code === 13) return result({ error: "sql_quota" });
+    if (denied || code === 8 || code === 23) return result({ error: "sql_denied" });
+    if (code === 18 && readOnly) return result({ error: "sql_result_limit" });
+    return result({ error: "sql_error" });
   } finally {
     db?.close();
   }

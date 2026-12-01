@@ -14,6 +14,7 @@ import type {
   UserId,
 } from "../../protocol/src/index.ts";
 import { GuestError, GuestMethodNotFound, InvokeTimeout } from "../../protocol/src/index.ts";
+import type { ChangeSet } from "./change-sets.ts";
 import {
   AccessDeniedError,
   AppBusyError,
@@ -305,17 +306,25 @@ test("the gate holds until the calls that the kernel accepted settle, after the 
     settledCalls.push(args[3]);
     return result;
   };
-  const first = invoke(process.id, "hold");
+  let readSet: ChangeSet | undefined;
+  const first = invoke(process.id, "hold", {
+    onReadSet: (reads) => {
+      readSet = reads;
+    },
+  });
   const live = await parked(guest, 1);
   // The guest sends a call and then its result, without waiting for the answer.
-  void call(guest, live.invocation, "put", "k", "late");
+  void call(guest, live.invocation, "get", "late");
+  void call(guest, live.invocation, "put", "late", 1);
   const second = invoke(process.id, "hold");
   live.release();
   await tick();
   assert.equal(guest.held.length, 1, "the next writer has not started: the call is still in flight");
   await first;
   slowed = false;
-  assert.deepEqual(settledCalls, ["put"], "the call settled before the invoke resolved");
+  assert.deepEqual(settledCalls, ["get", "put"], "the call settled before the invoke resolved");
+  assert.equal(readSet?.entries[0]?.kind, "kv-key");
+  assert.ok(Object.isFrozen(readSet?.entries));
   const next = await parked(guest, 2);
   next.release();
   await second;

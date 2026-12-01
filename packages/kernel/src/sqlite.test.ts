@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { UserId } from "../../protocol/src/index.ts";
+import { type ChangeSet, ChangeSetBuilder, meets } from "./change-sets.ts";
 import { SqlPool } from "./sqlite.ts";
 import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
@@ -25,10 +26,10 @@ test("one app cannot prevent another app using an idle SQL worker", { timeout: 1
   const slow =
     "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<100000000) SELECT max(n) FROM seq";
   const flood = Array.from({ length: 66 }, () => pool.run({ path: alpha, mode: "query", args: [slow] }));
-  const capped = await Promise.race(flood);
+  const { result: capped } = await Promise.race(flood);
   assert.equal(capped.status === "error" && capped.code, "sql_busy");
   const other = await pool.run({ path: join(dir, "beta.sqlite"), mode: "query", args: ["SELECT 1 AS n"] });
-  assert.deepEqual(other, { status: "done", value: [{ n: 1 }] });
+  assert.deepEqual(other.result, { status: "done", value: [{ n: 1 }] });
 });
 
 function fixture(t: TestContext) {
@@ -43,7 +44,7 @@ function fixture(t: TestContext) {
   const resource = store.createResource(org, workspace.id, "sqlite");
   store.createGrant(org, app.id, resource.id, "DB", ["query", "exec"]);
   const { process } = store.startProcess(org, app.id);
-  return { dir, path, store, org, app, process };
+  return { dir, path, store, org, workspace, app, process };
 }
 
 test("SQL bindings require exactly one value per positional placeholder", async (t) => {
@@ -139,7 +140,7 @@ test("closing the store records why it discarded a queued SQL write", async (t) 
   }
 });
 
-test("killing the kernel after SQL commits leaves an unmatched durable start", { timeout: 15_000 }, async (t) => {
+test("killing the kernel after SQL commits recovers the durable start once", { timeout: 15_000 }, async (t) => {
   const { path, store, org, app, process: guest } = fixture(t);
   assert.deepEqual(await store.dispatch(org, guest.id, "DB", "exec", [create]), { status: "done", value: null });
   await store.close();
@@ -157,7 +158,7 @@ test("killing the kernel after SQL commits leaves an unmatched durable start", {
       assert.equal(start.detail.includes('"method":"exec"'), true);
       reader.close();
       const result = await run.call(this, request);
-      assert.deepEqual(result, { status: "done", value: null });
+      assert.deepEqual(result.result, { status: "done", value: null });
       process.send(JSON.parse(start.detail).callId);
       return new Promise(() => {});
     };
@@ -186,6 +187,18 @@ test("killing the kernel after SQL commits leaves an unmatched durable start", {
       unfinished.map(({ kind }) => kind),
       ["capability.effect.start"],
     );
+    restarted.pruneAudit(org, Date.now() + 10 * 365 * 24 * 60 * 60 * 1000);
+    await restarted.recoverActions();
+    await restarted.recoverActions();
+    const recovered = restarted
+      .listAudit(org)
+      .filter(
+        ({ kind, detail }) => kind === "capability.call" && (detail as { callId?: string } | null)?.callId === callId,
+      );
+    assert.equal(recovered.length, 1);
+    assert.equal((recovered[0]?.detail as { status?: string } | undefined)?.status, "unknown");
+    assert.deepEqual(writeSet(recovered[0]?.detail)?.entries, [{ kind: "app" }]);
+    assert.deepEqual((recovered[0]?.detail as { actor: unknown } | undefined)?.actor, LOCAL_OWNER);
     const { process: newGuest } = restarted.startProcess(org, app.id);
     assert.deepEqual(await restarted.dispatch(org, newGuest.id, "DB", "query", [select]), {
       status: "done",
@@ -210,6 +223,12 @@ test("an exec during a read-only invocation is refused before the SQL worker, an
   }
   const events = () => store.listAudit(org).map((event) => event.kind);
   assert.ok(!events().includes("capability.effect.start"), "a refused exec never starts an effect");
+  assert.ok(
+    store
+      .listAudit(org)
+      .filter(({ kind }) => kind === "capability.call")
+      .every(({ detail }) => writeSet(detail) === undefined),
+  );
   assert.deepEqual(await store.dispatch(org, process.id, "DB", "query", ["SELECT name FROM sqlite_schema"], luz), {
     status: "done",
     value: [],
@@ -217,4 +236,144 @@ test("an exec during a read-only invocation is refused before the SQL worker, an
   // Control: the same statement from the owner, outside a view.
   assert.deepEqual(await store.dispatch(org, process.id, "DB", "exec", [create]), { status: "done", value: null });
   assert.ok(events().includes("capability.effect.start"));
+  assert.deepEqual(writeSet(store.listAudit(org).at(-1)?.detail)?.entries, [{ kind: "app" }]);
+});
+
+function writeSet(detail: unknown): ChangeSet | undefined {
+  return (detail as { writeSet?: ChangeSet } | undefined)?.writeSet;
+}
+
+test("SQLite changes match view reads, schema aliases, sequence and stats", async (t) => {
+  const { store, org, app, workspace, process } = fixture(t);
+  t.after(() => store.close());
+  const other = store.createResource(org, workspace.id, "sqlite");
+  store.createGrant(org, app.id, other.id, "OTHER", ["query"]);
+  const last = () => store.listAudit(org).findLast(({ kind }) => kind === "capability.call")?.detail;
+  const exec = async (sql: string) => {
+    assert.equal((await store.dispatch(org, process.id, "DB", "exec", [sql])).status, "done");
+    const writes = writeSet(last());
+    assert.ok(writes, "an accepted SQL exec records a write set");
+    return writes;
+  };
+  const query = async (sql: string, binding = "DB") => {
+    const reads = new ChangeSetBuilder(org, app.id);
+    assert.equal(
+      (await store.dispatch(org, process.id, binding, "query", [sql], LOCAL_OWNER, { reads })).status,
+      "done",
+    );
+    assert.equal(writeSet(last()), undefined);
+    return reads.seal();
+  };
+
+  assert.deepEqual((await exec("CREATE TABLE PrivateTable (id INTEGER PRIMARY KEY AUTOINCREMENT, n)")).entries, [
+    { kind: "app" },
+  ]);
+  await exec("CREATE VIEW V AS SELECT * FROM PrivateTable");
+  const table = await query("SELECT * FROM PRIVATETABLE");
+  assert.deepEqual(table, await query("SELECT * FROM privatetable", "OTHER"));
+  const view = await query("SELECT * FROM V");
+  const schema = await query("SELECT * FROM sqlite_schema");
+  assert.deepEqual(schema, await query("PRAGMA table_info(PrivateTable)"));
+  assert.ok(meets(schema, await query("SELECT * FROM pragma_table_info('PrivateTable')")));
+  const insert = await exec("INSERT INTO PrivateTable (n) VALUES (1)");
+  assert.ok(!JSON.stringify(last()).toLowerCase().includes("privatetable"));
+  assert.ok(meets(insert, table));
+  assert.ok(meets(insert, view));
+  assert.ok(meets(insert, await query("SELECT * FROM sqlite_sequence")));
+
+  await exec("ANALYZE");
+  const analyzeAgain = await exec("ANALYZE");
+  assert.ok(meets(analyzeAgain, await query("SELECT * FROM sqlite_stat1")));
+  const rename = await exec("ALTER TABLE PrivateTable RENAME TO NewName");
+  assert.deepEqual(rename.entries, [{ kind: "app" }]);
+  assert.ok(meets(rename, await query("SELECT * FROM NewName")));
+});
+
+test("SQLite records cascades, REPLACE and an UPDATE OR FAIL that commits before failing", async (t) => {
+  const { store, org, app, process } = fixture(t);
+  t.after(() => store.close());
+  const exec = async (sql: string, status = "done") => {
+    const result = await store.dispatch(org, process.id, "DB", "exec", [sql]);
+    assert.equal(result.status, status);
+    const detail = store.listAudit(org).findLast(({ kind }) => kind === "capability.call")?.detail;
+    const writes = writeSet(detail);
+    assert.ok(writes);
+    return writes;
+  };
+  const query = async (sql: string) => {
+    const reads = new ChangeSetBuilder(org, app.id);
+    const result = await store.dispatch(org, process.id, "DB", "query", [sql], LOCAL_OWNER, { reads });
+    return { result, reads: reads.seal() };
+  };
+
+  await exec("CREATE TABLE parent (id INTEGER PRIMARY KEY)");
+  await exec(
+    "CREATE TABLE child (id INTEGER PRIMARY KEY, parent REFERENCES parent ON UPDATE CASCADE ON DELETE CASCADE)",
+  );
+  await exec("CREATE TABLE grandchild (id INTEGER PRIMARY KEY, child REFERENCES child ON DELETE CASCADE)");
+  const seed = async () => {
+    await exec("INSERT INTO parent VALUES (1)");
+    await exec("INSERT INTO child VALUES (1, 1)");
+    await exec("INSERT INTO grandchild VALUES (1, 1)");
+  };
+  const parent = (await query("SELECT * FROM parent")).reads;
+  const child = (await query("SELECT * FROM child")).reads;
+  const grandchild = (await query("SELECT * FROM grandchild")).reads;
+  await seed();
+  const update = await exec("UPDATE parent SET id = 2");
+  assert.ok(meets(update, parent));
+  assert.ok(meets(update, child));
+  assert.ok(!meets(update, grandchild));
+  const deleted = await exec("DELETE FROM parent WHERE id = 2");
+  assert.ok([parent, child, grandchild].every((reads) => meets(deleted, reads)));
+  await seed();
+  const replaced = await exec("REPLACE INTO parent VALUES (1)");
+  assert.ok([parent, child, grandchild].every((reads) => meets(replaced, reads)));
+  await exec("INSERT INTO child VALUES (1, 1)");
+  await exec("INSERT INTO grandchild VALUES (1, 1)");
+  assert.deepEqual((await exec("DROP TABLE parent")).entries, [{ kind: "app" }]);
+  assert.deepEqual((await query("SELECT * FROM grandchild")).result, { status: "done", value: [] });
+
+  await exec("CREATE TABLE unique_rows (id INTEGER PRIMARY KEY, n UNIQUE)");
+  await exec("INSERT INTO unique_rows VALUES (1, 1), (2, 2)");
+  const partial = await exec("UPDATE OR FAIL unique_rows SET n = 3", "error");
+  const after = await query("SELECT n FROM unique_rows ORDER BY id");
+  assert.deepEqual(after.result, { status: "done", value: [{ n: 3 }, { n: 2 }] });
+  assert.ok(meets(partial, after.reads));
+});
+
+test("a timed out SQL worker records an unknown whole-App write", { timeout: 12_000 }, async (t) => {
+  const { store, org, process } = fixture(t);
+  t.after(() => store.close());
+  assert.equal((await store.dispatch(org, process.id, "DB", "exec", [create])).status, "done");
+  const timedOut = await store.dispatch(org, process.id, "DB", "exec", [
+    "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000000000) INSERT INTO notes SELECT sum(n) FROM seq",
+  ]);
+  assert.equal(timedOut.status === "error" && timedOut.code, "sql_timeout");
+  const detail = store.listAudit(org).findLast(({ kind }) => kind === "capability.call")?.detail;
+  assert.equal((detail as { status: string }).status, "unknown");
+  assert.deepEqual(writeSet(detail)?.entries, [{ kind: "app" }]);
+});
+
+test("SQLite write sets with over 1000 tables collapse to the App", async (t) => {
+  const { store, dir, org, app, process } = fixture(t);
+  t.after(() => store.close());
+  assert.equal(
+    (await store.dispatch(org, process.id, "DB", "exec", ["CREATE TABLE root (id INTEGER PRIMARY KEY)"])).status,
+    "done",
+  );
+  {
+    using db = new DatabaseSync(join(dir, "app-state", `${org}-${app.id}.sqlite`));
+    db.exec("BEGIN");
+    for (let i = 0; i < 1_000; i++) {
+      db.exec(`CREATE TABLE child_${i} (parent REFERENCES root ON DELETE CASCADE)`);
+    }
+    db.exec("INSERT INTO root VALUES (1); COMMIT");
+  }
+  assert.deepEqual(await store.dispatch(org, process.id, "DB", "exec", ["DELETE FROM root WHERE id = 1"]), {
+    status: "done",
+    value: null,
+  });
+  const event = store.listAudit(org).findLast(({ kind }) => kind === "capability.call");
+  assert.deepEqual(writeSet(event?.detail)?.entries, [{ kind: "app" }]);
 });

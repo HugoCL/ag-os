@@ -14,6 +14,7 @@ import type {
   RuntimeDriver,
 } from "@ag-os/protocol";
 import { GuestError, GuestMethodNotFound, InvokeTimeout, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { type ChangeSet, ChangeSetBuilder } from "./change-sets.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter, GateBusy, type GateRelease } from "./limits.ts";
 import {
@@ -39,6 +40,8 @@ export type InvocationContext = {
   readOnly?: boolean | undefined;
   /** The decision of the route. The kernel asks it when a queued invocation starts, and `dispatch` before each write. */
   access?: (() => AccessDecision) | undefined;
+  /** Receives the sealed set after the accepted calls settle, including when the App method fails. */
+  onReadSet?: ((reads: ChangeSet) => void) | undefined;
 };
 
 export const BUSY_MESSAGE = "La app está ocupada. Intenta de nuevo en un momento.";
@@ -78,6 +81,8 @@ type Invocation = {
   access: (() => AccessDecision) | undefined;
   open: boolean;
   accepted: Set<Promise<unknown>>;
+  reads: ChangeSetBuilder;
+  onReadSet?: InvocationContext["onReadSet"];
   /** Set on `init`: whether a write of it needed an approval that nobody can give. */
   setup?: { blocked: boolean };
 };
@@ -113,6 +118,7 @@ export type RunOptions = {
   expireWhenIdle?: boolean;
   /** Run a view: no write goes through, the owner's included. */
   readOnly?: boolean;
+  onReadSet?: InvocationContext["onReadSet"];
 };
 
 const NO_INVOCATION = {
@@ -226,6 +232,7 @@ export class Kernel {
         const result = await this.#store.dispatch(org, process.id, binding, method, args, live.actor, {
           readOnly: live.readOnly,
           access: live.access,
+          reads: live.reads,
         });
         if (live.setup && result.status === "error" && result.code === "approval_required") live.setup.blocked = true;
         return result;
@@ -349,7 +356,12 @@ export class Kernel {
       let result: JsonValue;
       try {
         if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
-        result = await this.#guest(running, { actor, readOnly, access }, method, parsed.value);
+        result = await this.#guest(
+          running,
+          { actor, readOnly, access, onReadSet: context.onReadSet },
+          method,
+          parsed.value,
+        );
       } catch (error) {
         // A timeout is the driver's and ends the process whatever the person's access.
         throw error instanceof InvokeTimeoutError ? error : (lapsed ?? error);
@@ -385,7 +397,7 @@ export class Kernel {
   /** One invocation on a process that the caller already admitted. It does not take the gate. */
   async #guest(
     running: Running,
-    context: Pick<Invocation, "actor" | "readOnly" | "access" | "setup">,
+    context: Pick<Invocation, "actor" | "readOnly" | "access" | "setup" | "onReadSet">,
     method: string,
     args: JsonValue[],
   ): Promise<JsonValue> {
@@ -398,12 +410,17 @@ export class Kernel {
 
   async #call(
     running: Running,
-    context: Pick<Invocation, "actor" | "readOnly" | "access" | "setup">,
+    context: Pick<Invocation, "actor" | "readOnly" | "access" | "setup" | "onReadSet">,
     method: string,
     args: JsonValue[],
   ): Promise<JsonValue> {
     const invocation = randomUUID();
-    const live: Invocation = { ...context, open: true, accepted: new Set() };
+    const live: Invocation = {
+      ...context,
+      open: true,
+      accepted: new Set(),
+      reads: new ChangeSetBuilder(scopeOf(running.scope).org, running.info.appId),
+    };
     running.invocations.set(invocation, live);
     try {
       const result = parseJsonValue(
@@ -420,6 +437,8 @@ export class Kernel {
       live.open = false;
       await Promise.allSettled([...live.accepted]);
       running.invocations.delete(invocation);
+      const reads = live.reads.seal();
+      live.onReadSet?.(reads);
     }
   }
 
@@ -471,6 +490,7 @@ export class Kernel {
       return await this.invoke(identity, id, method, args, {
         readOnly: options.readOnly === true,
         access: options.access,
+        onReadSet: options.onReadSet,
       });
     } catch (error) {
       // A start that failed, or a process that ended, is forgotten so that the next call starts another.
