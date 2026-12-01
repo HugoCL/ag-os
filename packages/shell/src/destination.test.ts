@@ -128,7 +128,16 @@ function fakeHistory(url: string) {
     get state() {
       return entries[at]?.state;
     },
+    get length() {
+      return entries.length;
+    },
     url: () => entries[at]?.url ?? "",
+    /** A full page load, such as a plain link: a new entry with no state, in a new document. */
+    load(next: string) {
+      entries.splice(at + 1);
+      entries.push({ state: null, url: next });
+      at += 1;
+    },
     pushState(state: unknown, _unused: string, next: string) {
       entries.splice(at + 1);
       entries.push({ state, url: next });
@@ -143,6 +152,51 @@ function fakeHistory(url: string) {
     },
   };
 }
+
+test("after a full page load, Forward then Cancelar returns to the entry it left", () => {
+  const history = fakeHistory("/shell");
+  leaveGuard(history, () => false, history.url).push("/shell/flows/old");
+  // An app's name is a plain link, so the Shell starts again at the end of the history.
+  history.load("/shell/apps/a");
+  let answer = true;
+  const guard = leaveGuard(history, () => answer, history.url);
+  guard.push("/shell/flows/new");
+  history.go(-2);
+  assert.equal(guard.popped(history.pops.shift()), true);
+  assert.equal(history.url(), "/shell/flows/old");
+  guard.mark(true);
+  answer = false;
+
+  history.go(1);
+  while (history.pops.length) assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), "/shell/flows/old", "Cancelar lands on the flow the canvas shows");
+  assert.equal(history.entries.length, 4, "the forward entries stay");
+  // Control: one step Back, then Cancelar, comes back too.
+  history.go(-1);
+  while (history.pops.length) assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), "/shell/flows/old");
+});
+
+test("staying after a step to an entry the Shell did not number never lands elsewhere", () => {
+  const history = fakeHistory("/shell");
+  let shown = "/shell";
+  const guard = leaveGuard(
+    history,
+    () => false,
+    () => shown,
+  );
+  // Only a fragment typed in the address bar adds an unnumbered entry to the Shell's document.
+  history.pushState(null, "", "/shell#x");
+  guard.popped(null);
+  shown = "/shell/flows/f1";
+  guard.push(shown);
+  guard.mark(true);
+  for (const delta of [-2, -1]) {
+    history.go(delta);
+    while (history.pops.length) assert.equal(guard.popped(history.pops.shift()), false);
+    assert.equal(history.url(), shown, `${delta}, then Cancelar`);
+  }
+});
 
 test("Back or Forward then Cancelar on an unsaved flow returns to it and keeps the forward entries", () => {
   const history = fakeHistory("/shell/flows");
