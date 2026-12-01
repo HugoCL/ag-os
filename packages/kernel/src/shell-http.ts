@@ -3,10 +3,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply } from "@ag-os/agent";
-import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
+import { type AppId, type Identity, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
+import type { ChangeSet } from "./change-sets.ts";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
 import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
+import type { LiveBinding, LiveEvent, LiveRender } from "./live-hub.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
@@ -23,6 +25,32 @@ const maxRequestIdLength = 128;
 const maxActive = 16;
 const maxDuration = 60_000;
 const csp = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'";
+const liveKeepaliveMs = 25_000;
+/** A stream whose browser reads slower than this many bytes behind is closed. Its events are a few dozen bytes each. */
+const maxLiveBacklog = 65_536;
+const streamId = /^[A-Za-z0-9_-]{43}$/;
+const liveViewId = /^[0-9a-f-]{36}$/;
+
+/**
+ * One server-sent event of `GET /shell/api/live`. The name is the kind of event and the data is one JSON object.
+ *
+ *     event: stream    data: {"id":"<stream id>"}                    first event, on each connection
+ *     event: stale     data: {"live":"<live view id>"}               reload that view through its route
+ *     event: ended     data: {"live":"<live view id>","reason":"..."}  the view is gone: show the loss of access
+ *
+ * A push carries no App data and no sequence. The reason is one of `LiveEndReason`, and the browser shows the same
+ * text for every one of them. A line that starts with a colon is a keepalive. After an `ended` for a session that
+ * ended, the server closes the stream.
+ */
+function liveFrame(event: LiveEvent | { type: "stream"; id: string }): string {
+  const data =
+    event.type === "stream"
+      ? { id: event.id }
+      : event.type === "stale"
+        ? { live: event.live }
+        : { live: event.live, reason: event.reason };
+  return `event: ${event.type}\ndata: ${JSON.stringify(data)}\n\n`;
+}
 
 async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown> | 400 | 413 | 415> {
   if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") return 415;
@@ -151,7 +179,7 @@ export function createShell(
   origin: string,
   store: Pick<
     Store,
-    "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints" | "agentProfiles" | "isAgentProfileOff"
+    "chats" | "appDrafts" | "appAccess" | "chatShares" | "blueprints" | "agentProfiles" | "isAgentProfileOff" | "live"
   >,
   run: ReturnType<typeof appRunner>,
   reply: ReturnType<typeof createReply> | undefined,
@@ -160,8 +188,21 @@ export function createShell(
   appDraftEnabled = false,
   assets = builtShell,
 ) {
-  const { chats, appDrafts, appAccess, chatShares, blueprints } = store;
+  const { chats, appDrafts, appAccess, chatShares, blueprints, live } = store;
   const active = new Map<string, { session: string; controller: AbortController }>();
+  const bindingOf = (session: string): LiveBinding => ({ session: sha256(session), surface: "shell", origin });
+
+  /** The decision for one person and one App: the session, the owner, and an App that no origin serves. */
+  const appDecision =
+    (oidc: Awaited<ReturnType<typeof createOidc>>, user: Identity, session: string, appId: AppId) =>
+    (): AccessDecision => {
+      if (!oidc.sessionActive(session)) return { status: "denied", code: "session", message: SESSION_ENDED };
+      if (!appDrafts.app(user, appId)) return { status: "denied", code: "unavailable", message: APP_UNAVAILABLE };
+      if (appAccess.published(user.orgId, appId)) {
+        return { status: "denied", code: "published", message: "La app está publicada." };
+      }
+      return { status: "allowed", level: "owner" };
+    };
 
   async function serveStatic(response: ServerResponse, fileName: string, contentType: string) {
     const file = await readFile(new URL(fileName, assets)).catch(() => undefined);
@@ -176,9 +217,11 @@ export function createShell(
       for (const entry of active.values()) {
         if (entry.session === session) entry.controller.abort("cancelled");
       }
+      live.end({ session: sha256(session) }, "signed_out");
     },
     close() {
       for (const entry of active.values()) entry.controller.abort("interrupted");
+      live.close();
     },
     async handle(request: IncomingMessage, response: ServerResponse, oidc: Awaited<ReturnType<typeof createOidc>>) {
       const rawUrl = request.url;
@@ -213,9 +256,51 @@ export function createShell(
         return response.writeHead(403).end();
       }
 
+      if (path === "/shell/api/live") {
+        if (request.method !== "GET") return response.writeHead(405).end();
+        // A browser sends no `Origin` on a same-origin GET, so a present one must be allowed. `Sec-Fetch-Site` too.
+        const site = request.headers["sec-fetch-site"];
+        if (
+          (request.headers.origin !== undefined && !oidc.originAllowed(request)) ||
+          (site !== undefined && site !== "same-origin")
+        ) {
+          return response.writeHead(403).end();
+        }
+      }
+
       const auth = authenticate(request, oidc);
       if (!auth) return response.writeHead(401).end();
       const { session, user } = auth;
+
+      if (path === "/shell/api/live") {
+        const opened = live.openStream(user, bindingOf(session), {
+          send(event) {
+            if (response.destroyed || response.writableEnded) throw new Error("La conexión ya no está abierta.");
+            response.write(liveFrame(event));
+            if (response.writableLength > maxLiveBacklog) {
+              response.destroy();
+              throw new Error("El navegador no lee los eventos.");
+            }
+          },
+          close: () => response.end(),
+          sessionActive: () => oidc.sessionActive(session),
+        });
+        if (opened === "limit") {
+          return sendJson(response, 429, { code: "live_limit", error: "Hay demasiadas conexiones abiertas." });
+        }
+        request.socket.setTimeout(0);
+        response.on("error", () => {});
+        response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "X-Accel-Buffering": "no" });
+        response.write(liveFrame({ type: "stream", id: opened.id }));
+        const keepalive = setInterval(() => {
+          if (!response.destroyed && !response.writableEnded) response.write(": keepalive\n\n");
+        }, liveKeepaliveMs).unref();
+        response.once("close", () => {
+          clearInterval(keepalive);
+          live.closeStream(opened.id);
+        });
+        return;
+      }
 
       const shareMatch = path.match(/^\/shell\/api\/chats\/([A-Za-z0-9-]+)\/share$/);
       if (shareMatch?.[1]) {
@@ -412,6 +497,40 @@ export function createShell(
         }
       }
 
+      // Opens a live view of an App on a stream: POST with { "stream": "<stream id>" } answers 200 { "live": "<id>" }.
+      // 404 for a stream that this session did not open, 429 over a limit, and the codes of the view route otherwise.
+      // DELETE of /live/<id> closes it, as the browser does when it leaves the App: 204, or 404 for one it did not open.
+      const liveMatch = path.match(/^\/shell\/api\/apps\/([A-Za-z0-9-]+)\/live(?:\/([0-9a-f-]{36}))?$/);
+      if (liveMatch?.[1]) {
+        const [, id, closing] = liveMatch;
+        if (request.method !== (closing ? "DELETE" : "POST")) return response.writeHead(405).end();
+        if (closing) {
+          return live.closeView(closing, bindingOf(session))
+            ? response.writeHead(204).end()
+            : response.writeHead(404).end();
+        }
+        const body = await readJsonObject(request);
+        if (typeof body === "number") return response.writeHead(body).end();
+        if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+        if (Object.keys(body).length !== 1 || typeof body.stream !== "string" || !streamId.test(body.stream)) {
+          return response.writeHead(400).end();
+        }
+        const app = appDrafts.app(user, id);
+        const decide = appDecision(oidc, user, session, (app?.id ?? id) as AppId);
+        const decision = decide();
+        if (decision.status === "denied") {
+          if (decision.code === "session") return response.writeHead(401).end();
+          if (decision.code === "published") return response.writeHead(403).end();
+          return sendJson(response, 404, { error: APP_UNAVAILABLE });
+        }
+        const opened = live.openView(body.stream, user, bindingOf(session), id as AppId, decide);
+        if (opened === "not_found") return sendJson(response, 404, { error: "Conexión no disponible." });
+        if (opened === "limit") {
+          return sendJson(response, 429, { code: "live_limit", error: "Hay demasiadas vistas abiertas." });
+        }
+        return sendJson(response, 200, { live: opened.id });
+      }
+
       const appMatch = path.match(/^\/shell\/api\/apps\/([A-Za-z0-9-]+)(?:\/(toggle|add))?$/);
       if (appMatch?.[1]) {
         const method = appMatch[2] ?? "view";
@@ -447,23 +566,32 @@ export function createShell(
             return response.writeHead(400).end();
           }
         }
-        const authorize = (): AccessDecision => {
-          if (!oidc.sessionActive(session)) return { status: "denied", code: "session", message: SESSION_ENDED };
-          if (!appDrafts.app(user, app.id)) return { status: "denied", code: "unavailable", message: APP_UNAVAILABLE };
-          if (appAccess.published(user.orgId, app.id)) {
-            return { status: "denied", code: "published", message: "La app está publicada." };
-          }
-          return { status: "allowed", level: "owner" };
-        };
+        const authorize = appDecision(oidc, user, session, app.id);
+        // `?live=<live view id>` names the live view that this load renders for. The hub takes the id only from the
+        // session and for the App that opened it, and the view then loads without refresh.
+        const liveId = method === "view" ? url.searchParams.get("live") : null;
+        const seen: { render?: LiveRender | undefined; reads?: ChangeSet | undefined } = {};
         try {
           // Rendering is read-only for every actor, the owner included. Writes go only through the POST routes.
           const result = await run(user, app.id, method, args, {
             expireWhenIdle: true,
             readOnly: method === "view",
             access: authorize,
+            ...(liveId !== null && liveViewId.test(liveId)
+              ? {
+                  onStart: () => {
+                    seen.render = live.beginRender(liveId, bindingOf(session), user.orgId, app.id);
+                  },
+                  onReadSet: (reads: ChangeSet) => {
+                    seen.reads = reads;
+                  },
+                }
+              : {}),
           });
           const final = authorize();
           if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
+          // The read set of a render that the route answers replaces the one of its live view. Nothing else does.
+          if (seen.render && seen.reads) seen.render.finish(seen.reads);
           return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
         } catch (caught) {
           // Ask the route again before any other answer, so the status never shows how a lapsed invocation ended.
@@ -479,6 +607,9 @@ export function createShell(
           }
           if (error instanceof RefusedError) return sendJson(response, 403, { code: error.code, error: error.message });
           return sendJson(response, 502, { error: "La app no pudo responder." });
+        } finally {
+          // A render that did not finish keeps the read set of its live view.
+          seen.render?.fail();
         }
       }
 
