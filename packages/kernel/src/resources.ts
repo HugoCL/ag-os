@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLTagStore } from "node:sqlite";
 import type { JsonValue, OrgId } from "@ag-os/protocol";
 import { GuestError } from "@ag-os/protocol";
 import type { SqlMode } from "./sqlite.ts";
@@ -12,6 +12,7 @@ export const KV_LIST_PAGE_BYTES = 256 * 1024;
 export type ResourceRef = { org: OrgId; id: string };
 
 type ControlMethod = {
+  kvChange: "key" | "resource";
   read?: true;
   write?: true;
   addsData?: boolean;
@@ -35,9 +36,21 @@ export type ResourceType = { perApp?: true; methods: Readonly<Record<string, Res
 const isKey = (value: JsonValue | undefined): value is string =>
   typeof value === "string" && value.length > 0 && value.isWellFormed() && Buffer.byteLength(value) <= KV_MAX_KEY_BYTES;
 
+const kvStatements = new WeakMap<DatabaseSync, SQLTagStore>();
+
+function kvSql(db: DatabaseSync): SQLTagStore {
+  let sql = kvStatements.get(db);
+  if (!sql) {
+    sql = db.createTagStore();
+    kvStatements.set(db, sql);
+  }
+  return sql;
+}
+
 export const kv = {
   methods: {
     get: {
+      kvChange: "key",
       read: true,
       args: (args) => args.length === 1 && isKey(args[0]),
       result: () => true,
@@ -49,6 +62,7 @@ export const kv = {
       },
     },
     put: {
+      kvChange: "key",
       write: true,
       addsData: true,
       args: (args) => args.length === 2 && isKey(args[0]) && args[1] !== undefined,
@@ -57,23 +71,22 @@ export const kv = {
         const text = JSON.stringify(value);
         if (Buffer.byteLength(text) > KV_MAX_VALUE_BYTES)
           throw new GuestError("limit_exceeded", "Valor demasiado grande.");
-        const exists = db
-          .prepare("SELECT 1 FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key = ?")
-          .get(resource.org, resource.id, key as string);
+        const sql = kvSql(db);
+        const exists = sql.get`SELECT 1 FROM kv_entry WHERE org_id = ${resource.org} AND resource_id = ${resource.id} AND key = ${key as string}`;
         if (!exists) {
-          const count = db
-            .prepare("SELECT count(*) AS count FROM kv_entry WHERE org_id = ? AND resource_id = ?")
-            .get(resource.org, resource.id)?.count as number;
+          const count =
+            sql.get`SELECT count(*) AS count FROM kv_entry WHERE org_id = ${resource.org} AND resource_id = ${resource.id}`
+              ?.count as number;
           if (count >= KV_MAX_KEYS) throw new GuestError("limit_exceeded", "Límite de claves alcanzado.");
         }
-        db.prepare(
-          `INSERT INTO kv_entry (org_id, resource_id, key, value) VALUES (?, ?, ?, ?)
-          ON CONFLICT (org_id, resource_id, key) DO UPDATE SET value = excluded.value`,
-        ).run(resource.org, resource.id, key as string, text);
+        sql.run`INSERT INTO kv_entry (org_id, resource_id, key, value)
+          VALUES (${resource.org}, ${resource.id}, ${key as string}, ${text})
+          ON CONFLICT (org_id, resource_id, key) DO UPDATE SET value = excluded.value`;
         return null;
       },
     },
     delete: {
+      kvChange: "key",
       write: true,
       discloses: true,
       args: (args) => args.length === 1 && isKey(args[0]),
@@ -88,6 +101,7 @@ export const kv = {
     },
     /** `list()` or `list(after)` returns `{ keys, next }`; pass `next` back for the following page until it is null. */
     list: {
+      kvChange: "resource",
       read: true,
       args: (args) => args.length === 0 || (args.length === 1 && isKey(args[0])),
       result: (value) =>

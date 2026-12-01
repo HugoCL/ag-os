@@ -6,6 +6,9 @@ const limits = {
   ...DEFAULT_LIMITS,
   workspaceProcesses: DEFAULT_HOST_LIMITS.workspaceProcesses,
   workspaceBundleBytes: DEFAULT_HOST_LIMITS.workspaceBundleBytes,
+  /** Invocations that wait for one App, and the ones of them that come from one user or one flow. */
+  appInvokeQueue: 32,
+  appInvokeQueuePerActor: 4,
 };
 type Limit = keyof typeof limits;
 
@@ -20,6 +23,8 @@ const envNames: Record<Limit, string> = {
   stderrBytes: "AGOS_MAX_PROCESS_STDERR_BYTES",
   workspaceProcesses: "AGOS_MAX_WORKSPACE_PROCESSES",
   workspaceBundleBytes: "AGOS_MAX_WORKSPACE_BUNDLE_BYTES",
+  appInvokeQueue: "AGOS_MAX_APP_INVOKE_QUEUE",
+  appInvokeQueuePerActor: "AGOS_MAX_APP_INVOKE_QUEUE_PER_ACTOR",
 };
 
 const minimum = (key: Limit) => {

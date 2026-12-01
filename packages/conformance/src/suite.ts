@@ -137,6 +137,35 @@ export async function runSuite(
     const probe = (name: string, params: JsonValue = {}) => invoke(a.id, "probe", [name, params]) as Promise<Probe>;
 
     check("ping", (await invoke(a.id, "ping")) === "pong");
+    {
+      const { app } = sandboxed.app("Configuración fallida", ["get"], {
+        entry: "app.js",
+        files: [
+          {
+            path: "app.js",
+            bytes: new TextEncoder().encode(`export default class {
+            init() { throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" }); }
+            ping() { return "pong"; }
+          }`),
+          },
+        ],
+      });
+      const process = await kernel.startApp(org, app.id);
+      try {
+        const failed = await invoke(process.id, "ping").then(
+          () => false,
+          (error: unknown) => error instanceof Error && error.message === "Método desconocido.",
+        );
+        check(
+          "init distinguishes a missing method from an App error",
+          failed &&
+            store.initPending(org, app.id, app.bundleId) &&
+            !store.initPending(org, alpha.app.id, alpha.app.bundleId),
+        );
+      } finally {
+        await kernel.stopProcess(org, process.id);
+      }
+    }
     const bindings = await invoke(a.id, "bindings");
     check("bindings-are-exactly-the-grants", JSON.stringify(bindings) === '["NOTES"]', JSON.stringify(bindings));
 

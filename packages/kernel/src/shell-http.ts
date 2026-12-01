@@ -6,12 +6,15 @@ import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply
 import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
+import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
 import { parseSourceSelection } from "./source-rows.ts";
-import type { Store } from "./store.ts";
+import type { AccessDecision, Store } from "./store.ts";
 
+const APP_UNAVAILABLE = "App no disponible.";
+const SESSION_ENDED = "La sesión ya no es válida.";
 const builtShell = new URL("../../shell/dist/", import.meta.url);
 const media = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2" };
 const maxBytes = 16_384;
@@ -414,14 +417,14 @@ export function createShell(
         const method = appMatch[2] ?? "view";
         if (request.method !== (method === "view" ? "GET" : "POST")) return response.writeHead(405).end();
         const app = appDrafts.app(user, appMatch[1]);
-        if (!app) return sendJson(response, 404, { error: "App no disponible." });
+        if (!app) return sendJson(response, 404, { error: APP_UNAVAILABLE });
         if (appAccess.published(user.orgId, app.id)) return response.writeHead(403).end();
         let args: (string | number | boolean)[] = [];
         if (method !== "view") {
           const body = await readJsonObject(request);
           if (typeof body === "number") return response.writeHead(body).end();
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-          if (!appDrafts.app(user, app.id)) return sendJson(response, 404, { error: "App no disponible." });
+          if (!appDrafts.app(user, app.id)) return sendJson(response, 404, { error: APP_UNAVAILABLE });
           if (
             method === "toggle" &&
             Object.keys(body).length === 2 &&
@@ -444,11 +447,37 @@ export function createShell(
             return response.writeHead(400).end();
           }
         }
+        const authorize = (): AccessDecision => {
+          if (!oidc.sessionActive(session)) return { status: "denied", code: "session", message: SESSION_ENDED };
+          if (!appDrafts.app(user, app.id)) return { status: "denied", code: "unavailable", message: APP_UNAVAILABLE };
+          if (appAccess.published(user.orgId, app.id)) {
+            return { status: "denied", code: "published", message: "La app está publicada." };
+          }
+          return { status: "allowed", level: "owner" };
+        };
         try {
-          const result = await run(user, app.id, method, args, true);
-          if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+          // Rendering is read-only for every actor, the owner included. Writes go only through the POST routes.
+          const result = await run(user, app.id, method, args, {
+            expireWhenIdle: true,
+            readOnly: method === "view",
+            access: authorize,
+          });
+          const final = authorize();
+          if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
           return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
-        } catch {
+        } catch (caught) {
+          // Ask the route again before any other answer, so the status never shows how a lapsed invocation ended.
+          const lapsed = caught instanceof AccessDeniedError ? undefined : authorize();
+          const error = lapsed?.status === "denied" ? new AccessDeniedError(lapsed.code, lapsed.message) : caught;
+          if (error instanceof AccessDeniedError) {
+            if (error.code === "session") return response.writeHead(401).end();
+            if (error.code === "published") return response.writeHead(403).end();
+            return sendJson(response, 404, { error: APP_UNAVAILABLE });
+          }
+          if (error instanceof AppBusyError) {
+            return sendJson(response, 503, { code: "busy", error: error.message });
+          }
+          if (error instanceof RefusedError) return sendJson(response, 403, { code: error.code, error: error.message });
           return sendJson(response, 502, { error: "La app no pudo responder." });
         }
       }

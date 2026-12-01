@@ -4,7 +4,9 @@ import type { AppId, JsonValue } from "@ag-os/protocol";
 import { sha256 } from "@ag-os/protocol";
 import type { AppAccess, AppGrant, LinkAttempt, Publication } from "./app-access.ts";
 import { appProviderConfig } from "./app-providers.ts";
+import { AccessDeniedError, AppBusyError, RefusedError, type RunOptions } from "./kernel.ts";
 import { ATTEMPT_TTL, finishOidc, oidcAttempts, oidcClient, readCookie, startOidc } from "./oidc.ts";
+import type { AccessDecision } from "./store.ts";
 
 const HANDOFF_TTL_MS = 60_000;
 const LOGIN_TTL = 300;
@@ -53,8 +55,11 @@ export function appGatewayConfig(env: NodeJS.ProcessEnv = process.env): AppGatew
 }
 
 /** The approved App operations. The trusted renderer calls only these; anything else is a 404 before the runtime. */
-const OPERATIONS: Record<string, { method: "GET" | "POST"; args: (body: unknown) => JsonValue[] | undefined }> = {
-  "/.agos/api/list": { method: "GET", args: () => [] },
+const OPERATIONS: Record<
+  string,
+  { method: "GET" | "POST"; readOnly?: true; args: (body: unknown) => JsonValue[] | undefined }
+> = {
+  "/.agos/api/list": { method: "GET", readOnly: true, args: () => [] },
   "/.agos/api/add": {
     method: "POST",
     args: (body) => {
@@ -81,6 +86,7 @@ const status = document.getElementById("status");
 const show = (notes) => list.replaceChildren(...notes.map((text) => Object.assign(document.createElement("li"), { textContent: text })));
 const call = async (path, init) => {
   const response = await fetch(path, { credentials: "same-origin", ...init });
+  if (response.status === 503) throw new Error((await response.json()).error);
   if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? "Acceso denegado." : "La app no respondió.");
   return response.json();
 };
@@ -112,6 +118,7 @@ const call = async (path, body) => {
   const response = await fetch("/.agos/api/" + path, body === undefined ? undefined : {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
   });
+  if (response.status === 503) throw new Error((await response.json()).error);
   if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? "Acceso denegado." : "La app no respondió.");
   const view = await response.json();
   document.querySelector("h1").textContent = view.title;
@@ -152,7 +159,7 @@ form.addEventListener("submit", async (event) => {
 });`;
 
 const CHECKLIST_OPERATIONS = {
-  "/.agos/api/view": { method: "GET", args: () => [] },
+  "/.agos/api/view": { method: "GET", readOnly: true, args: () => [] },
   "/.agos/api/add": {
     method: "POST",
     args: (body: unknown) => {
@@ -181,7 +188,7 @@ const page = (title: string, text: string, link = "") =>
   `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${title}</title>` +
   `<link rel="stylesheet" href="/.agos/renderer.css"></head><body><main><h1>${title}</h1><p>${text}</p>${link}</main></body></html>`;
 
-type Run = (grant: AppGrant, method: string, args: JsonValue[], expireWhenIdle: boolean) => Promise<JsonValue>;
+type Run = (grant: AppGrant, method: string, args: JsonValue[], options: RunOptions) => Promise<JsonValue>;
 
 /**
  * The App Gateway: the only way a browser reaches a published App. It resolves the exact origin, checks the App session
@@ -356,10 +363,37 @@ export function createAppGateway(options: {
     const current = writing ? access.authorize(origin, value) : grant;
     if (current === "invalid") return refuse(401, "session");
     if (current === "not_owner") return refuse(403, "not_owner");
+    const authorize = (): AccessDecision => {
+      const now = access.authorize(origin, value);
+      if (now === "invalid") return { status: "denied", code: "session", message: "La sesión ya no es válida." };
+      if (now === "not_owner") return { status: "denied", code: "not_owner", message: "No tienes acceso a esta app." };
+      return { status: "allowed", level: "owner" };
+    };
     let result: JsonValue;
     try {
-      result = await run(current, url.pathname.slice("/.agos/api/".length), args, checklist);
-    } catch {
+      // Rendering is read-only for every actor, the owner included. Writes go only through the POST operations.
+      result = await run(current, url.pathname.slice("/.agos/api/".length), args, {
+        expireWhenIdle: checklist,
+        readOnly: operation.readOnly === true,
+        access: authorize,
+      });
+      const final = authorize();
+      if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
+    } catch (caught) {
+      // Ask the route again before any other answer, so the status never shows how a lapsed invocation ended.
+      const lapsed = caught instanceof AccessDeniedError ? undefined : authorize();
+      const error = lapsed?.status === "denied" ? new AccessDeniedError(lapsed.code, lapsed.message) : caught;
+      if (error instanceof AccessDeniedError) return refuse(error.code === "not_owner" ? 403 : 401, error.code);
+      if (error instanceof AppBusyError) {
+        return response
+          .writeHead(503, { "content-type": "application/json" })
+          .end(JSON.stringify({ code: "busy", error: error.message }));
+      }
+      if (error instanceof RefusedError) {
+        return response
+          .writeHead(403, { "content-type": "application/json" })
+          .end(JSON.stringify({ code: error.code, error: error.message }));
+      }
       return response.writeHead(502).end();
     }
     return response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));

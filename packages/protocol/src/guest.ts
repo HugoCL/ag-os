@@ -9,12 +9,14 @@ export type CallResult =
   | { status: "pending"; actionId: ActionId }
   | { status: "error"; code: string; message: string };
 
+export type MethodNotFound = { status: "method_not_found" };
+
 export type Frame =
   | { type: "hello"; entry: string; bindings: string[] }
   | { type: "ready" }
   | { type: "invoke"; id: number; invocation: string; method: string; args: JsonValue[] }
   | { type: "call"; id: number; invocation: string; binding: string; method: string; args: JsonValue[] }
-  | { type: "result"; id: number; result: CallResult };
+  | { type: "result"; id: number; result: CallResult | MethodNotFound };
 
 export class ProtocolViolation extends Error {}
 
@@ -32,6 +34,17 @@ const isArgs = (value: unknown): value is JsonValue[] => Array.isArray(value);
 function hasExactly(value: Record<string, unknown>, keys: string[]): boolean {
   const own = Object.keys(value);
   return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+export function isMethodNotFound(value: unknown): value is MethodNotFound {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "status" in value &&
+    value.status === "method_not_found" &&
+    Object.hasOwn(value, "status") &&
+    Object.keys(value).length === 1
+  );
 }
 
 function callResult(value: unknown): CallResult | undefined {
@@ -88,7 +101,11 @@ export function frameFrom(value: unknown): Frame {
           isArgs(frame.args)
         );
       case "result":
-        return hasExactly(frame, ["type", "id", "result"]) && isId(frame.id) && callResult(frame.result) !== undefined;
+        return (
+          hasExactly(frame, ["type", "id", "result"]) &&
+          isId(frame.id) &&
+          (isMethodNotFound(frame.result) || callResult(frame.result) !== undefined)
+        );
     }
     return false;
   })();

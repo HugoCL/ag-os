@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { type AgentProfile, agentProfiles, defaultAgentProfileId } from "@ag-os/agent";
 import type {
   Action,
@@ -38,6 +38,7 @@ import { AppAccess } from "./app-access.ts";
 import { AppDrafts, compileChecklist, type ProvisionChecklist } from "./app-drafts.ts";
 import { Audit } from "./audit.ts";
 import { Blueprints } from "./blueprints.ts";
+import { type ChangeEntry, ChangeHashes, type ChangeSet, ChangeSetBuilder } from "./change-sets.ts";
 import { ChatShares } from "./chat-shares.ts";
 import { type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
@@ -52,11 +53,12 @@ import {
   verifyRequirements,
 } from "./data-requirements.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
+import { AppGates, type GateWait } from "./limits.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
 import { RecipientGrants } from "./recipient-grants.ts";
 import { kv, type ResourceMethod, resourceType } from "./resources.ts";
-import { type SqlMode, SqlPool } from "./sqlite.ts";
+import { fenceSqlWrites, type SqlMode, type SqlOutcome, SqlPool } from "./sqlite.ts";
 
 /** The levels of ADR 0018. The App Gateway and the Shell use `user` and `reader` once a teammate can open an App. */
 export type PersonLevel = "owner" | "user" | "reader";
@@ -77,6 +79,26 @@ export const LOCAL_OWNER: InvocationActor = Object.freeze({
 /** The actor of an invocation that a person starts today. Only the owner of a workspace starts a process. */
 export function actorOf(scope: Scope): InvocationActor {
   return typeof scope === "string" ? LOCAL_OWNER : { kind: "person", userId: scope.id, level: "owner" };
+}
+
+/** What the decision of a route says about a person now. A denial carries the code and text that the route answers with. */
+export type AccessDecision =
+  | { status: "allowed"; level: PersonLevel }
+  | { status: "denied"; code: string; message: string };
+
+/**
+ * What an invocation tells `dispatch` besides its actor. `readOnly` is true for a view, whoever asks. `access` is the
+ * decision of the route, asked again before each write call of a person, so access that lapsed mid-invocation stops it.
+ */
+export type CallContext = {
+  readOnly?: boolean;
+  access?: (() => AccessDecision) | undefined;
+  reads?: ChangeSetBuilder;
+};
+
+/** An invocation is read-only when its actor is a reader, or when the route asks for a read-only one. */
+export function isReadOnly(actor: InvocationActor, readOnly = false): boolean {
+  return readOnly || (actor.kind === "person" && actor.level === "reader");
 }
 
 function actorId(actor: InvocationActor): NonNullable<AuditEvent["actorId"]> {
@@ -115,12 +137,8 @@ function scopedAction({ appId, ownerId, ...row }: Record<string, unknown>) {
   return { action: actionFrom(row), appId: appId as string, ownerId: ownerId as string | null };
 }
 
-function isUnknownOutcome(code: string, callId?: string): boolean {
-  return callId !== undefined && (code === "sql_timeout" || code === "sql_worker");
-}
-
 /** The refusals that a guest can see. Each one is a code and a short message. */
-const REFUSALS = {
+export const REFUSALS = {
   unknown_process: "Proceso desconocido.",
   process_stopped: "El proceso está detenido.",
   no_grant: "No hay una grant para ese binding.",
@@ -131,6 +149,8 @@ const REFUSALS = {
   invalid_arguments: "Argumentos no válidos.",
   action_limit: "La grant alcanzó el límite de acciones pendientes.",
   disk_full: "Espacio libre insuficiente en el volumen de datos.",
+  read_only_caller: "La invocación es de solo lectura.",
+  approval_required: "La configuración de la app necesita una grant sin aprobación manual.",
   internal: "Error interno del kernel.",
 } as const;
 
@@ -168,15 +188,26 @@ function diskFreeAt(path: string): () => number {
   };
 }
 
+/** The key of the writer gate of an App. The gate belongs to the App and not to a process. */
+export const gateKey = (org: OrgId, app: AppId) => `${org}:${app}`;
+
 export class Store {
   #db: DatabaseSync;
   #limits: HostLimits;
   #freeDiskFraction: () => number;
   #sql = new SqlPool();
+  #pendingSqlOutcomes = new Map<string, (() => unknown)[]>();
   #appState: string;
   #policy: Policy;
   #audit: Audit;
+  #changeHashes: ChangeHashes;
+  #callProcess: StatementSync;
+  #callGrant: StatementSync;
+  #advanceApp: StatementSync;
+  #advanceResource: StatementSync;
   #agentProfiles: readonly AgentProfile[];
+  /** Admits the invocations of each App, and the application of its approved actions. */
+  readonly gates = new AppGates();
   readonly identity: IdentityStore;
   readonly chats: ChatStore;
   readonly chatShares: ChatShares;
@@ -237,6 +268,21 @@ export class Store {
     try {
       this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
       migrate(this.#db);
+      const secret = this.#db.prepare("SELECT secret FROM change_hash_key WHERE id = 1").get()?.secret;
+      if (!(secret instanceof Uint8Array)) throw new Error("Falta la clave del registro de cambios.");
+      this.#changeHashes = new ChangeHashes(secret);
+      this.#callProcess = this.#db.prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?");
+      this.#callGrant = this.#db.prepare(
+        `SELECT g.id AS grant_id, g.approval, g.methods, r.id AS resource_id, r.type FROM capability_grant g
+        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
+        WHERE g.org_id = ? AND g.app_id = ? AND g.binding = ? AND g.revoked_at IS NULL`,
+      );
+      this.#advanceApp = this.#db.prepare(
+        "UPDATE app SET change_sequence = change_sequence + 1 WHERE org_id = ? AND id = ?",
+      );
+      this.#advanceResource = this.#db.prepare(
+        "UPDATE resource SET change_sequence = change_sequence + 1 WHERE org_id = ? AND id = ?",
+      );
     } catch (error) {
       this.#db.close();
       throw error;
@@ -560,7 +606,13 @@ export class Store {
         org,
         "grant.create",
         grant.id,
-        { appId: grant.appId, resourceId: grant.resourceId, binding, approval },
+        {
+          appId: grant.appId,
+          resourceId: grant.resourceId,
+          binding,
+          approval,
+          ...this.#lifecycleChange(org, grant.appId),
+        },
         actor ?? undefined,
       );
       return grant;
@@ -586,7 +638,13 @@ export class Store {
       this.#db
         .prepare("UPDATE capability_grant SET revoked_at = ? WHERE org_id = ? AND id = ?")
         .run(new Date().toISOString(), org, grantId as string);
-      this.#appendAudit(org, "grant.revoke", grantId as string, null, actor ?? undefined);
+      this.#appendAudit(
+        org,
+        "grant.revoke",
+        grantId as string,
+        this.#lifecycleChange(org, row.appId as AppId),
+        actor ?? undefined,
+      );
       const proposed = this.#db
         .prepare("SELECT id FROM action WHERE org_id = ? AND grant_id = ? AND state = 'proposed'")
         .all(org, grantId as string);
@@ -716,13 +774,81 @@ export class Store {
 
   async recoverActions(): Promise<void> {
     const approved = transaction(this.#db, () => {
+      this.#reconcileSqlEffects();
       const applying = this.#db.prepare("SELECT org_id, id FROM action WHERE state = 'applying'").all();
       for (const row of applying) {
         this.#moveAction(row.org_id as OrgId, row.id as ActionId, "unknown", "kernel", "recovery");
       }
       return this.#db.prepare(`SELECT a.org_id, ${ACTION_FIELDS} FROM action a WHERE a.state = 'approved'`).all();
     });
+    this.#pendingSqlOutcomes.clear();
     for (const { org_id, ...row } of approved) await this.#applyAction(org_id as OrgId, actionFrom(row));
+  }
+
+  #unresolvedSqlEffects(org: OrgId | null = null) {
+    return this.#db
+      .prepare(`WITH outcomes AS MATERIALIZED (
+      SELECT org_id, detail ->> '$.callId' AS call_id
+      FROM audit_event
+      WHERE kind = 'capability.call' AND detail ->> '$.callId' IS NOT NULL AND (? IS NULL OR org_id = ?)
+    )
+    SELECT e.org_id, e.detail ->> '$.callId' AS call_id, e.subject_id AS process_id, e.detail, e.at, p.app_id
+      FROM audit_event e JOIN process p ON p.org_id = e.org_id AND p.id = e.subject_id
+      LEFT JOIN outcomes o ON o.org_id = e.org_id AND o.call_id = e.detail ->> '$.callId'
+      WHERE e.kind = 'capability.effect.start' AND e.detail ->> '$.callId' IS NOT NULL
+        AND (? IS NULL OR e.org_id = ?) AND o.call_id IS NULL`)
+      .all(org, org, org, org);
+  }
+
+  #reconcileSqlEffects() {
+    const effects = this.#unresolvedSqlEffects();
+    // An old worker already holding this lock can finish before we publish its unknown write.
+    const paths = new Set(effects.map(({ org_id, app_id }) => this.#sqlPath(org_id as OrgId, app_id as AppId)));
+    for (const path of paths) fenceSqlWrites(path);
+    for (const effect of effects) {
+      const org = effect.org_id as OrgId;
+      const app = effect.app_id as AppId;
+      const detail = JSON.parse(effect.detail as string) as {
+        binding: string;
+        actor: InvocationActor;
+        actionId?: ActionId;
+      };
+      const actor = detail.actor ?? { kind: "lifecycle" };
+      this.#recordCall(
+        org,
+        effect.process_id as ProcessId,
+        detail.binding,
+        "exec",
+        {
+          status: "error",
+          code: "sql_worker",
+          message: "El worker de SQL se detuvo.",
+        },
+        {
+          actor,
+          actionId: detail.actionId,
+          callId: effect.call_id as string,
+          unknown: true,
+          writeSet: { orgId: org, appId: app, entries: [{ kind: "app" }] },
+        },
+      );
+    }
+  }
+
+  /** Reconcile completed SQL effects before admitting more work from the App. */
+  reconcileAppSqlEffects(org: OrgId, app: AppId): boolean {
+    const key = gateKey(org, app);
+    const pending = this.#pendingSqlOutcomes.get(key);
+    if (!pending) return true;
+    try {
+      transaction(this.#db, () => {
+        for (const record of pending) record();
+      });
+      this.#pendingSqlOutcomes.delete(key);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   #moveAction(
@@ -819,7 +945,17 @@ export class Store {
       this.#db
         .prepare("INSERT INTO process (org_id, id, app_id, state) VALUES (?, ?, ?, 'running')")
         .run(org, process.id, process.appId);
-      this.#appendAudit(org, "process.start", process.id, { appId: process.appId, bindings }, actor ?? undefined);
+      this.#appendAudit(
+        org,
+        "process.start",
+        process.id,
+        {
+          appId: process.appId,
+          bindings,
+          ...this.#lifecycleChange(org, process.appId),
+        },
+        actor ?? undefined,
+      );
       const { entry } = JSON.parse(manifest?.manifest as string) as { entry: string };
       return {
         process,
@@ -830,6 +966,17 @@ export class Store {
         limits: this.#policy.processLimits(org),
       };
     });
+  }
+
+  /** Whether `init` has still to run for this Bundle of the App. */
+  initPending(org: OrgId, appId: AppId, bundleId: BundleId): boolean {
+    const row = this.#db.prepare("SELECT init_bundle FROM app WHERE org_id = ? AND id = ?").get(org, appId);
+    return row?.init_bundle !== bundleId;
+  }
+
+  /** Records that `init` is done for this Bundle: it succeeded, or the App has none. */
+  recordInit(org: OrgId, appId: AppId, bundleId: BundleId): void {
+    this.#db.prepare("UPDATE app SET init_bundle = ? WHERE org_id = ? AND id = ?").run(bundleId, org, appId);
   }
 
   endProcess(scope: Scope, processId: ProcessId, reason: string): void {
@@ -877,6 +1024,7 @@ export class Store {
     method: string,
     args: unknown,
     actor: InvocationActor = LOCAL_OWNER,
+    context: CallContext = {},
   ): Promise<CallResult> {
     try {
       const call = this.#resolveCall(org, processId, binding, method, args);
@@ -884,6 +1032,20 @@ export class Store {
         return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call, { actor }));
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
+      if (!this.reconcileAppSqlEffects(org, appId)) return refuse("internal");
+      if (implementation.write) {
+        // Before the approval branch, so that a call of a read-only invocation never proposes an action.
+        const refused = this.#refuseWrite(actor, context);
+        if (refused) {
+          return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, refused, { actor }));
+        }
+      }
+      if (implementation.write && approval === "manual" && actor.kind === "lifecycle") {
+        // Nobody is there to approve the write of `init`, and a pending action would let `init` finish with no schema.
+        return transaction(this.#db, () =>
+          this.#recordCall(org, processId, binding, method, refuse("approval_required"), { actor }),
+        );
+      }
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {
           if (!parseJsonValue([{ args: parsed }]).ok) {
@@ -908,16 +1070,29 @@ export class Store {
       }
       const refs = { processId, grantId, resourceId };
       if ("sql" in implementation)
-        return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed, actor);
-      return transaction(this.#db, () =>
-        this.#recordCall(org, processId, binding, method, this.#runControl(implementation, org, resourceId, parsed), {
+        return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed, actor, context.reads);
+      return transaction(this.#db, () => {
+        const result = this.#runControl(implementation, org, resourceId, parsed);
+        const entry = this.#kvChange(org, resourceId, implementation, parsed, result);
+        if (entry && implementation.read) context.reads?.add(entry);
+        return this.#recordCall(org, processId, binding, method, result, {
           actor,
           read: implementation.read ? refs : undefined,
-        }),
-      );
+          writeSet: entry && implementation.write ? { orgId: org, appId, entries: [entry] } : undefined,
+        });
+      });
     } catch {
       return refuse("internal");
     }
+  }
+
+  /** The refusal of a write call, or nothing. A person's access is asked again, so that a lapse stops the next write. */
+  #refuseWrite(actor: InvocationActor, { readOnly, access }: CallContext): CallResult | undefined {
+    if (isReadOnly(actor, readOnly)) return refuse("read_only_caller");
+    if (actor.kind !== "person" || !access) return undefined;
+    const decision = access();
+    if (decision.status === "denied") return { status: "error", code: decision.code, message: decision.message };
+    return decision.level === "reader" ? refuse("read_only_caller") : undefined;
   }
 
   /** Audits a call that the kernel refused before `dispatch`. With no actor, the event names none. */
@@ -948,8 +1123,12 @@ export class Store {
       read,
       callId,
       actionId,
+      writeSet,
+      unknown,
     }: {
       actor: InvocationActor;
+      writeSet?: ChangeSet | undefined;
+      unknown?: boolean | undefined;
       read?: ReadRefs | undefined;
       callId?: string | undefined;
       actionId?: ActionId | undefined;
@@ -957,11 +1136,15 @@ export class Store {
   ) {
     const detail: Record<string, JsonValue> = { binding, method, status: result.status };
     if (callId) detail.callId = callId;
+    if (writeSet) {
+      detail.writeSet = this.#advanceChanges(writeSet);
+      if (actor.kind === "lifecycle") detail.lifecycle = true;
+    }
     if (result.status === "pending") detail.actionId = result.actionId;
     else if (actionId) detail.actionId = actionId;
     if (result.status === "error") {
       detail.code = result.code;
-      if (isUnknownOutcome(result.code, callId)) detail.status = "unknown";
+      if (unknown) detail.status = "unknown";
     }
     detail.actor = actor;
     const sequence = this.#appendAudit(org, "capability.call", process, detail, actorId(actor));
@@ -973,6 +1156,58 @@ export class Store {
     return result;
   }
 
+  #advanceChanges(writeSet: ChangeSet): JsonValue {
+    const { orgId, appId, entries } = writeSet;
+    this.#advanceApp.run(orgId, appId);
+    const resources = new Set<string>();
+    for (const entry of entries) {
+      if ("resourceId" in entry) resources.add(entry.resourceId);
+    }
+    for (const resource of resources) this.#advanceResource.run(orgId, resource);
+    return { orgId, appId, entries: [...entries] };
+  }
+
+  #lifecycleChange(org: OrgId, appId: AppId) {
+    return { lifecycle: true, writeSet: this.#advanceChanges({ orgId: org, appId, entries: [{ kind: "app" }] }) };
+  }
+
+  #kvChange(
+    org: OrgId,
+    resource: string,
+    method: Extract<ResourceMethod, { run: unknown }>,
+    args: JsonValue[],
+    result: CallResult,
+  ): ChangeEntry | undefined {
+    if (result.status !== "done") return;
+    if (method.kvChange === "resource") return { kind: "kv-resource", resourceId: resource };
+    return this.#changeHashes.kvKey(org, resource, args[0] as string);
+  }
+
+  #addSqlTables(changes: ChangeSetBuilder, org: OrgId, app: AppId, tables: string[] | null) {
+    if (tables === null) changes.add({ kind: "app" });
+    else for (const table of tables) changes.add(this.#changeHashes.table(org, app, table));
+  }
+
+  #sqlWriteSet(org: OrgId, app: AppId, { tables }: SqlOutcome): ChangeSet | undefined {
+    if (tables === undefined) return;
+    const changes = new ChangeSetBuilder(org, app);
+    this.#addSqlTables(changes, org, app, tables);
+    return changes.seal();
+  }
+
+  #startSqlEffect(
+    org: OrgId,
+    process: ProcessId,
+    binding: string,
+    actor: InvocationActor,
+    actionId?: ActionId,
+  ): string {
+    const callId = randomUUID();
+    const detail = { binding, method: "exec", callId, actor, ...(actionId && { actionId }) };
+    this.#appendAudit(org, "capability.effect.start", process, detail, actorId(actor));
+    return callId;
+  }
+
   async #dispatchSql(
     org: OrgId,
     refs: ReadRefs,
@@ -981,27 +1216,45 @@ export class Store {
     app: AppId,
     args: JsonValue[],
     actor: InvocationActor,
+    reads?: ChangeSetBuilder,
   ) {
-    const callId = mode === "exec" ? randomUUID() : undefined;
-    if (callId) {
-      this.#durable(() =>
-        this.#appendAudit(
-          org,
-          "capability.effect.start",
-          refs.processId,
-          { binding, method: mode, callId, actor },
-          actorId(actor),
-        ),
-      );
+    const callId =
+      mode === "exec" ? this.#durable(() => this.#startSqlEffect(org, refs.processId, binding, actor)) : undefined;
+    const outcome = await this.#runSql(org, app, mode, args);
+    if (mode === "query" && reads && outcome.tables !== undefined) {
+      this.#addSqlTables(reads, org, app, outcome.tables);
     }
-    const result = await this.#runSql(org, app, mode, args);
-    return transaction(this.#db, () =>
-      this.#recordCall(org, refs.processId, binding, mode, result, {
+    const record = (recorded: SqlOutcome) =>
+      this.#recordCall(org, refs.processId, binding, mode, recorded.result, {
         actor,
         read: mode === "query" ? refs : undefined,
+        writeSet: callId ? this.#sqlWriteSet(org, app, recorded) : undefined,
+        unknown: callId !== undefined && recorded.lost === true,
         callId,
-      }),
-    );
+      });
+    return callId ? this.#completeSqlEffect(org, app, outcome, record) : transaction(this.#db, () => record(outcome));
+  }
+
+  #completeSqlEffect<T>(org: OrgId, app: AppId, outcome: SqlOutcome, record: (outcome: SqlOutcome) => T): T {
+    try {
+      return transaction(this.#db, () => record(outcome));
+    } catch {
+      // Retry the control transaction. The worker has already finished.
+    }
+    try {
+      return transaction(this.#db, () => record(outcome));
+    } catch {
+      const recordUnknown = () => record({ result: refuse("internal"), tables: null, lost: true });
+      try {
+        return transaction(this.#db, recordUnknown);
+      } catch (error) {
+        const key = gateKey(org, app);
+        const pending = this.#pendingSqlOutcomes.get(key) ?? [];
+        pending.push(recordUnknown);
+        this.#pendingSqlOutcomes.set(key, pending);
+        throw error;
+      }
+    }
   }
 
   #durable<T>(write: () => T): T {
@@ -1013,11 +1266,38 @@ export class Store {
     }
   }
 
-  #runSql(org: OrgId, app: AppId, mode: SqlMode, args: JsonValue[]) {
-    return this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
+  #sqlPath(org: OrgId, app: AppId) {
+    return join(this.#appState, `${org}-${app}.sqlite`);
   }
 
+  #runSql(org: OrgId, app: AppId, mode: SqlMode, args: JsonValue[]) {
+    return this.#sql.run({ path: this.#sqlPath(org, app), mode, args });
+  }
+
+  /** What an invocation of an org may wait for: the org's bounds, and the time that an invoke may run. */
+  gateWait(org: OrgId, actor: string, startMs: number): () => GateWait {
+    return () => ({
+      actor,
+      queue: this.#policy.limit(org, "appInvokeQueue"),
+      perActor: this.#policy.limit(org, "appInvokeQueuePerActor"),
+      startMs,
+    });
+  }
+
+  /** Applies an approved action as a writer of its App, so it never runs beside an invocation. */
   async #applyAction(org: OrgId, action: Action): Promise<Action> {
+    const grant = this.#db
+      .prepare("SELECT app_id FROM capability_grant WHERE org_id = ? AND id = ?")
+      .get(org, action.grantId);
+    const release = grant ? await this.gates.acquire(gateKey(org, grant.app_id as AppId), "write") : undefined;
+    try {
+      return await this.#applyUnderGate(org, action);
+    } finally {
+      release?.();
+    }
+  }
+
+  async #applyUnderGate(org: OrgId, action: Action): Promise<Action> {
     const effect = this.#durable(() => {
       const row = this.#db
         .prepare(`SELECT g.app_id, g.resource_id, g.binding, g.methods, r.type, a.process_id, a.actor
@@ -1044,18 +1324,9 @@ export class Store {
       action.state = this.#moveAction(org, action.id, "applying", "kernel", "start");
       const process = row.process_id as ProcessId;
       const binding = row.binding as string;
-      const callId = "sql" in method ? randomUUID() : undefined;
       // The apply is the effect of the invocation that proposed it, not of the person who approved it.
       const actor = storedActor(row.actor);
-      if (callId) {
-        this.#appendAudit(
-          org,
-          "capability.effect.start",
-          process,
-          { binding, method: action.method, callId, actionId: action.id, actor },
-          actorId(actor),
-        );
-      }
+      const callId = "sql" in method ? this.#startSqlEffect(org, process, binding, actor, action.id) : undefined;
       return {
         method,
         process,
@@ -1068,19 +1339,39 @@ export class Store {
     });
     if (!effect) return action;
     const { method, process, binding, callId, actor, app, resource } = effect;
-    const recordOutcome = (result: CallResult) => {
-      this.#recordCall(org, process, binding, action.method, result, { actor, callId, actionId: action.id });
+    const recordOutcome = (result: CallResult, writeSet?: ChangeSet, unknown = false) => {
+      this.#recordCall(org, process, binding, action.method, result, {
+        actor,
+        callId,
+        actionId: action.id,
+        writeSet,
+        unknown,
+      });
       if (result.status !== "error") return this.#moveAction(org, action.id, "applied", "kernel", "done");
-      const state = isUnknownOutcome(result.code, callId) ? "unknown" : "failed";
-      return this.#moveAction(org, action.id, state, "kernel", result.code);
+      return this.#moveAction(org, action.id, unknown ? "unknown" : "failed", "kernel", result.code);
     };
     if ("sql" in method) {
-      const result = await this.#runSql(org, app, method.sql, action.args);
-      action.state = transaction(this.#db, () => recordOutcome(result));
+      const outcome = await this.#runSql(org, app, method.sql, action.args);
+      action.state = this.#completeSqlEffect(org, app, outcome, (recorded) =>
+        recordOutcome(recorded.result, this.#sqlWriteSet(org, app, recorded), recorded.lost),
+      );
     } else {
-      action.state = transaction(this.#db, () => recordOutcome(this.#runControl(method, org, resource, action.args)));
+      action.state = transaction(this.#db, () => {
+        const result = this.#runControl(method, org, resource, action.args);
+        const entry = this.#kvChange(org, resource, method, action.args, result);
+        return recordOutcome(result, entry ? { orgId: org, appId: app, entries: [entry] } : undefined);
+      });
     }
     return action;
+  }
+
+  /** Whether `method` of the binding is a write for the App of a process. Unknown bindings and methods are not. */
+  isWriteCall(org: OrgId, processId: ProcessId, binding: string, method: string): boolean {
+    const process = this.#callProcess.get(org, processId);
+    const grant = process && this.#callGrant.get(org, process.app_id as string, binding);
+    const type = grant ? resourceType(grant.type as string) : undefined;
+    if (!type || !Object.hasOwn(type.methods, method)) return false;
+    return type.methods[method]?.write === true;
   }
 
   #resolveCall(
@@ -1099,18 +1390,10 @@ export class Store {
         approval: Approval;
         args: JsonValue[];
       } {
-    const process = this.#db
-      .prepare("SELECT app_id, state FROM process WHERE org_id = ? AND id = ?")
-      .get(org, processId);
+    const process = this.#callProcess.get(org, processId);
     if (!process) return refuse("unknown_process");
     if (process.state !== "running") return refuse("process_stopped");
-    const grant = this.#db
-      .prepare(
-        `SELECT g.id AS grant_id, g.approval, g.methods, r.id AS resource_id, r.type FROM capability_grant g
-        JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id
-        WHERE g.org_id = ? AND g.app_id = ? AND g.binding = ? AND g.revoked_at IS NULL`,
-      )
-      .get(org, process.app_id as string, binding);
+    const grant = this.#callGrant.get(org, process.app_id as string, binding);
     if (!grant) {
       const revoked = this.#db
         .prepare("SELECT 1 FROM capability_grant WHERE org_id = ? AND app_id = ? AND binding = ?")
@@ -1182,7 +1465,11 @@ export class Store {
   pruneAudit(scope: Scope, now = Date.now()) {
     const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
-      const cutoff = new Date(now - this.#policy.retention(org) * 86_400_000).toISOString();
+      let cutoff = new Date(now - this.#policy.retention(org) * 86_400_000).toISOString();
+      for (const start of this.#unresolvedSqlEffects(org)) {
+        // The durable start still has to survive a restart while the SQL effect has no outcome.
+        if (typeof start.at === "string" && start.at < cutoff) cutoff = start.at;
+      }
       const result = this.#audit.prune(org, cutoff, actor ?? undefined);
       this.#db
         .prepare(`DELETE FROM observation WHERE org_id = ?

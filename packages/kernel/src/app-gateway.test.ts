@@ -9,8 +9,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import { GuestError, GuestMethodNotFound } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { appGatewayConfig } from "./app-gateway.ts";
@@ -24,7 +25,34 @@ type Api = StoreApi & ProcessApi & IdentityApi;
 const NOTES = "https://notes.apps.test";
 const OTHER = "https://other.apps.test";
 const OWNER = "owner@example.test";
-const runs = { spawned: 0, invoked: 0 };
+const runs: {
+  spawned: number;
+  invoked: number;
+  /** Makes `list` and `view` try a write first, and records how each attempt ended. */
+  tryWriteWhenReading: boolean;
+  /** Lets the refusal of that write propagate out of the App, as an App that does not catch it does. */
+  propagateRefusal: boolean;
+  attempts: string[];
+  /** Holds the selected method in flight until it is released. */
+  hold: Promise<void> | undefined;
+  holdMethod: string;
+  holding: number;
+  /** Makes the held method fail once it is released, as an App error. */
+  failAfterHold: boolean;
+  /** The binding that the fake App calls: `NOTES` for the notes App, `ITEMS` for a checklist. */
+  binding: string;
+} = {
+  spawned: 0,
+  invoked: 0,
+  tryWriteWhenReading: false,
+  propagateRefusal: false,
+  attempts: [],
+  hold: undefined,
+  holdMethod: "add",
+  holding: 0,
+  failAfterHold: false,
+  binding: "NOTES",
+};
 
 const driver: RuntimeDriver = {
   runtime: "container",
@@ -34,7 +62,7 @@ const driver: RuntimeDriver = {
     // Like the guest shim, the fake guest calls under the invocation that it is running.
     const current = new AsyncLocalStorage<string>();
     const kv = async (method: string, args: JsonValue[]) => {
-      const result = await calls.call(current.getStore() as string, "NOTES", method, args);
+      const result = await calls.call(current.getStore() as string, runs.binding, method, args);
       if (result.status !== "done") throw new Error("kv");
       return result.value;
     };
@@ -42,7 +70,20 @@ const driver: RuntimeDriver = {
       exited: promise,
       invoke: (invocation, method, args) =>
         current.run(invocation, async () => {
+          // An App without `init`, as the guest shim answers.
+          if (method === "init") throw new GuestMethodNotFound();
           runs.invoked++;
+          if (runs.tryWriteWhenReading && (method === "view" || method === "list")) {
+            const attempt = await calls.call(invocation, runs.binding, "put", ["probe", 1]);
+            runs.attempts.push(attempt.status === "error" ? attempt.code : attempt.status);
+            if (runs.propagateRefusal && attempt.status === "error")
+              throw new GuestError(attempt.code, attempt.message);
+          }
+          if (method === runs.holdMethod && runs.hold) {
+            runs.holding++;
+            await runs.hold;
+            if (runs.failAfterHold) throw new GuestError("app_error", "falló");
+          }
           if (method === "view") return { title: "Lista", items: [] };
           const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
           if (method === "list") return notes;
@@ -69,7 +110,12 @@ const cookieOf = (reply: Reply, name: string) =>
 
 async function setup(
   t: TestContext,
-  { alternate, checklist = false }: { alternate?: string; checklist?: boolean } = {},
+  {
+    alternate,
+    checklist = false,
+    shellApp = false,
+    env: more = {},
+  }: { alternate?: string; checklist?: boolean; shellApp?: boolean; env?: NodeJS.ProcessEnv } = {},
 ) {
   const issuer = await startIssuer();
   const dir = mkdtempSync(join(homedir(), ".agos-gateway-test-"));
@@ -86,6 +132,7 @@ async function setup(
     AGOS_ALLOWED_ORIGINS: control,
     AGOS_APP_GATEWAY_PORT: String(appPort),
     AGOS_APP_SESSION_TTL_SECONDS: "600",
+    ...more,
   };
   const start = (routes?: string, app?: string) =>
     startOrganization({
@@ -218,6 +265,7 @@ async function setup(
     ids.push(created.id);
   }
   await server.close();
+  let shellAppId: AppId | undefined;
   if (checklist) {
     const store = new Store(join(dir, "control.sqlite"));
     try {
@@ -240,6 +288,19 @@ async function setup(
       const confirmed = store.appDrafts.confirm(owner, draft.draftId);
       assert.ok(typeof confirmed === "object");
       ids.unshift(confirmed.appId);
+      if (shellApp) {
+        // A checklist that is not published, so that the Shell routes serve it.
+        const second = store.appDrafts.create(owner, chat.id, {
+          version: 1,
+          kind: "checklist",
+          title: "Mi lista",
+          items: ["Tarea"],
+        });
+        assert.ok(second);
+        const created = store.appDrafts.confirm(owner, second.draftId);
+        assert.ok(typeof created === "object");
+        shellAppId = created.appId;
+      }
     } finally {
       await store.close();
     }
@@ -255,6 +316,7 @@ async function setup(
     send,
     control,
     appId: ids[0],
+    shellAppId,
     workspace: place.id,
     db: join(dir, "control.sqlite"),
     advance: (ms: number) => {
@@ -527,4 +589,308 @@ test("the App Gateway opens an App for its owner and refuses everything else bef
       assert.ok(secret && !text.includes(secret));
     }
   });
+});
+
+test("the App Gateway runs list and view as read-only invocations for the owner, and its POST writes", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  runs.attempts = [];
+  runs.tryWriteWhenReading = true;
+  t.after(() => {
+    runs.tryWriteWhenReading = false;
+  });
+  assert.equal((await g.app(NOTES, "/.agos/api/list", owner.cookie)).status, 200);
+  assert.deepEqual(runs.attempts, ["read_only_caller"], "the owner's list could not write");
+  // Control: the same App writes in an owner POST operation.
+  const write = await g.app(NOTES, "/.agos/api/add", owner.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "hola" },
+  });
+  assert.equal(write.status, 200);
+  assert.deepEqual(JSON.parse(write.body), ["hola"]);
+  assert.deepEqual(runs.attempts, ["read_only_caller"], "the POST did not try a read-only write");
+});
+
+test("the App Gateway answers busy with its own text when the App has too many waiting", async (t) => {
+  const g = await setup(t, { env: { AGOS_MAX_APP_INVOKE_QUEUE: "1" } });
+  const owner = await g.open(NOTES, OWNER);
+  const release = Promise.withResolvers<void>();
+  runs.hold = release.promise;
+  runs.holding = 0;
+  t.after(() => {
+    runs.hold = undefined;
+    release.resolve();
+  });
+  const writing = g.app(NOTES, "/.agos/api/add", owner.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "lenta" },
+  });
+  while (runs.holding < 1) await setImmediate();
+  // The App has room for one waiting invocation. Of two reads, one waits and the other is busy.
+  const reads = [g.app(NOTES, "/.agos/api/list", owner.cookie), g.app(NOTES, "/.agos/api/list", owner.cookie)];
+  // Only the busy one answers while the writer holds the App.
+  const refused = await Promise.race(reads);
+  assert.equal(refused.status, 503);
+  assert.deepEqual(JSON.parse(refused.body), {
+    code: "busy",
+    error: "La app está ocupada. Intenta de nuevo en un momento.",
+  });
+  release.resolve();
+  assert.equal((await writing).status, 200);
+  const statuses = (await Promise.all(reads)).map((read) => read.status).sort();
+  assert.deepEqual(statuses, [200, 503], "the one that waited ran, and the process kept running");
+});
+
+test("the Shell runs its app view as a read-only invocation, and answers busy with its own text", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true, env: { AGOS_MAX_APP_INVOKE_QUEUE: "1" } });
+  runs.binding = "ITEMS";
+  t.after(() => {
+    runs.binding = "NOTES";
+    runs.tryWriteWhenReading = false;
+    runs.hold = undefined;
+  });
+  const cookie = await g.signIn(OWNER);
+  const path = `/shell/api/apps/${g.shellAppId}`;
+  const view = () => g.send(new URL(path, g.control), { cookie });
+  const post = (action: string, body: unknown) =>
+    g.send(
+      new URL(`${path}/${action}`, g.control),
+      { cookie, origin: g.control, "content-type": "application/json" },
+      "POST",
+      JSON.stringify(body),
+    );
+  runs.attempts = [];
+  runs.tryWriteWhenReading = true;
+  assert.equal((await view()).status, 200);
+  assert.deepEqual(runs.attempts, ["read_only_caller"], "the owner's view could not write");
+  runs.tryWriteWhenReading = false;
+  // Control: the owner's POST route writes on the same App.
+  assert.equal((await post("add", { text: "hola" })).status, 200);
+
+  const release = Promise.withResolvers<void>();
+  runs.hold = release.promise;
+  runs.holding = 0;
+  const writing = post("add", { text: "lenta" });
+  while (runs.holding < 1) await setImmediate();
+  const reads = [view(), view()];
+  const refused = await Promise.race(reads);
+  assert.equal(refused.status, 503);
+  assert.deepEqual(JSON.parse(refused.body), {
+    code: "busy",
+    error: "La app está ocupada. Intenta de nuevo en un momento.",
+  });
+  release.resolve();
+  assert.equal((await writing).status, 200);
+  assert.deepEqual((await Promise.all(reads)).map((read) => read.status).sort(), [200, 503]);
+});
+
+const READ_ONLY_REFUSAL = { code: "read_only_caller", error: "La invocación es de solo lectura." };
+
+test("a read_only_caller refusal that the App lets propagate reaches the App Gateway with its code and text", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  runs.tryWriteWhenReading = true;
+  runs.propagateRefusal = true;
+  t.after(() => {
+    runs.tryWriteWhenReading = false;
+    runs.propagateRefusal = false;
+  });
+  const refused = await g.app(NOTES, "/.agos/api/list", owner.cookie);
+  assert.equal(refused.status, 403);
+  assert.deepEqual(JSON.parse(refused.body), READ_ONLY_REFUSAL);
+  // Control: the same list answers when the App writes nothing.
+  runs.propagateRefusal = false;
+  runs.tryWriteWhenReading = false;
+  assert.equal((await g.app(NOTES, "/.agos/api/list", owner.cookie)).status, 200);
+});
+
+test("a read_only_caller refusal that the App lets propagate reaches the Shell with its code and text", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  runs.binding = "ITEMS";
+  runs.tryWriteWhenReading = true;
+  runs.propagateRefusal = true;
+  t.after(() => {
+    runs.binding = "NOTES";
+    runs.tryWriteWhenReading = false;
+    runs.propagateRefusal = false;
+  });
+  const cookie = await g.signIn(OWNER);
+  const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
+  const refused = await view();
+  assert.equal(refused.status, 403);
+  assert.deepEqual(JSON.parse(refused.body), READ_ONLY_REFUSAL);
+  runs.propagateRefusal = false;
+  runs.tryWriteWhenReading = false;
+  assert.equal((await view()).status, 200, "control: the same view answers when the App writes nothing");
+});
+
+/** Holds an App method in flight until the test releases it. */
+function holdInvocation(t: TestContext, method = "add") {
+  const release = Promise.withResolvers<void>();
+  runs.hold = release.promise;
+  runs.holdMethod = method;
+  runs.holding = 0;
+  t.after(() => {
+    runs.hold = undefined;
+    runs.holdMethod = "add";
+    runs.failAfterHold = false;
+    release.resolve();
+  });
+  return release.resolve;
+}
+
+test("the App Gateway withholds a read-only result after logout", async (t) => {
+  const g = await setup(t);
+  const first = await g.open(NOTES, OWNER);
+  const second = await g.open(NOTES, OWNER, first.control);
+  const added = await g.app(NOTES, "/.agos/api/add", first.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "nota privada" },
+  });
+  assert.equal(added.status, 200);
+  const list = (cookie: string) => g.app(NOTES, "/.agos/api/list", cookie);
+  const release = holdInvocation(t, "list");
+  const reading = list(first.cookie);
+  while (runs.holding < 1) await setImmediate();
+  const logout = await g.app(NOTES, "/.agos/logout", first.cookie, { method: "POST", origin: NOTES });
+  release();
+  assert.equal(logout.status, 200);
+  const refused = await reading;
+  const control = await list(second.cookie);
+  assert.equal(control.status, 200);
+  assert.deepEqual(JSON.parse(control.body), ["nota privada"]);
+  assert.equal(refused.status, 401);
+  assert.doesNotMatch(refused.body, /nota privada/);
+});
+
+test("the App Gateway answers the denial, not the App error, when access lapses before the App fails", async (t) => {
+  const g = await setup(t);
+  const first = await g.open(NOTES, OWNER);
+  const second = await g.open(NOTES, OWNER, first.control);
+  const list = (cookie: string) => g.app(NOTES, "/.agos/api/list", cookie);
+  const release = holdInvocation(t, "list");
+  runs.failAfterHold = true;
+  const reading = list(first.cookie);
+  while (runs.holding < 1) await setImmediate();
+  assert.equal((await g.app(NOTES, "/.agos/logout", first.cookie, { method: "POST", origin: NOTES })).status, 200);
+  release();
+  assert.equal((await reading).status, 401, "the denial of the route, not 502");
+  // Control: the same failure with a valid session is the App's 502.
+  const failing = list(second.cookie);
+  assert.equal((await failing).status, 502);
+});
+
+test("the Shell answers the denial, not the App error, when its App is published before the App fails", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  const cookie = await g.signIn(OWNER);
+  const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
+  assert.ok(g.shellAppId);
+  const release = holdInvocation(t, "view");
+  runs.failAfterHold = true;
+  const reading = view();
+  while (runs.holding < 1) await setImmediate();
+  const store = new Store(g.db);
+  try {
+    store.appAccess.publish(store.localOrg(), new Map([[NOTES, g.shellAppId]]));
+  } finally {
+    await store.close();
+    release();
+  }
+  const refused = await reading;
+  assert.equal(refused.status, 403, "the denial of the route, not 502");
+  assert.equal(refused.body, "");
+});
+
+test("the Shell withholds a view when its App is published during the invocation", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  const cookie = await g.signIn(OWNER);
+  const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
+  assert.deepEqual(JSON.parse((await view()).body), { title: "Lista", items: [] });
+  assert.ok(g.shellAppId);
+  const release = holdInvocation(t, "view");
+  const reading = view();
+  while (runs.holding < 1) await setImmediate();
+  const store = new Store(g.db);
+  try {
+    store.appAccess.publish(store.localOrg(), new Map([[NOTES, g.shellAppId]]));
+  } finally {
+    await store.close();
+    release();
+  }
+  const refused = await reading;
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body, "");
+});
+
+test("the App Gateway asks again for the session when a POST that waited in the gate starts", async (t) => {
+  const g = await setup(t);
+  const first = await g.open(NOTES, OWNER);
+  const second = await g.open(NOTES, OWNER, first.control);
+  const release = holdInvocation(t);
+  const post = (cookie: string, text: string) =>
+    g.app(NOTES, "/.agos/api/add", cookie, { method: "POST", origin: NOTES, body: { text } });
+  const writing = post(first.cookie, "lenta");
+  while (runs.holding < 1) await setImmediate();
+  const queued = post(second.cookie, "tarde");
+  await sleep(100);
+  // The session of the queued POST ends while it waits.
+  assert.equal((await g.app(NOTES, "/.agos/logout", second.cookie, { method: "POST", origin: NOTES })).status, 200);
+  release();
+  assert.equal((await queued).status, 401, "the denial of the route, not a write");
+  // Control: a valid session's POST writes.
+  assert.equal((await writing).status, 200);
+  assert.deepEqual(JSON.parse((await g.app(NOTES, "/.agos/api/list", first.cookie)).body), ["lenta"]);
+});
+
+test("the Shell asks again for the session when a POST that waited in the gate starts", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  runs.binding = "ITEMS";
+  t.after(() => {
+    runs.binding = "NOTES";
+  });
+  const first = await g.signIn(OWNER);
+  const second = await g.signIn(OWNER);
+  const path = `/shell/api/apps/${g.shellAppId}`;
+  const post = (cookie: string, text: string) =>
+    g.send(
+      new URL(`${path}/add`, g.control),
+      { cookie, origin: g.control, "content-type": "application/json" },
+      "POST",
+      JSON.stringify({ text }),
+    );
+  const release = holdInvocation(t);
+  const writing = post(first, "lenta");
+  while (runs.holding < 1) await setImmediate();
+  const queued = post(second, "tarde");
+  await sleep(100);
+  const out = await g.send(new URL("/auth/logout", g.control), { cookie: second, origin: g.control }, "POST");
+  assert.equal(out.status, 204);
+  release();
+  assert.equal((await queued).status, 401, "the denial of the route, not a write");
+  assert.equal((await writing).status, 200, "control: a valid session's POST writes");
+  // The next write sees the notes: the one of the lapsed session never landed.
+  assert.deepEqual(JSON.parse((await post(first, "fin")).body), ["lenta", "fin"]);
+});
+
+test("RPC asks again for the token when an invoke that waited in the gate starts", async (t) => {
+  const g = await setup(t);
+  const session = await g.open(NOTES, OWNER);
+  const api = (await g.rpc({ cookie: session.control, origin: g.control })) as unknown as Api;
+  const [kept, revoked] = [await api.createApiToken("kept", 600), await api.createApiToken("revoked", 600)];
+  const first = (await g.rpc({ authorization: `Bearer ${kept.token}` })) as unknown as Api;
+  const second = (await g.rpc({ authorization: `Bearer ${revoked.token}` })) as unknown as Api;
+  const { id } = await first.startApp(g.appId as AppId);
+  const release = holdInvocation(t);
+  const writing = Promise.resolve(first.invoke(id, "add", ["lenta"]));
+  while (runs.holding < 1) await setImmediate();
+  const queued = Promise.resolve(second.invoke(id, "add", ["tarde"]));
+  await sleep(100);
+  await api.revokeApiToken(revoked.id);
+  release();
+  await assert.rejects(queued, { message: "La sesión o el token ya no es válido." });
+  assert.deepEqual(await writing, ["lenta"], "control: a valid token's invoke writes");
+  assert.deepEqual(await first.invoke(id, "list", []), ["lenta"]);
 });

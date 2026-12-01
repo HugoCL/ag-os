@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { exit, stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
-import type { CallResult, Frame } from "../../protocol/src/guest.ts";
+import type { CallResult, Frame, MethodNotFound } from "../../protocol/src/guest.ts";
 import { encodeFrame, FrameReader } from "../../protocol/src/guest.ts";
 import type { JsonValue } from "../../protocol/src/json.ts";
 
@@ -66,16 +66,20 @@ function callable(target: GuestApp, method: string): ((...args: JsonValue[]) => 
 }
 
 /** Looks the method up and awaits its result inside the invocation, so a getter or a `then` that calls out is attributed. */
-async function run(target: GuestApp | undefined, method: string, args: JsonValue[]): Promise<JsonValue> {
+async function run(
+  target: GuestApp | undefined,
+  method: string,
+  args: JsonValue[],
+): Promise<CallResult | MethodNotFound> {
   const call = target && callable(target, method);
-  if (!target || !call) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
-  return ((await call.apply(target, args)) ?? null) as JsonValue;
+  if (!target || !call) return { status: "method_not_found" };
+  return { status: "done", value: ((await call.apply(target, args)) ?? null) as JsonValue };
 }
 
 async function invoke(id: number, invocation: Invocation, method: string, args: JsonValue[]) {
-  let result: CallResult;
+  let result: CallResult | MethodNotFound;
   try {
-    result = { status: "done", value: await invocations.run(invocation, () => run(app, method, args)) };
+    result = await invocations.run(invocation, () => run(app, method, args));
   } catch (error) {
     const code =
       typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "app_error";
@@ -98,7 +102,7 @@ async function receive(frame: Frame) {
     send({ type: "ready" });
   } else if (frame.type === "invoke" && app) {
     void invoke(frame.id, { id: frame.invocation, active: true }, frame.method, frame.args);
-  } else if (frame.type === "result" && pending.has(frame.id)) {
+  } else if (frame.type === "result" && frame.result.status !== "method_not_found" && pending.has(frame.id)) {
     const call = pending.get(frame.id) as Pending;
     pending.delete(frame.id);
     try {
