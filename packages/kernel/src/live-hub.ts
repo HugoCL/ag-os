@@ -236,12 +236,7 @@ export class LiveHub {
     ) {
       return "limit";
     }
-    let granted: ReadonlySet<string>;
-    try {
-      granted = new Set(this.#options.sequences(user.orgId, app).resources.keys());
-    } catch {
-      granted = new Set();
-    }
+    const granted = this.#granted(user.orgId, app) ?? new Set<string>();
     const id = randomUUID();
     this.#options.audit(user.orgId, "live_view.start", id, { appId: app }, user.id);
     if (replaced) this.#endView(replaced, "replaced", false);
@@ -322,9 +317,20 @@ export class LiveHub {
     };
   }
 
-  /** A write set committed. Each live view whose last render read something it changed starts its window. */
+  /**
+   * A write set committed. Each live view whose last render read something it changed starts its window. A write to the
+   * whole App may be a grant or a revoke, so the live views of that App take its grants again: the reload that it pushes
+   * may fail before its render starts.
+   */
   written(writeSet: ChangeSet): void {
+    const { orgId, appId } = writeSet;
+    const lifecycle = writeSet.entries.some(({ kind }) => kind === "app");
+    let granted: ReadonlySet<string> | undefined;
     for (const view of this.#views.values()) {
+      if (lifecycle && view.app === appId && view.stream.user.orgId === orgId) {
+        granted ??= this.#granted(orgId, appId);
+        if (granted) view.granted = granted;
+      }
       if (!reaches(writeSet, view)) continue;
       view.marked = true;
       if (view.rendering === 0) this.#schedule(view);
@@ -364,6 +370,15 @@ export class LiveHub {
     for (const stream of [...this.#streams.values()])
       this.#endStream(stream, "kernel_stopped", { notify: false, close: true });
     this.#stopTimers();
+  }
+
+  /** The resources that an App holds a grant to now, or nothing when the store cannot say. */
+  #granted(org: OrgId, app: AppId): ReadonlySet<string> | undefined {
+    try {
+      return new Set(this.#options.sequences(org, app).resources.keys());
+    } catch {
+      return undefined;
+    }
   }
 
   #unmark(view: View) {

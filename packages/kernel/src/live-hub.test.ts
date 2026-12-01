@@ -436,6 +436,50 @@ test("a live view that reads the whole App refreshes for a write of another App 
   assert.deepEqual(failed.stale(), [{ type: "stale", live }]);
 });
 
+test("a grant to a resource refreshes a whole-App live view for its writes, though the reload failed before it rendered", () => {
+  const { hub, tab, sequences } = setup();
+  const ana = tab();
+  const live = ana.open();
+  // The App gets a grant to `r2`, a write of the App. The reload it pushes fails before any render begins.
+  sequences.resources.set("r2", 0);
+  sequences.app++;
+  hub.written(writeOf({ kind: "app" }));
+  mock.timers.tick(100);
+  assert.equal(ana.stale().length, 1);
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r2", hash: "k1" }, "app-2" as AppId));
+  mock.timers.tick(100);
+  assert.equal(ana.stale().length, 2, "a write to the new grant refreshes the view");
+  // The control: a resource that the App holds no grant to still refreshes nothing.
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r9", hash: "k1" }, "app-2" as AppId));
+  mock.timers.tick(1_000);
+  assert.deepEqual(ana.stale(), [
+    { type: "stale", live },
+    { type: "stale", live },
+  ]);
+});
+
+test("a revoke stops a whole-App live view from refreshing for that resource, though the reload failed before it rendered", () => {
+  const { hub, tab, sequences } = setup();
+  sequences.resources.set("r2", 0);
+  const ana = tab();
+  const live = ana.open();
+  sequences.resources.delete("r1");
+  sequences.app++;
+  hub.written(writeOf({ kind: "app" }));
+  mock.timers.tick(100);
+  assert.equal(ana.stale().length, 1);
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r1", hash: "k1" }, "app-2" as AppId));
+  mock.timers.tick(1_000);
+  assert.equal(ana.stale().length, 1, "a write to the revoked resource refreshes nothing");
+  // The control: a resource that the App still holds a grant to refreshes the view.
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r2", hash: "k1" }, "app-2" as AppId));
+  mock.timers.tick(100);
+  assert.deepEqual(ana.stale(), [
+    { type: "stale", live },
+    { type: "stale", live },
+  ]);
+});
+
 test("a render that ended after a newer one does not replace its read set", () => {
   const { hub, tab } = setup();
   const ana = tab();
