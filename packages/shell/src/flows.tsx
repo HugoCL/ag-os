@@ -483,9 +483,9 @@ export function FlowEditor({
       ) : null}
       <Dialog
         open={asking}
-        onOpenChange={(open) => {
-          if (!open && busy !== "run") setAsking(false);
-        }}
+        // A close the browser forces mid-run still resets `asking`, so a rejection shows the dialog again.
+        onOpenChange={setAsking}
+        dismissible={busy !== "run"}
         title={`Ejecutar la versión ${target.version}`}
         description="Los pasos pueden leer esta entrada con «Entrada del flujo». Déjala vacía para no enviar nada."
         size="sm"
