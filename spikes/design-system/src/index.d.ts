@@ -345,8 +345,6 @@ export interface ArtifactProps {
   actions?: React.ReactNode;
   footer?: React.ReactNode;
   onClose?: () => void;
-  /** Makes the title a focus target, for a host that moves focus to the panel when it opens. */
-  titleId?: string;
   className?: string;
   children?: React.ReactNode;
 }
@@ -375,8 +373,7 @@ export type UiBlock =
 export interface UiSurfaceProps {
   /** A payload already validated against the catalog schema. */
   surface: { version: number; blocks: UiBlock[] } | null | undefined;
-  /** A running app's checklist state. Makes every checklist block live. */
-  checklist?: Pick<ChecklistBlockProps, "checked" | "onToggle" | "disabled">;
+  checklistItem?: (text: string, index: number) => React.ReactNode;
   onChoice?: (block: UiBlock, ids: string[]) => void;
   className?: string;
 }
@@ -391,8 +388,7 @@ export interface ChecklistBlockProps {
   /** Pass to make the rows checkboxes. Owned by the app's state, never by the model. */
   checked?: boolean[];
   onToggle?: (index: number, next: boolean) => void;
-  /** While a toggle saves: the boxes ignore input and keep focus. */
-  disabled?: boolean;
+  renderItem?: (text: string, index: number) => React.ReactNode;
   className?: string;
 }
 export declare function ChecklistBlock(props: ChecklistBlockProps): React.ReactElement;
