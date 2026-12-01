@@ -10,6 +10,9 @@
   grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
   gap: var(--space-4);
 }
+.composition {
+  container-type: inline-size;
+}
 .composition-column {
   align-content: start;
 }
@@ -31,6 +34,9 @@
   font-size: clamp(1.35rem, 2.2vw, 2rem);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+.composition-stat span {
+  white-space: nowrap;
 }
 .composition-stat small {
   color: var(--muted-foreground);
@@ -67,7 +73,7 @@
 .composition-table th {
   color: var(--muted-foreground);
 }
-@media (max-width: 760px) {
+@container (max-width: 600px) {
   .composition-columns {
     grid-template-columns: minmax(0, 1fr);
   }

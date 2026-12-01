@@ -123,10 +123,12 @@ export function Composition({
         <Card title={block.title}>
           {sales.length && block.metric === "revenue" ? (
             <div className="composition-stat">
-              {integers.format(revenue)} <small>USD</small>
+              <span>{integers.format(revenue)}</span> <small>USD</small>
             </div>
           ) : (
-            <strong className="composition-stat">{value}</strong>
+            <strong className="composition-stat">
+              <span>{value}</span>
+            </strong>
           )}
         </Card>
       );
