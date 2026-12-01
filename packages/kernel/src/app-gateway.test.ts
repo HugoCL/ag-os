@@ -18,7 +18,7 @@ import { appGatewayConfig } from "./app-gateway.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
-import { Store } from "./store.ts";
+import { Store, type StoreOptions } from "./store.ts";
 import { clientId, clientSecret, startIssuer } from "./test-issuer.ts";
 
 type Api = StoreApi & ProcessApi & IdentityApi;
@@ -41,6 +41,10 @@ const runs: {
   failAfterHold: boolean;
   /** The binding that the fake App calls: `NOTES` for the notes App, `ITEMS` for a checklist. */
   binding: string;
+  /** The key that `add` writes. Another key than `notes` is one that `list` does not read. */
+  writeKey: string;
+  /** Runs the App's Bundle with a `DB` binding, as the guest shim would, instead of the fake notes App. */
+  bundle: boolean;
 } = {
   spawned: 0,
   invoked: 0,
@@ -52,11 +56,13 @@ const runs: {
   holding: 0,
   failAfterHold: false,
   binding: "NOTES",
+  writeKey: "notes",
+  bundle: false,
 };
 
 const driver: RuntimeDriver = {
   runtime: "container",
-  async spawn(_spec, calls) {
+  async spawn(spec, calls) {
     runs.spawned++;
     const { promise, resolve } = Promise.withResolvers<"stopped">();
     // Like the guest shim, the fake guest calls under the invocation that it is running.
@@ -66,6 +72,29 @@ const driver: RuntimeDriver = {
       if (result.status !== "done") throw new Error("kv");
       return result.value;
     };
+    if (runs.bundle) {
+      const bytes = spec.bundle.files.get(spec.bundle.entry) as Uint8Array;
+      const { default: App } = await import(`data:text/javascript;base64,${Buffer.from(bytes).toString("base64")}`);
+      const sql = async (method: string, args: JsonValue[]) => {
+        const result = await calls.call(current.getStore() as string, "DB", method, args);
+        if (result.status !== "done") throw new GuestError(result.status === "error" ? result.code : "pending", "sql");
+        return result.value;
+      };
+      const app = new App({
+        DB: { query: (...args: JsonValue[]) => sql("query", args), exec: (...args: JsonValue[]) => sql("exec", args) },
+      });
+      return {
+        exited: promise,
+        invoke: (invocation, method, args) =>
+          current.run(invocation, async () => {
+            if (typeof app[method] !== "function") throw new GuestMethodNotFound();
+            runs.invoked++;
+            // Like the guest shim, an App method that returns nothing answers null.
+            return (await app[method](...args)) ?? null;
+          }),
+        stop: async () => resolve("stopped"),
+      };
+    }
     return {
       exited: promise,
       invoke: (invocation, method, args) =>
@@ -87,6 +116,10 @@ const driver: RuntimeDriver = {
           if (method === "view") return { title: "Lista", items: [] };
           const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
           if (method === "list") return notes;
+          if (runs.writeKey !== "notes") {
+            await kv("put", [runs.writeKey, args[0] as JsonValue]);
+            return notes;
+          }
           await kv("put", ["notes", [...notes, args[0] as JsonValue]]);
           return [...notes, args[0] as JsonValue];
         }),
@@ -108,14 +141,94 @@ type Reply = { status: number; headers: IncomingHttpHeaders; body: string };
 const cookieOf = (reply: Reply, name: string) =>
   (reply.headers["set-cookie"] ?? []).find((value) => value.startsWith(`${name}=`))?.split(";")[0] ?? "";
 
+type Frame = { event: string; data: Record<string, string>; raw: string };
+
+/** Reads one server-sent event stream as a browser tab would. `url` names the origin; the request goes to `port`. */
+function listenTo(url: URL, port: number, headers: Record<string, string>) {
+  const frames: Frame[] = [];
+  let closed = false;
+  let cursor = 0;
+  const until = async (check: () => boolean, ms: number) => {
+    for (const end = Date.now() + ms; Date.now() < end && !check(); ) await sleep(5);
+    return check();
+  };
+  return new Promise<{
+    status: number;
+    headers: IncomingHttpHeaders;
+    frames: Frame[];
+    next(event: string, ms?: number): Promise<Frame>;
+    since(event: string, ms: number): Promise<Frame[]>;
+    readonly closed: boolean;
+    waitClosed(ms?: number): Promise<boolean>;
+    close(): void;
+  }>((resolve, reject) => {
+    const call = httpRequest(
+      { host: "127.0.0.1", port, path: url.pathname, headers: { host: url.host, ...headers } },
+      (response) => {
+        let buffer = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => {
+          buffer += chunk;
+          for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
+            const raw = buffer.slice(0, end + 2);
+            buffer = buffer.slice(end + 2);
+            const event = /^event: (.*)$/m.exec(raw)?.[1];
+            const data = /^data: (.*)$/m.exec(raw)?.[1];
+            if (event && data) frames.push({ event, data: JSON.parse(data), raw });
+          }
+        });
+        response.on("close", () => {
+          closed = true;
+        });
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          frames,
+          async next(event, ms = 2_000) {
+            const find = () => frames.findIndex((frame, index) => index >= cursor && frame.event === event);
+            assert.ok(await until(() => find() >= 0, ms), `no ${event} event: ${JSON.stringify(frames.slice(cursor))}`);
+            const index = find();
+            cursor = index + 1;
+            return frames[index] as Frame;
+          },
+          async since(event, ms) {
+            cursor = frames.length;
+            await sleep(ms);
+            const arrived = frames.slice(cursor).filter((frame) => frame.event === event);
+            cursor = frames.length;
+            return arrived;
+          },
+          get closed() {
+            return closed;
+          },
+          waitClosed: (ms = 2_000) => until(() => closed, ms),
+          close: () => call.destroy(),
+        });
+      },
+    );
+    call.on("error", (error) => (closed ? undefined : reject(error)));
+    call.end();
+  });
+}
+
 async function setup(
   t: TestContext,
   {
     alternate,
     checklist = false,
     shellApp = false,
+    sqlite = false,
+    live,
     env: more = {},
-  }: { alternate?: string; checklist?: boolean; shellApp?: boolean; env?: NodeJS.ProcessEnv } = {},
+  }: {
+    alternate?: string;
+    checklist?: boolean;
+    shellApp?: boolean;
+    /** The first App keeps its state in `sqlite` and runs `gateway-sqlite-app.js`. */
+    sqlite?: boolean;
+    live?: StoreOptions["live"];
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ) {
   const issuer = await startIssuer();
   const dir = mkdtempSync(join(homedir(), ".agos-gateway-test-"));
@@ -156,7 +269,12 @@ async function setup(
               ])
             : undefined,
       }),
-      storeOptions: { bounds: policyBounds(env), clock: () => now, limits: checklist ? { workspaceProcesses: 1 } : {} },
+      storeOptions: {
+        bounds: policyBounds(env),
+        clock: () => now,
+        limits: checklist ? { workspaceProcesses: 1 } : {},
+        ...(live && { live }),
+      },
       drivers: { container: () => driver },
     });
   let server = await start();
@@ -259,6 +377,16 @@ async function setup(
   ]);
   const ids: AppId[] = [];
   for (const name of checklist ? ["Otra"] : ["Notas", "Otra"]) {
+    if (sqlite && name === "Notas") {
+      const kept = await owner.uploadBundle("main.js", [
+        { path: "main.js", bytes: readFileSync(new URL("./gateway-sqlite-app.js", import.meta.url)) },
+      ]);
+      const created = await owner.createApp(name, place.id, kept.id, "container");
+      const resource = await owner.createResource(place.id, "sqlite");
+      await owner.createGrant(created.id, resource.id, "DB", ["query", "exec"]);
+      ids.push(created.id);
+      continue;
+    }
     const created = await owner.createApp(name, place.id, bundle.id, "container");
     const resource = await owner.createResource(place.id, "kv");
     await owner.createGrant(created.id, resource.id, "NOTES", ["get", "put"]);
@@ -308,12 +436,27 @@ async function setup(
   await assert.rejects(start(`http://127.0.0.1:${appPort + 1}=${ids[0]}`), /host de control/);
   server = await start(`${NOTES}=${ids[0]},${OTHER}=${ids[1]}`, ids[0]);
   assert.ok(server.appAddress);
+  /** Reads one server-sent event stream as a browser tab would, on the App origin or the control origin. */
+  const listen = (url: URL, headers: Record<string, string> = {}) =>
+    listenTo(url, url.protocol === "https:" ? appPort : Number(url.port), headers);
+
   return {
     app,
     open,
     signIn,
     rpc,
     send,
+    listen,
+    /** Stops the kernel as the test asks, and leaves nothing for the cleanup to stop. */
+    async stop() {
+      const running = server;
+      server = { ...running, close: async () => {} };
+      await running.close();
+    },
+    /** Sets the kernel's clock to the wall clock, so that a deadline it sets falls when a timer of the hub fires. */
+    sync: () => {
+      now = Date.now();
+    },
     control,
     appId: ids[0],
     shellAppId,
@@ -893,4 +1036,278 @@ test("RPC asks again for the token when an invoke that waited in the gate starts
   await assert.rejects(queued, { message: "La sesión o el token ya no es válido." });
   assert.deepEqual(await writing, ["lenta"], "control: a valid token's invoke writes");
   assert.deepEqual(await first.invoke(id, "list", []), ["lenta"]);
+});
+
+type Gateway = Awaited<ReturnType<typeof setup>>;
+const NEVER = 3_600_000;
+
+/** Opens a live view of a published App as a tab on its origin does: its stream, then the view on it. */
+async function liveTab(g: Gateway, who: { cookie: string }, origin = NOTES) {
+  const stream = await g.listen(new URL("/.agos/live", origin), { cookie: who.cookie });
+  assert.equal(stream.status, 200);
+  const id = (await stream.next("stream")).data.id as string;
+  const opened = await openLive(g, who, id, origin);
+  assert.equal(opened.status, 200);
+  const { live } = JSON.parse(opened.body) as { live: string };
+  return { stream, id, live };
+}
+const openLive = (g: Gateway, who: { cookie: string }, stream: string, origin = NOTES) =>
+  g.app(origin, "/.agos/live", who.cookie, { method: "POST", origin, body: { stream } });
+const addNote = (g: Gateway, who: { cookie: string }, text: string) =>
+  g.app(NOTES, "/.agos/api/add", who.cookie, { method: "POST", origin: NOTES, body: { text } });
+
+test("a published App gets stale through the App Gateway for a write from the page and from agos, and nothing else", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  const tab = await liveTab(g, owner);
+  assert.equal(tab.stream.headers["content-type"], "text/event-stream; charset=utf-8");
+  assert.equal(tab.stream.headers["cache-control"], "private, no-store");
+  assert.deepEqual(Object.keys(tab.stream.frames[0]?.data ?? {}), ["id"]);
+  assert.match(tab.id, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(tab.live, /^[0-9a-f-]{36}$/);
+  assert.equal((await g.app(NOTES, `/.agos/api/list?live=${tab.live}`, owner.cookie)).status, 200);
+  assert.deepEqual(await tab.stream.since("stale", 200), [], "a render and nothing else leaves the view alone");
+
+  assert.equal((await addNote(g, owner, "hola")).status, 200);
+  const stale = await tab.stream.next("stale");
+  assert.equal(stale.raw, `event: stale\ndata: ${JSON.stringify({ live: tab.live })}\n\n`);
+
+  // `agos app invoke` writes through RPC with the owner's control session.
+  const api = (await g.rpc({ cookie: owner.control, origin: g.control })) as unknown as Api;
+  const { id } = await api.startApp(g.appId as AppId);
+  await tab.stream.since("stale", 200);
+  await api.invoke(id, "add", ["desde agos"]);
+  assert.equal((await tab.stream.next("stale")).data.live, tab.live);
+  tab.stream.close();
+});
+
+test("a stream id from another App session is answered with 404, and the App session that opened it opens a live view", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  const stream = await g.listen(new URL("/.agos/live", NOTES), { cookie: owner.cookie });
+  const id = (await stream.next("stream")).data.id as string;
+  const elsewhere = await g.open(NOTES, OWNER, owner.control);
+  const foreign = await openLive(g, elsewhere, id);
+  const unknown = await openLive(g, owner, "A".repeat(43));
+  assert.equal(foreign.status, 404);
+  assert.equal(unknown.status, 404);
+  assert.equal(foreign.body, unknown.body);
+  // The same person's session for another App, on that App's origin.
+  const other = await g.open(OTHER, OWNER, owner.control);
+  assert.equal((await openLive(g, other, id, OTHER)).status, 404);
+  // The control: the App session that opened the stream.
+  const opened = await openLive(g, owner, id);
+  assert.equal(opened.status, 200);
+  assert.match((JSON.parse(opened.body) as { live: string }).live, /^[0-9a-f-]{36}$/);
+  assert.equal((await openLive(g, owner, "short")).status, 400);
+  const evil = await g.app(NOTES, "/.agos/live", owner.cookie, {
+    method: "POST",
+    origin: "https://evil.apps.test",
+    body: { stream: id },
+  });
+  assert.equal(evil.status, 403);
+  stream.close();
+});
+
+test("a load that names the live view id of another App session loads without refresh and changes nothing", async (t) => {
+  const g = await setup(t);
+  runs.writeKey = "other";
+  t.after(() => {
+    runs.writeKey = "notes";
+  });
+  const owner = await g.open(NOTES, OWNER);
+  const tab = await liveTab(g, owner);
+  const elsewhere = await g.open(NOTES, OWNER, owner.control);
+  assert.equal((await g.app(NOTES, `/.agos/api/list?live=${tab.live}`, elsewhere.cookie)).status, 200);
+  // That load started the App's process, a write of the App itself. Its push is not what this test checks.
+  await tab.stream.since("stale", 200);
+  // The live view has not rendered, so it still reads the whole App: a key that no render read refreshes it.
+  assert.equal((await addNote(g, elsewhere, "otra")).status, 200);
+  assert.equal((await tab.stream.next("stale")).data.live, tab.live);
+  // The control: once a load of the session that opened it renders, a key that the render did not read does not.
+  assert.equal((await g.app(NOTES, `/.agos/api/list?live=${tab.live}`, owner.cookie)).status, 200);
+  await tab.stream.since("stale", 150);
+  assert.equal((await addNote(g, elsewhere, "otra")).status, 200);
+  assert.deepEqual(await tab.stream.since("stale", 300), []);
+  tab.stream.close();
+});
+
+test("the App stream refuses another Origin, a Sec-Fetch-Site that is not same-origin, and a Shell session", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  const url = new URL("/.agos/live", NOTES);
+  for (const headers of [
+    { origin: "https://evil.apps.test" },
+    { origin: OTHER },
+    { origin: g.control },
+    { "sec-fetch-site": "cross-site" },
+    { "sec-fetch-site": "same-site" },
+  ]) {
+    assert.equal((await g.listen(url, { cookie: owner.cookie, ...headers })).status, 403, JSON.stringify(headers));
+  }
+  // A Shell session, under the Shell's cookie name and under the App's.
+  assert.equal((await g.listen(url, { cookie: owner.control })).status, 401);
+  assert.equal((await g.listen(url, { cookie: `__Host-agos_app=${owner.control.split("=")[1]}` })).status, 401);
+  // The controls: no Origin, as a browser sends on a same-origin GET, and the App origin with `same-origin`.
+  const plain = await g.listen(url, { cookie: owner.cookie });
+  const allowed = await g.listen(url, { cookie: owner.cookie, origin: NOTES, "sec-fetch-site": "same-origin" });
+  assert.equal(plain.status, 200);
+  assert.equal(allowed.status, 200);
+  plain.close();
+  allowed.close();
+});
+
+test("the Shell stream refuses an App session, and a stream id never crosses between the Shell and the App Gateway", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  const owner = await g.open(NOTES, OWNER);
+  const shellUrl = new URL("/shell/api/live", g.control);
+  assert.equal((await g.listen(shellUrl, { cookie: `agos_session=${owner.cookie.split("=")[1]}` })).status, 401);
+  // The control: the Shell session.
+  const shell = await g.listen(shellUrl, { cookie: owner.control });
+  assert.equal(shell.status, 200);
+  const shellStream = (await shell.next("stream")).data.id as string;
+  const app = await g.listen(new URL("/.agos/live", NOTES), { cookie: owner.cookie });
+  const appStream = (await app.next("stream")).data.id as string;
+  const inShell = (stream: string) =>
+    g.send(
+      new URL(`/shell/api/apps/${g.shellAppId}/live`, g.control),
+      { cookie: owner.control, origin: g.control, "content-type": "application/json" },
+      "POST",
+      JSON.stringify({ stream }),
+    );
+  assert.equal((await openLive(g, owner, shellStream)).status, 404, "a Shell stream on the App origin");
+  assert.equal((await inShell(appStream)).status, 404, "an App stream in the Shell");
+  // The controls: each stream opens a live view where it was opened.
+  assert.equal((await openLive(g, owner, appStream)).status, 200);
+  assert.equal((await inShell(shellStream)).status, 200);
+  shell.close();
+  app.close();
+});
+
+test("a sign-out ends the live views of that App session at once and closes its stream, and another session keeps its own", async (t) => {
+  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: NEVER } });
+  const owner = await g.open(NOTES, OWNER);
+  const kept = await g.open(NOTES, OWNER, owner.control);
+  const one = await liveTab(g, owner);
+  const two = await liveTab(g, kept);
+  assert.equal((await g.app(NOTES, "/.agos/logout", owner.cookie, { method: "POST", origin: NOTES })).status, 200);
+  assert.deepEqual((await one.stream.next("ended")).data, { live: one.live, reason: "signed_out" });
+  assert.ok(await one.stream.waitClosed());
+  assert.deepEqual(await two.stream.since("ended", 150), []);
+  assert.equal(two.stream.closed, false);
+  two.stream.close();
+});
+
+test("an App session that reaches its deadline ends its live view at that moment, with no sweep", async (t) => {
+  const g = await setup(t, {
+    live: { sweepMs: NEVER, recheckMs: NEVER },
+    env: { AGOS_APP_SESSION_TTL_SECONDS: "1" },
+  });
+  g.sync();
+  const owner = await g.open(NOTES, OWNER);
+  const tab = await liveTab(g, owner);
+  g.advance(1_000);
+  assert.deepEqual((await tab.stream.next("ended", 3_000)).data, { live: tab.live, reason: "session_ended" });
+  assert.ok(await tab.stream.waitClosed());
+});
+
+test("a former owner gets no stale: the next push ends the live view instead, and the same owner still allowed gets one", async (t) => {
+  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: NEVER, windowMs: 400 } });
+  const owner = await g.open(NOTES, OWNER);
+  assert.ok(await g.signIn("heir@example.test"));
+  const tab = await liveTab(g, owner);
+  assert.equal((await g.app(NOTES, `/.agos/api/list?live=${tab.live}`, owner.cookie)).status, 200);
+  // The control: the owner, still allowed, gets stale.
+  assert.equal((await addNote(g, owner, "uno")).status, 200);
+  assert.equal((await tab.stream.next("stale")).data.live, tab.live);
+  assert.equal((await addNote(g, owner, "dos")).status, 200);
+  const db = new DatabaseSync(g.db);
+  db.prepare("UPDATE workspace SET owner_id = (SELECT id FROM user WHERE email = ?) WHERE id = ?").run(
+    "heir@example.test",
+    g.workspace,
+  );
+  db.close();
+  assert.deepEqual((await tab.stream.next("ended")).data, { live: tab.live, reason: "access_lost" });
+  assert.deepEqual(
+    tab.stream.frames.filter((frame) => frame.event === "stale"),
+    [tab.stream.frames.find((frame) => frame.event === "stale")],
+  );
+  tab.stream.close();
+});
+
+test("the recheck ends the live view of a former owner with no write, and leaves an owner's alone", async (t) => {
+  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: 100 } });
+  const owner = await g.open(NOTES, OWNER);
+  assert.ok(await g.signIn("heir@example.test"));
+  const tab = await liveTab(g, owner);
+  assert.deepEqual(await tab.stream.since("ended", 350), [], "the owner keeps the view through rechecks");
+  const db = new DatabaseSync(g.db);
+  db.prepare("UPDATE workspace SET owner_id = (SELECT id FROM user WHERE email = ?) WHERE id = ?").run(
+    "heir@example.test",
+    g.workspace,
+  );
+  db.close();
+  assert.deepEqual((await tab.stream.next("ended")).data, { live: tab.live, reason: "access_lost" });
+  tab.stream.close();
+});
+
+test("a tab closes its live view on the App origin, and another App session cannot", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  const elsewhere = await g.open(NOTES, OWNER, owner.control);
+  const tab = await liveTab(g, owner);
+  const close = (who: { cookie: string }) =>
+    g.app(NOTES, `/.agos/live/${tab.live}`, who.cookie, { method: "DELETE", origin: NOTES });
+  assert.equal((await close(elsewhere)).status, 404);
+  assert.equal((await close(owner)).status, 204);
+  assert.equal((await close(owner)).status, 404);
+  tab.stream.close();
+});
+
+test("the kernel closes the App Gateway's streams when it stops, with no ended event, and stops with no force", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  const tab = await liveTab(g, owner);
+  const stopped = await Promise.race([g.stop().then(() => true), sleep(3_000).then(() => false)]);
+  assert.equal(stopped, true, "the App listener waited for a stream that nothing ends");
+  assert.ok(await tab.stream.waitClosed());
+  assert.deepEqual(
+    tab.stream.frames.filter((frame) => frame.event === "ended"),
+    [],
+  );
+});
+
+test("the App Gateway serves the live client to the trusted renderer and the checklist page", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  const page = await g.app(NOTES, "/", owner.cookie);
+  assert.match(page.body, /<script type="module" src="\/\.agos\/renderer\.js"><\/script>/);
+  const renderer = await g.app(NOTES, "/.agos/renderer.js", owner.cookie);
+  assert.match(renderer.body, /from "\/\.agos\/live\.js"/);
+  assert.match(renderer.body, /Ya no tienes acceso a esta app\./);
+  const client = await g.app(NOTES, "/.agos/live.js", owner.cookie);
+  assert.equal(client.status, 200);
+  assert.equal(client.headers["content-type"], "text/javascript; charset=utf-8");
+  assert.equal(client.body, readFileSync(new URL("./gateway-live.js", import.meta.url), "utf8"));
+});
+
+test("a published sqlite App lists nothing before init, runs init on its owner's first write, and refreshes its live view", async (t) => {
+  runs.bundle = true;
+  t.after(() => {
+    runs.bundle = false;
+  });
+  const g = await setup(t, { sqlite: true });
+  const owner = await g.open(NOTES, OWNER);
+  const tab = await liveTab(g, owner);
+  const list = () => g.app(NOTES, `/.agos/api/list?live=${tab.live}`, owner.cookie);
+  const first = await list();
+  assert.equal(first.status, 200);
+  assert.deepEqual(JSON.parse(first.body), []);
+  await tab.stream.since("stale", 200);
+  const write = await addNote(g, owner, "hola");
+  assert.equal(write.status, 200);
+  assert.deepEqual(JSON.parse(write.body), ["hola"]);
+  assert.equal((await tab.stream.next("stale")).data.live, tab.live);
+  assert.deepEqual(JSON.parse((await list()).body), ["hola"]);
+  tab.stream.close();
 });

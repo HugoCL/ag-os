@@ -133,6 +133,7 @@ test("a write whose App session ends while its body is still arriving never reac
     access: store.appAccess,
     config: { routes, port, sessionTtl: 3600 },
     controlOrigin: "http://agos.localhost",
+    live: store.live,
     run: async (_grant, method) => {
       calls.push(method);
       return [] as JsonValue;
