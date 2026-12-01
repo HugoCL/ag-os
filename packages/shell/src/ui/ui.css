@@ -456,6 +456,20 @@
 .ag-select-option .ag-hint {
   font-weight: 400;
 }
+/* A field's list is as wide as its field, and a long option wraps inside it rather than leaving the panel. */
+.ag-select-field > .ag-select-list {
+  max-width: 100%;
+}
+.ag-select-field .ag-select-option {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ag-select-option > .ag-choice-text {
+  min-width: 0;
+}
+.ag-select-option > .ag-icon {
+  flex: none;
+}
 .ag-select-option[aria-disabled="true"] {
   color: var(--muted-foreground);
   cursor: not-allowed;
@@ -478,9 +492,12 @@
   justify-content: space-between;
   gap: var(--space-3);
 }
+/* A long word in the title or description wraps, so it never pushes the header's action out of the card. */
 .ag-card-heading {
   display: grid;
   gap: 0.125rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ag-card-title {
   margin: 0;
@@ -803,6 +820,62 @@
 .ag-preset:has(:focus-visible) {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
+}
+
+/* ---------- AppCard ---------- */
+.ag-app {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  transition: border-color 0.15s;
+}
+.ag-app:hover {
+  border-color: var(--input);
+}
+.ag-app-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: var(--radius);
+  background: var(--secondary);
+  color: var(--foreground);
+  font: 600 1rem / 1 var(--font-heading);
+  letter-spacing: -0.02em;
+}
+.ag-app-main {
+  display: grid;
+  flex: 1;
+  gap: 0.125rem;
+  min-width: 0;
+}
+/* A name can be one long word; it wraps inside the card instead of running past the panel. */
+.ag-app-link {
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+a.ag-app-link:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+}
+.ag-app-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.ag-app-actions {
+  display: flex;
+  gap: 0.125rem;
 }
 
 /* ---------- ShellFrame, Rail ---------- */

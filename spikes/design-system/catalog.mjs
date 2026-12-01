@@ -102,6 +102,7 @@ export const components = [
 
 - The list is a \`popover\` with \`radius-lg\` and \`shadow-overlay\`. The row under the pointer or the keyboard is \`accent\`; the chosen one is semibold with a check. It opens upward when there is no room below.
 - Full keyboard: arrows, Home and End move; Enter or Space choose; Escape closes; typing jumps to a match. Focus stays on the trigger, which is a \`combobox\` pointing at a \`listbox\`.
+- \`onValueChange\` fires only when the value changes. Confirming the option already chosen closes the list and fires nothing, so a caller can key work to the value, such as a request ID that a retry must reuse.
 - \`variant="field"\` (default) looks like an \`Input\` and belongs in a \`Field\`. \`variant="ghost"\` is a word and a chevron for a toolbar, as in the composer's model picker; give it an \`aria-label\`.
 - A \`description\` under an option is for telling similar choices apart, not for help text.
 - Two or three exclusive options read better as a segmented control (\`ThemeSettings\` shows the pattern). More than about twelve wants a search field, which this is not.`,
@@ -203,7 +204,9 @@ export const components = [
 - The browser traps focus and closes on Escape; \`onOpenChange(false)\` fires either way.
 - One decision per dialog. The primary action sits last in the footer and names the outcome.
 - It takes \`radius-xl\` and \`shadow-overlay\`, like everything that sits above the page.
-- \`inline\` renders it in the flow for documentation, as below. Product code never sets it.`,
+- \`inline\` renders it in the flow for documentation, as below. Product code never sets it.
+- The Shell also takes \`dismissible\` (default true). Pass false while the dialog's work must finish first, such as a source preview on its way: Escape does nothing and Cerrar is \`aria-disabled\`.
+- In the Shell's share dialogs the terms come before the recipient field, and the one ink button in the footer names the outcome: Crear enlace privado, then Copiar enlace once the link exists.`,
     `render(<A.Dialog inline size="lg" title="Compartir chat" description="Crea una copia de solo lectura para una persona de tu organización." footer={<><A.Button variant="outline">Cancelar</A.Button><A.Button>Crear enlace</A.Button></>}>
   <A.Field label="Correo de la persona"><A.Input type="email" placeholder="nombre@empresa.com" /></A.Field>
   <A.Alert title="La copia no se actualiza">Los mensajes nuevos no aparecerán en ella.</A.Alert>
@@ -272,7 +275,8 @@ render(<div style={{display:"flex",flexDirection:"column",height:420,width:"100%
 - The question is set in two tones. The lead-in is \`muted-foreground\`; wrap the word that matters in \`<em>\` and it turns ink. This replaces bold and italic as the display emphasis: one \`<em>\` per title, at its end.
 - It is the only place \`text-display\` appears. Keep the question to one line on a desktop.
 - When the chat starts an app, change the question, not the layout: "¿Qué app quieres <em>crear?</em>".
-- In the Shell the bar's \`h1\` already names the chat, so the question is an \`h2\`. \`titleId\` gives it an id and makes it a focus target.`,
+- In the Shell the bar's \`h1\` already names the chat, so the question is an \`h2\`. \`titleId\` gives it an id and makes it a focus target.
+- The Shell's \`eyebrow={null}\` leaves the label out, for a title that already says where the person is, such as "Chat compartido" on a shared chat's sign-in screen.`,
     `render(<A.ConversationEmptyState description="Escribe una pregunta o empieza con una idea.">
   <A.Suggestions items={["Ayúdame a organizar mis ideas","Crea una app de lista para la mudanza","Explícame algo nuevo"]} />
 </A.ConversationEmptyState>);`,
@@ -571,8 +575,9 @@ render(<div style={{width:"100%",height:520,margin:-20,minWidth:"calc(100% + 40p
 
 - The mark is the app's initial on \`secondary\`. Generated apps have no logo, and a letter is more honest than a stock icon.
 - Visibility is always written out with an icon: Privada, Compartida, Blueprint.
-- \`sourced\` marks an app holding rows copied from an approved source. Such an app cannot be shared, and the card says why before anyone tries.
-- The name is the link. Keep \`actions\` to one or two icon buttons.`,
+- \`sourced\` marks an app with effective source requirements, possibly inherited: its own Data requirements, or ones it inherits through a Resource it reads or a Flow link (GLOSSARY, ADR 0017). Such an app cannot be shared, and the card says why before anyone tries.
+- The name is the link. Keep \`actions\` to one or two icon buttons.
+- The Shell's app list has one heading above it, the bar's \`h1\`, so the name is an \`h2\`. Every app the list shows belongs to the person, so each reads Privada today; \`sourced\` comes from the kernel's \`private\` flag, which is set when the app's effective requirements are not empty.`,
     `render(<>
   <A.AppCard name="Lista para la mudanza" description="8 tareas, 3 hechas" updated="Actualizada hoy" href="#" actions={<A.Button variant="ghost" size="icon" aria-label="Compartir"><A.Icon name="share-2" /></A.Button>} />
   <A.AppCard name="Inventario de bodega" visibility="private" sourced updated="Hace 3 días" href="#" />
