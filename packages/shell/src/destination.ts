@@ -111,3 +111,63 @@ export const LEAVE_UNSAVED_FLOW = "Este flujo tiene cambios sin guardar. ¿Quier
 
 /** Whether the Shell may leave the current view: always, unless a flow has unsaved changes and the person stays. */
 export const mayLeave = (unsaved: boolean, ask: (message: string) => boolean) => !unsaved || ask(LEAVE_UNSAVED_FLOW);
+
+/** The part of `window.history` the guard uses. */
+export type ShellHistory = {
+  readonly state: unknown;
+  pushState(state: unknown, unused: string, url: string): void;
+  replaceState(state: unknown, unused: string): void;
+  go(delta: number): void;
+};
+
+const indexOf = (state: unknown) =>
+  typeof state === "object" && state !== null && "index" in state && typeof state.index === "number"
+    ? state.index
+    : undefined;
+
+/**
+ * The Shell's guard for a flow with unsaved changes. Each entry the Shell pushes carries its index, so Cancelar on
+ * Back or Forward returns to the entry it left with `go` and the forward entries stay.
+ */
+export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, here: () => string) {
+  let shown = indexOf(history.state) ?? 0;
+  let shownAt = here();
+  if (indexOf(history.state) === undefined) history.replaceState({ index: shown }, "");
+  let unsaved = false;
+  let undoing = false;
+  const mayLeaveNow = () => mayLeave(unsaved, ask);
+  const push = (url: string) => {
+    shown += 1;
+    shownAt = url;
+    history.pushState({ index: shown }, "", url);
+  };
+  return {
+    mark(next: boolean) {
+      unsaved = next;
+    },
+    mayLeave: mayLeaveNow,
+    push,
+    /** After a popstate: whether the Shell shows the new location. The popstate of an undo shows nothing. */
+    popped(state: unknown): boolean {
+      const index = indexOf(state);
+      if (undoing && index === shown) {
+        undoing = false;
+        return false;
+      }
+      undoing = false;
+      if (mayLeaveNow()) {
+        if (index !== undefined) shown = index;
+        shownAt = here();
+        return true;
+      }
+      if (index === undefined) {
+        // An entry without an index cannot be undone with `go`, so the shown address comes back as a new entry.
+        push(shownAt);
+      } else {
+        undoing = true;
+        history.go(shown - index);
+      }
+      return false;
+    },
+  };
+}

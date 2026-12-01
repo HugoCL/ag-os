@@ -5,6 +5,7 @@ import {
   destinationPath,
   destinationTitle,
   LEAVE_UNSAVED_FLOW,
+  leaveGuard,
   mayLeave,
   parseDestination,
   promoteDraft,
@@ -99,4 +100,89 @@ test("the Shell leaves an unsaved flow only when the person confirms", () => {
   assert.equal(mayLeave(true, answer(false)), false);
   assert.equal(mayLeave(true, answer(true)), true);
   assert.deepEqual(asked, [LEAVE_UNSAVED_FLOW, LEAVE_UNSAVED_FLOW]);
+});
+
+/** A browser history: `go` moves and queues the popstate that the browser fires later. */
+function fakeHistory(url: string) {
+  const entries: { state: unknown; url: string }[] = [{ state: null, url }];
+  let at = 0;
+  const pops: unknown[] = [];
+  return {
+    entries,
+    pops,
+    get at() {
+      return at;
+    },
+    get state() {
+      return entries[at]?.state;
+    },
+    url: () => entries[at]?.url ?? "",
+    pushState(state: unknown, _unused: string, next: string) {
+      entries.splice(at + 1);
+      entries.push({ state, url: next });
+      at += 1;
+    },
+    replaceState(state: unknown, _unused: string) {
+      entries[at] = { state, url: entries[at]?.url ?? "" };
+    },
+    go(delta: number) {
+      at += delta;
+      pops.push(entries[at]?.state);
+    },
+  };
+}
+
+test("Back or Forward then Cancelar on an unsaved flow returns to it and keeps the forward entries", () => {
+  const history = fakeHistory("/shell/flows");
+  let answer = false;
+  const asked: string[] = [];
+  const guard = leaveGuard(
+    history,
+    (message) => {
+      asked.push(message);
+      return answer;
+    },
+    history.url,
+  );
+  const shown: boolean[] = [];
+  /** The browser fires each queued popstate, and the Shell shows the location when the guard lets it. */
+  const settle = () => {
+    while (history.pops.length) shown.push(guard.popped(history.pops.shift()));
+  };
+  guard.push("/shell/flows/f1");
+  guard.push("/shell/chats/c1");
+  history.go(-1);
+  settle();
+  assert.deepEqual(shown, [true], "a saved flow's Back just moves");
+  guard.mark(true);
+
+  history.go(-1);
+  settle();
+  assert.equal(history.url(), "/shell/flows/f1", "Back, then Cancelar, stays on the flow");
+  assert.equal(history.entries.length, 3, "the chat is still forward");
+  history.go(1);
+  settle();
+  assert.equal(history.url(), "/shell/flows/f1", "Forward, then Cancelar, stays too");
+  assert.equal(history.entries.length, 3);
+  assert.deepEqual(shown, [true, false, false, false, false], "the undo's own popstate shows nothing");
+  assert.equal(asked.length, 2, "each move asked once");
+
+  // Control: confirming leaves, and Forward reaches the chat that Cancelar kept.
+  answer = true;
+  history.go(1);
+  settle();
+  assert.equal(history.url(), "/shell/chats/c1");
+  assert.deepEqual(shown.at(-1), true);
+});
+
+test("a history entry the Shell did not number asks too, and staying puts the shown address back", () => {
+  const history = fakeHistory("/shell");
+  const guard = leaveGuard(history, () => false, history.url);
+  guard.push("/shell/flows/f1");
+  guard.mark(true);
+  // Other code wrote the first entry without the Shell's number.
+  history.entries[0] = { state: null, url: "/shell" };
+  history.go(-1);
+  assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), "/shell/flows/f1");
 });

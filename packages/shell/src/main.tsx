@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
-import { destinationPath, destinationTitle, mayLeave, promoteDraft, railCurrent, viewAt } from "./destination.ts";
+import { destinationPath, destinationTitle, leaveGuard, promoteDraft, railCurrent, viewAt } from "./destination.ts";
 import { rejectedPrompt } from "./draft.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
@@ -625,25 +625,24 @@ function Shell() {
     if (viewRef.current.destination.kind === "apps") loadApps();
   }, [loadApps]);
 
-  // A flow with unsaved changes asks before any in-Shell navigation, the browser's back and forward included.
-  const unsavedFlow = useRef(false);
-  const markUnsavedFlow = useCallback((unsaved: boolean) => {
-    unsavedFlow.current = unsaved;
-  }, []);
-  const mayLeaveFlow = () => mayLeave(unsavedFlow.current, (message) => window.confirm(message));
+  // A flow with unsaved changes asks before any in-Shell navigation, the browser's back and forward included. Every
+  // history entry the Shell adds goes through the guard, which numbers it.
+  const [guard] = useState(() =>
+    leaveGuard(
+      window.history,
+      (message) => window.confirm(message),
+      () => window.location.pathname + window.location.search,
+    ),
+  );
+  const markUnsavedFlow = useCallback((unsaved: boolean) => guard.mark(unsaved), [guard]);
 
   useEffect(() => {
-    const popped = () => {
-      // The URL already changed: staying puts the flow's URL back, which fires no popstate.
-      if (!mayLeave(unsavedFlow.current, (message) => window.confirm(message))) {
-        window.history.pushState(null, "", destinationPath(viewRef.current.destination));
-        return;
-      }
-      showLocation();
+    const popped = (event: PopStateEvent) => {
+      if (guard.popped(event.state)) showLocation();
     };
     window.addEventListener("popstate", popped);
     return () => window.removeEventListener("popstate", popped);
-  }, [showLocation]);
+  }, [guard, showLocation]);
 
   /** A chat or flow created with no workspace selected landed in the personal one, which the Shell now selects. */
   function adoptWorkspace(id: string) {
@@ -659,8 +658,8 @@ function Shell() {
   }
 
   function go(path: string) {
-    if (window.location.pathname + window.location.search !== path && !mayLeaveFlow()) return;
-    if (window.location.pathname + window.location.search !== path) window.history.pushState(null, "", path);
+    if (window.location.pathname + window.location.search !== path && !guard.mayLeave()) return;
+    if (window.location.pathname + window.location.search !== path) guard.push(path);
     showLocation();
   }
 
@@ -669,7 +668,7 @@ function Shell() {
     adoptWorkspace(chat.workspaceId);
     const promoted = promoteDraft(viewRef.current, thread, chat.id);
     if (!promoted) return;
-    window.history.pushState(null, "", destinationPath(promoted.destination));
+    guard.push(destinationPath(promoted.destination));
     viewRef.current = promoted;
     setView(promoted);
     setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
