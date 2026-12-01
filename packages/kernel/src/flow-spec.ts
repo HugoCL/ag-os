@@ -1,5 +1,7 @@
 import type { JsonValue } from "@ag-os/protocol";
 import { parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { CHANGE_SET_LIMIT, canonicalTable } from "./change-sets.ts";
+import { kv } from "./resources.ts";
 
 /** Version 1 of a FlowSpec. ADR 0020. The kernel refuses every other version and every other node kind. */
 export const FLOW_SPEC_VERSION = 1;
@@ -12,7 +14,13 @@ export type FlowArgument =
   | { source: "input"; pointer: string }
   | { source: "node"; node: string; pointer: string };
 
-export type TriggerNode = { id: string; kind: "trigger.manual" };
+export type ChangeWatch =
+  | { kind: "kv"; resourceId: string; keys: string[] }
+  | { kind: "sqlite"; appId: string; tables: string[] };
+export type TriggerNode =
+  | { id: string; kind: "trigger.manual" }
+  | { id: string; kind: "trigger.schedule"; cron: string }
+  | { id: string; kind: "trigger.change"; watch: ChangeWatch };
 export type InvokeNode = {
   id: string;
   kind: "app.invoke";
@@ -21,6 +29,15 @@ export type InvokeNode = {
   arguments: FlowArgument[];
 };
 export type FlowNode = TriggerNode | InvokeNode;
+
+/** The roots of a flow. Only a trigger starts a run, and only a trigger is completed with the run input. */
+export const isTrigger = (node: FlowNode): node is TriggerNode => node.kind.startsWith("trigger.");
+
+/** The node the scheduler may call an App for. A kind it does not know, such as a later `branch`, is a bug here. */
+export function invokable(node: FlowNode): InvokeNode {
+  if (node.kind !== "app.invoke") throw new Error(`El nodo ${node.id} no se puede invocar.`);
+  return node;
+}
 
 export type FlowSpec = {
   version: typeof FLOW_SPEC_VERSION;
@@ -52,6 +69,98 @@ const identifier = (value: unknown, message: string): string => {
   }
   return value;
 };
+
+export const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const badCron = "El horario debe ser una expresión cron UTC de cinco campos.";
+
+function cronField(field: string, min: number, max: number): number[] {
+  const values = new Set<number>();
+  for (const item of field.split(",")) {
+    const match = /^(\*|[0-9]{1,2})(?:-([0-9]{1,2}))?(?:\/([0-9]{1,2}))?$/.exec(item);
+    if (!match || (match[1] === "*" && match[2])) return refuse(badCron);
+    const start = match[1] === "*" ? min : Number(match[1]);
+    const end = match[1] === "*" ? max : Number(match[2] ?? match[1]);
+    const step = match[3] ? Number(match[3]) : 1;
+    if (start < min || end > max || start > end || step === 0 || (match[3] && match[1] !== "*" && !match[2])) {
+      return refuse(badCron);
+    }
+    for (let value = start; value <= end; value += step) values.add(value);
+  }
+  return [...values].sort((left, right) => left - right);
+}
+
+function parseCron(raw: unknown) {
+  if (typeof raw !== "string" || raw.length > 256 || /[^0-9*,/\- \t]/.test(raw)) return refuse(badCron);
+  const [minute, hour, day, month, weekday, extra] = raw.trim().split(/[ \t]+/);
+  if (!minute || !hour || !day || !month || !weekday || extra !== undefined) return refuse(badCron);
+  return {
+    text: raw,
+    minutes: cronField(minute, 0, 59),
+    hours: cronField(hour, 0, 23),
+    days: cronField(day, 1, 31),
+    months: cronField(month, 1, 12),
+    weekdays: cronField(weekday, 0, 7).map((value) => value % 7),
+    eitherDay: !day.startsWith("*") && !weekday.startsWith("*"),
+  };
+}
+
+/** Count scheduled UTC minutes in (after, through] and find the latest without walking every missed minute. */
+export function dueSchedule(cron: string, after: number, through: number) {
+  const schedule = parseCron(cron);
+  const offsets = schedule.hours.flatMap((hour) => schedule.minutes.map((minute) => (hour * 60 + minute) * MINUTE_MS));
+  let count = 0;
+  let latest: number | undefined;
+  for (let at = Math.floor((after + MINUTE_MS) / DAY_MS) * DAY_MS; at <= through; at += DAY_MS) {
+    const date = new Date(at);
+    if (!schedule.months.includes(date.getUTCMonth() + 1)) continue;
+    const day = schedule.days.includes(date.getUTCDate());
+    const weekday = schedule.weekdays.includes(date.getUTCDay());
+    if (!(schedule.eitherDay ? day || weekday : day && weekday)) continue;
+    const due =
+      at > after && at + DAY_MS <= through
+        ? offsets
+        : offsets.filter((offset) => at + offset > after && at + offset <= through);
+    const last = due.at(-1);
+    if (last === undefined) continue;
+    count += due.length;
+    latest = at + last;
+  }
+  return { count, latest };
+}
+
+const badWatch = "El disparador de cambios no es válido.";
+
+function watchedNames(value: unknown, kind: ChangeWatch["kind"]): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > CHANGE_SET_LIMIT) return refuse(badWatch);
+  const names = new Set<string>();
+  for (const name of value) {
+    if (typeof name !== "string" || !name.isWellFormed()) return refuse(badWatch);
+    if (kind === "kv") {
+      if (!kv.methods.get.args([name])) return refuse(badWatch);
+      names.add(name);
+    } else {
+      if (name.includes("\0")) return refuse(badWatch);
+      names.add(canonicalTable(name));
+    }
+  }
+  return [...names];
+}
+
+function parseWatch(value: unknown, apps?: ReadonlySet<string>, resources?: ReadonlySet<string>): ChangeWatch {
+  if (!isRecord(value)) return refuse(badWatch);
+  if (value.kind === "kv" && keysAre(value, ["kind", "resourceId", "keys"])) {
+    const resourceId = identifier(value.resourceId, badWatch);
+    if (resources && !resources.has(resourceId)) return refuse("El recurso kv no pertenece a este workspace.");
+    return { kind: "kv", resourceId, keys: watchedNames(value.keys, "kv") };
+  }
+  if (value.kind === "sqlite" && keysAre(value, ["kind", "appId", "tables"])) {
+    const appId = identifier(value.appId, badWatch);
+    if (apps && !apps.has(appId)) return refuse("La app no pertenece a este workspace.");
+    return { kind: "sqlite", appId, tables: watchedNames(value.tables, "sqlite") };
+  }
+  return refuse(badWatch);
+}
 
 /** A JSON pointer is empty or starts with `/`, and `~` escapes only as `~0` and `~1`. The empty pointer is the whole document. */
 const pointer = (value: unknown) => {
@@ -119,7 +228,7 @@ const hasCycle = (nodes: readonly string[], outgoing: ReadonlyMap<string, readon
  * Parses a FlowSpec of version 1. `apps` is the set of App ids in the flow's workspace. A missing set skips that
  * check, which only the unit tests of the graph use. The service always passes the workspace.
  */
-export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>): FlowSpec {
+export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>, resources?: ReadonlySet<string>): FlowSpec {
   if (!isRecord(raw) || !keysAre(raw, ["version", "nodes", "edges"]))
     return refuse("El flujo debe ser un objeto con versión, nodos y aristas.");
   if (raw.version !== FLOW_SPEC_VERSION) return refuse("La versión del flujo no es 1.");
@@ -162,6 +271,16 @@ export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>): FlowSpe
         triggers += 1;
         nodes.push({ id, kind: "trigger.manual" });
         break;
+      case "trigger.schedule":
+        if (!keysAre(node, ["id", "kind", "cron"])) return refuse(badCron);
+        triggers += 1;
+        nodes.push({ id, kind: "trigger.schedule", cron: parseCron(node.cron).text });
+        break;
+      case "trigger.change":
+        if (!keysAre(node, ["id", "kind", "watch"])) return refuse(badWatch);
+        triggers += 1;
+        nodes.push({ id, kind: "trigger.change", watch: parseWatch(node.watch, apps, resources) });
+        break;
       case "app.invoke": {
         if (!keysAre(node, ["id", "kind", "appId", "method", "arguments"]))
           return refuse("Una invocación de app no es válida.");
@@ -182,9 +301,8 @@ export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>): FlowSpe
         return refuse("El flujo tiene un tipo de nodo que esta versión no admite.");
     }
   }
-  if (triggers !== 1) return refuse("El flujo debe tener un único disparador manual.");
-  const trigger = nodes.find((node) => node.kind === "trigger.manual");
-  if (!trigger) return refuse("El flujo debe tener un único disparador manual.");
+  const trigger = nodes.find(isTrigger);
+  if (triggers !== 1 || !trigger) return refuse("El flujo debe tener un único disparador.");
   const reached = new Set<string>();
   const queue = [trigger.id];
   for (const id of queue) {
@@ -222,22 +340,30 @@ export function executionOrder(spec: FlowSpec): string[] {
   return order;
 }
 
-/**
- * Each earlier invoked App links to each later `app.invoke` the graph reaches. A trigger is not an App, and nothing
- * links back to an earlier App.
- */
-export function flowLinks(spec: FlowSpec): { upstreamAppId: string; downstreamAppId: string }[] {
+export type FlowLink =
+  | { upstreamAppId: string; downstreamAppId: string }
+  | { upstreamResourceId: string; downstreamAppId: string };
+
+/** Each invoked or watched source links to the downstream invocations that it reaches. */
+export function flowLinks(spec: FlowSpec): FlowLink[] {
   const kind = new Map(spec.nodes.map((node) => [node.id, node]));
   const incoming = new Map<string, string[]>(spec.nodes.map((node) => [node.id, []]));
   for (const edge of spec.edges) incoming.get(edge.to)?.push(edge.from);
   const ancestors = ancestorsOf(incoming);
-  const links: { upstreamAppId: string; downstreamAppId: string }[] = [];
+  const links: FlowLink[] = [];
   for (const node of spec.nodes) {
     if (node.kind !== "app.invoke") continue;
     for (const ancestor of ancestors.get(node.id) ?? []) {
       const earlier = kind.get(ancestor);
-      if (earlier?.kind !== "app.invoke") continue;
-      links.push({ upstreamAppId: earlier.appId, downstreamAppId: node.appId });
+      if (earlier?.kind === "app.invoke") {
+        links.push({ upstreamAppId: earlier.appId, downstreamAppId: node.appId });
+      } else if (earlier?.kind === "trigger.change") {
+        links.push(
+          earlier.watch.kind === "sqlite"
+            ? { upstreamAppId: earlier.watch.appId, downstreamAppId: node.appId }
+            : { upstreamResourceId: earlier.watch.resourceId, downstreamAppId: node.appId },
+        );
+      }
     }
   }
   return links;

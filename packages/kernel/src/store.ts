@@ -304,7 +304,7 @@ export class Store {
       this.#advanceResource = this.#db.prepare(
         "UPDATE resource SET change_sequence = change_sequence + 1 WHERE org_id = ? AND id = ?",
       );
-      this.flows = new Flows(this.#db, (...args) => this.#appendAudit(...args), options.clock);
+      this.flows = new Flows(this.#db, this.#audit, this.#changeHashes, options.clock);
     } catch (error) {
       this.#db.close();
       throw error;
