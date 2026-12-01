@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
+import { liveViews } from "./live.ts";
 import { UiSurface } from "./ui-surface";
 import "./apps.css";
 
@@ -163,25 +164,103 @@ export function AppList({
   );
 }
 
+/** The server's text for a busy App, or `fallback` for any other failure. */
+async function failure(response: Response, fallback: string) {
+  if (response.status !== 503) return fallback;
+  const body = (await response.json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
+  return body?.code === "busy" && typeof body.error === "string" ? body.error : fallback;
+}
+
+/**
+ * Whether a view on screen lost the App: the session ended (401), the App was published (a bare 403), or access ended
+ * (404). A 403 that names a refusal is an ordinary failure.
+ */
+async function lostAccess(response: Response) {
+  if (response.status === 401 || response.status === 404) return true;
+  if (response.status !== 403) return false;
+  const body = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as { code?: unknown } | null;
+  return typeof body?.code !== "string";
+}
+
 export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
   const [view, setView] = useState<Checklist>();
   const [access, setAccess] = useState<AppAccess>();
   const [error, setError] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const [lost, setLost] = useState(false);
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
+  const reload = useRef(() => {});
+  const shown = useRef(false);
+  const section = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useRef(false);
   const path = `/shell/api/apps/${id}`;
   const limit = view?.private ? 100 : 20;
 
   useEffect(() => {
     const controller = new AbortController();
+    let watch: ReturnType<typeof liveViews.watch> | undefined;
+    let loading = false;
+    let again = false;
+
+    function lose() {
+      watch?.stop();
+      watch = undefined;
+      controller.abort();
+      // Focus inside the view would fall to the page when the view goes; it moves to the heading instead.
+      focusHeading.current = section.current?.contains(document.activeElement) ?? false;
+      setView(undefined);
+      setLost(true);
+    }
+
+    // One load at a time. A `stale` during a load queues one more, so the last load always follows the last change.
+    async function load() {
+      if (loading) {
+        again = true;
+        return;
+      }
+      loading = true;
+      try {
+        do {
+          again = false;
+          const live = watch?.live();
+          const response = await fetch(live ? `${path}?live=${live}` : path, { signal: controller.signal });
+          if (shown.current && (await lostAccess(response))) return lose();
+          if (!response.ok) {
+            const fallback = shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.";
+            (shown.current ? setRefreshError : setError)(await failure(response, fallback));
+            continue;
+          }
+          setView(await response.json());
+          // The first view replaces the error of an earlier failed load. Later ones keep the error of an action.
+          if (!shown.current) setError("");
+          setRefreshError("");
+          shown.current = true;
+        } while (again && !controller.signal.aborted);
+      } catch {
+        if (!controller.signal.aborted) {
+          (shown.current ? setRefreshError : setError)(
+            shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.",
+          );
+        }
+      } finally {
+        loading = false;
+      }
+    }
+
+    reload.current = () => void load();
     void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
         if (response.status === 404) {
           setError("App no disponible. No tienes permiso para verla o ya no existe.");
         } else if (response.status === 204) {
-          const preview = await fetch(path, { signal: controller.signal });
-          if (!preview.ok) throw new Error();
-          setView(await preview.json());
+          // A preview refreshes when its state changes. A published App is served by its own origin instead.
+          watch = liveViews.watch(id, { reload: () => void load(), lost: lose });
+          await load();
         } else if (response.ok) {
           setAccess(await response.json());
         } else {
@@ -191,17 +270,33 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       .catch(() => {
         if (!controller.signal.aborted) setError("No se pudo abrir la app.");
       });
-    return () => controller.abort();
-  }, [path]);
+    return () => {
+      controller.abort();
+      watch?.stop();
+      reload.current = () => {};
+      shown.current = false;
+    };
+  }, [id, path]);
+
+  useEffect(() => {
+    if (lost && focusHeading.current) heading.current?.focus();
+  }, [lost]);
 
   async function mutate(action: "toggle" | "add", body: Record<string, unknown>) {
     setPending(true);
     setError("");
     try {
       const response = await post(`${path}/${action}`, body);
-      if (!response.ok) throw new Error();
+      if (!response.ok) {
+        // The view route tells whether access remains. When it does not, the App closes and this error goes with it.
+        if (await lostAccess(response)) reload.current();
+        setError(await failure(response, "No se pudo actualizar la lista."));
+        return;
+      }
       setView(await response.json());
       if (action === "add") setText("");
+      // The view route renders again, so the live view reads what the person sees now.
+      reload.current();
     } catch {
       setError("No se pudo actualizar la lista.");
     } finally {
@@ -209,8 +304,20 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
     }
   }
 
+  if (lost) {
+    return (
+      <section className="app-view" aria-labelledby="app-heading">
+        <a href="/shell/apps">Volver a tus apps</a>
+        <h1 id="app-heading" ref={heading} tabIndex={-1}>
+          App
+        </h1>
+        <p role="alert">Ya no tienes acceso a esta app.</p>
+      </section>
+    );
+  }
+
   return (
-    <section className="app-view" aria-labelledby="app-heading">
+    <section ref={section} className="app-view" aria-labelledby="app-heading">
       <a href="/shell/apps">Volver a tus apps</a>
       <h1 id="app-heading">{view?.title ?? "App"}</h1>
       {view?.private ? (
@@ -223,6 +330,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         )
       )}
       {error && <p role="alert">{error}</p>}
+      {refreshError && refreshError !== error && <p role="alert">{refreshError}</p>}
       {!view && !access && !error && <p role="status">Cargando app…</p>}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (

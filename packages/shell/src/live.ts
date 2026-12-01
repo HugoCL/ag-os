@@ -1,0 +1,214 @@
+/**
+ * The live views of the Apps open in this tab, over one live stream, `GET /shell/api/live`. The stream opens with the
+ * first App and closes a moment after the last one leaves. Each `stream` event, the first one and every reconnect, opens
+ * every App on that stream again and reloads it, so a reconnect and a first open are the same path.
+ *
+ * A view that has no live view still works: it just does not refresh. That is the case while the stream reconnects,
+ * over a limit (429), and when an open fails. The view route decides whether the person can still see the App.
+ */
+
+export type LiveHandlers = {
+  /** Load the view again through its route, naming `live()`. */
+  reload: () => void;
+  /** The person lost the App: the kernel ended its live view, or the stream says the session ended. */
+  lost: () => void;
+};
+
+export type LiveWatch = {
+  /** The live view id for the next load, or null while the view has none. */
+  live: () => string | null;
+  /** The person left the App. */
+  stop: () => void;
+};
+
+export type LiveDeps = {
+  fetch: typeof fetch;
+  setTimeout: (run: () => void, ms: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+};
+
+type View = LiveHandlers & { appId: string; live: string | null; stopped: boolean };
+type Event = { type: string; data: string };
+
+/** How long the stream stays open after the last App leaves, so that going from one App to another keeps it. */
+export const lingerMs = 10_000;
+/** Retry delays after the stream ends: doubling from the first to the last, and fixed over the limit of streams. */
+export const retryMs = { first: 1_000, last: 30_000, limit: 60_000 };
+
+/** The events of a server-sent stream. A line that starts with a colon is a keepalive. */
+export async function* serverEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<Event> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+    let end = buffer.indexOf("\n\n");
+    while (end !== -1) {
+      let type = "message";
+      const data: string[] = [];
+      for (const line of buffer.slice(0, end).split("\n")) {
+        if (line.startsWith("event:")) type = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+      }
+      if (data.length) yield { type, data: data.join("\n") };
+      buffer = buffer.slice(end + 2);
+      end = buffer.indexOf("\n\n");
+    }
+  }
+}
+
+function field(data: string, name: string): string | undefined {
+  try {
+    const value = (JSON.parse(data) as Record<string, unknown>)[name];
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createLiveViews(deps: LiveDeps) {
+  const views = new Set<View>();
+  let connection: AbortController | null = null;
+  let stream: string | null = null;
+  let failures = 0;
+  let retry: unknown = null;
+  let linger: unknown = null;
+
+  function close(view: View) {
+    if (!view.live) return;
+    void deps
+      .fetch(`/shell/api/apps/${view.appId}/live/${view.live}`, { method: "DELETE", keepalive: true })
+      .catch(() => {});
+    view.live = null;
+  }
+
+  async function open(view: View) {
+    const on = stream;
+    let response: Response;
+    try {
+      response = await deps.fetch(`/shell/api/apps/${view.appId}/live`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stream: on }),
+      });
+    } catch {
+      return;
+    }
+    const id = response.ok ? field(await response.text().catch(() => ""), "live") : undefined;
+    // An open that a newer stream or the person's leaving overtook is dropped. A closed stream took its views along.
+    if (on !== stream) return;
+    if (view.stopped) {
+      if (id) close({ ...view, live: id });
+      return;
+    }
+    if (id) {
+      view.live = id;
+      view.reload();
+    } else if (response.status !== 429) {
+      // Over the limit the view keeps working without refresh. Otherwise the view route tells whether access remains.
+      view.reload();
+    }
+  }
+
+  function handle(event: Event) {
+    if (event.type === "stream") {
+      stream = field(event.data, "id") ?? null;
+      failures = 0;
+      for (const view of views) void open(view);
+      return;
+    }
+    const live = field(event.data, "live");
+    const view = live ? [...views].find((candidate) => candidate.live === live) : undefined;
+    if (!view) return;
+    if (event.type === "stale") view.reload();
+    else if (event.type === "ended") {
+      view.live = null;
+      views.delete(view);
+      view.lost();
+    }
+  }
+
+  async function connect(controller: AbortController) {
+    let status = 0;
+    try {
+      const response = await deps.fetch("/shell/api/live", {
+        headers: { Accept: "text/event-stream" },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      status = response.status;
+      if (response.ok && response.body) {
+        for await (const event of serverEvents(response.body)) handle(event);
+      }
+    } catch {
+      // A network error or an abort ends the stream like a close does.
+    }
+    if (connection !== controller) return;
+    connection = null;
+    stream = null;
+    // The kernel drops the live views of a closed stream. The views keep their last render until the next stream.
+    for (const view of views) view.live = null;
+    if (status === 401) {
+      // The session ended. Every App of the tab closes, as an `ended` would close it.
+      for (const view of [...views]) {
+        views.delete(view);
+        view.lost();
+      }
+      return;
+    }
+    if (!views.size) return;
+    const delay = status === 429 ? retryMs.limit : Math.min(retryMs.first * 2 ** failures, retryMs.last);
+    failures++;
+    retry = deps.setTimeout(() => {
+      retry = null;
+      start();
+    }, delay);
+  }
+
+  function start() {
+    if (connection || retry !== null || !views.size) return;
+    connection = new AbortController();
+    void connect(connection);
+  }
+
+  function shutdown() {
+    linger = null;
+    if (views.size) return;
+    if (retry !== null) deps.clearTimeout(retry);
+    retry = null;
+    const current = connection;
+    connection = null;
+    stream = null;
+    current?.abort();
+  }
+
+  return {
+    watch(appId: string, handlers: LiveHandlers): LiveWatch {
+      const view: View = { ...handlers, appId, live: null, stopped: false };
+      views.add(view);
+      if (linger !== null) deps.clearTimeout(linger);
+      linger = null;
+      if (stream) void open(view);
+      else start();
+      return {
+        live: () => view.live,
+        stop: () => {
+          if (view.stopped) return;
+          view.stopped = true;
+          views.delete(view);
+          close(view);
+          if (!views.size && linger === null) linger = deps.setTimeout(shutdown, lingerMs);
+        },
+      };
+    },
+  };
+}
+
+/** The live views of this tab. */
+export const liveViews = createLiveViews({
+  fetch: (...args) => fetch(...args),
+  setTimeout: (run, ms) => setTimeout(run, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+});
