@@ -45,7 +45,8 @@
 .app-access .ag-card-body > :not(.ag-btn) {
   width: 100%;
 }
-/* Focus rests here only while Reintentar is replaced by the list; the list itself is not a control. */
-.app-list-view:focus {
+/* Focus rests here while Reintentar is replaced by what it loads, or once an app closes. Neither view is a control. */
+.app-list-view:focus,
+.app-view:focus {
   outline: none;
 }

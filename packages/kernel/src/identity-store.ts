@@ -128,6 +128,15 @@ export class IdentityStore {
     return row && ({ ...row } as Identity);
   }
 
+  /** When a session ends, in milliseconds since the epoch, or nothing for a session that is not active. */
+  sessionExpires(org: OrgId, value: string): number | undefined {
+    if (!API_TOKEN.test(value)) return undefined;
+    const row = this.#db
+      .prepare("SELECT expires FROM session WHERE org_id = ? AND hash = ? AND expires > ?")
+      .get(org, sha256(value), Date.now());
+    return row === undefined ? undefined : Number(row.expires);
+  }
+
   signOut(identity: Identity, value: string) {
     const { orgId, id } = identity;
     transaction(this.#db, () => {

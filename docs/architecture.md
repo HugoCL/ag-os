@@ -247,6 +247,10 @@ The kernel sets these for every process, and a guest cannot raise them. They are
 | Size of one flow step output | 1 MiB |
 | Flow run history | 30 days |
 | SQL worker processes | 4, each with a 256 MiB data limit |
+| Live views of one person, of one app, and of the kernel | 10, 100, and 2,000 |
+| Live view streams of one person | 4, below the 6 connections that HTTP/1.1 allows to one origin |
+| Wait after the first write that meets a live view, before it pushes `stale` | 100 milliseconds |
+| Recheck of the session of each stream, and of the decision for each live view | 5 seconds, and 60 seconds |
 | Running processes on the host | 200 |
 | Free space on the data volume | Under 10 percent, the kernel refuses new bundles and new app data |
 
