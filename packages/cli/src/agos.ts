@@ -80,8 +80,8 @@ const usage = `Uso:
   agos flow show <run-id>
   agos flow retry <run-id>
   agos flow drop <run-id>
-  agos flow approve <run-id>
-  agos flow deny <run-id>`;
+  agos flow approve <run-id> <step-id>
+  agos flow deny <run-id> <step-id>`;
 
 function jsonValue(text: string): JsonValue {
   let value: unknown;
@@ -313,10 +313,10 @@ function command([group, action, ...args]: string[]): Invoke {
       if (args.length === 1 && first) return (api) => api.flowDrop(first);
       break;
     case "flow approve":
-      if (args.length === 1 && first) return (api) => api.flowApprove(first);
+      if (args.length === 2 && first && second) return (api) => api.flowApprove(first, second);
       break;
     case "flow deny":
-      if (args.length === 1 && first) return (api) => api.flowDeny(first);
+      if (args.length === 2 && first && second) return (api) => api.flowDeny(first, second);
       break;
     case "observations list":
       return (api) => api.listObservations(observationPage(args));

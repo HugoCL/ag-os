@@ -3630,7 +3630,7 @@ test("an approval waits for the owner, who approves it, and the next step runs o
   assert.equal(stepOf(run, "wait")?.decision, null);
   assert.equal(calls.length, 0);
   assert.equal(store.listActions(org, workspace.id).length, 0, "an approval is not a row of the action table");
-  const approved = await store.flows.approve(org, run.id);
+  const approved = await store.flows.approve(org, run.id, stepOf(run, "wait")?.id);
   assert.equal(approved.state, "done");
   assert.equal(stepOf(approved, "wait")?.state, "done");
   assert.equal(stepOf(approved, "wait")?.decision, "approved");
@@ -3650,7 +3650,7 @@ test("a denied approval fails the step and the run and leaves the rest unrun", a
   const flow = store.flows.create(org, workspace.id, "Rechaza", asking(target.id));
   await store.flows.enable(org, flow.id);
   const run = await store.flows.run(org, flow.id, null);
-  const denied = await store.flows.deny(org, run.id);
+  const denied = await store.flows.deny(org, run.id, stepOf(run, "wait")?.id);
   assert.equal(denied.state, "failed");
   assert.equal(stepOf(denied, "wait")?.state, "failed");
   assert.equal(stepOf(denied, "wait")?.decision, "denied");
@@ -3670,19 +3670,22 @@ test("only the owner decides an approval, and the owner's same decision succeeds
   await store.flows.enable(org, waited.id);
 
   const first = await store.flows.run(org, asked.id, null);
-  await assert.rejects(store.flows.approve(member, first.id), /no está disponible/);
+  const firstStep = stepOf(first, "wait")?.id;
+  await assert.rejects(store.flows.approve(member, first.id, firstStep), /no está disponible/);
   assert.equal(store.flows.show(org, first.id).state, "waiting", "the refusal changed nothing");
-  assert.equal((await store.flows.approve(org, first.id)).state, "done");
+  assert.equal((await store.flows.approve(org, first.id, firstStep)).state, "done");
 
   const second = await store.flows.run(org, asked.id, null);
-  await assert.rejects(store.flows.deny(member, second.id), /no está disponible/);
+  const secondStep = stepOf(second, "wait")?.id;
+  await assert.rejects(store.flows.deny(member, second.id, secondStep), /no está disponible/);
   assert.equal(store.flows.show(org, second.id).state, "waiting");
-  assert.equal((await store.flows.deny(org, second.id)).state, "failed");
+  assert.equal((await store.flows.deny(org, second.id, secondStep)).state, "failed");
 
   const again = await store.flows.run(org, asked.id, null);
-  assert.equal((await store.flows.approve(org, again.id)).state, "done");
-  await assert.rejects(store.flows.approve(org, again.id), /no espera una aprobación/);
-  await assert.rejects(store.flows.deny(org, again.id), /no espera una aprobación/);
+  const againStep = stepOf(again, "wait")?.id;
+  assert.equal((await store.flows.approve(org, again.id, againStep)).state, "done");
+  await assert.rejects(store.flows.approve(org, again.id, againStep), /no espera una aprobación/);
+  await assert.rejects(store.flows.deny(org, again.id, againStep), /no espera una aprobación/);
   assert.equal(
     stepOf(store.flows.show(org, again.id), "wait")?.decision,
     "approved",
@@ -3690,12 +3693,16 @@ test("only the owner decides an approval, and the owner's same decision succeeds
   );
 
   const delay = await store.flows.run(org, waited.id, null);
-  await assert.rejects(store.flows.approve(org, delay.id), /no espera una aprobación/);
+  await assert.rejects(store.flows.approve(org, delay.id, stepOf(delay, "wait")?.id), /no espera una aprobación/);
   assert.equal(store.flows.show(org, delay.id).state, "waiting");
   const control = await store.flows.run(org, asked.id, null);
-  assert.equal((await store.flows.approve(org, control.id)).state, "done", "the control: the same call on an approval");
+  assert.equal(
+    (await store.flows.approve(org, control.id, stepOf(control, "wait")?.id)).state,
+    "done",
+    "the control: the same call on an approval",
+  );
 
-  await assert.rejects(store.flows.approve(org, "no-such-run"), /no está disponible/);
+  await assert.rejects(store.flows.approve(org, "no-such-run", "no-such-step"), /no está disponible/);
   assert.deepEqual(
     calls.map((call) => call.method),
     ["after", "after", "after"],
@@ -3713,10 +3720,11 @@ test("two decisions at once apply one, and the next step runs once", async (t) =
   const flow = store.flows.create(org, workspace.id, "Doble", asking(target.id));
   await store.flows.enable(org, flow.id);
   const run = await store.flows.run(org, flow.id, null);
+  const step = stepOf(run, "wait")?.id;
   const results = await Promise.allSettled([
-    store.flows.approve(org, run.id),
-    store.flows.approve(org, run.id),
-    store.flows.deny(org, run.id),
+    store.flows.approve(org, run.id, step),
+    store.flows.approve(org, run.id, step),
+    store.flows.deny(org, run.id, step),
   ]);
   assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
   assert.equal(store.flows.show(org, run.id).state, "done");
@@ -3759,7 +3767,7 @@ test("a waiting run is not in flight, and the waiting bound is 100 runs", async 
   await assert.rejects(store.flows.run(org, asked.id, null), /flow_busy/, "the 101st waiting run");
   const first = runs[0];
   assert.ok(first);
-  assert.equal((await store.flows.approve(org, first.id)).state, "done");
+  assert.equal((await store.flows.approve(org, first.id, stepOf(first, "wait")?.id)).state, "done");
   assert.equal((await store.flows.run(org, asked.id, null)).state, "waiting", "a decided run frees a place");
 });
 
@@ -3814,7 +3822,7 @@ test("disabling a flow admits no step after an approval or a delay, and enabling
   store.flows.disable(org, slept.id);
   assert.equal(store.flows.show(org, approval.id).state, "paused");
   assert.equal(stepOf(store.flows.show(org, approval.id), "wait")?.state, "waiting");
-  const decided = await store.flows.approve(org, approval.id);
+  const decided = await store.flows.approve(org, approval.id, stepOf(approval, "wait")?.id);
   assert.equal(decided.state, "paused", "a decision does not admit the next step of a disabled flow");
   assert.equal(stepOf(decided, "wait")?.state, "done");
   assert.equal(stepOf(decided, "after")?.state, "ready");
@@ -3903,6 +3911,7 @@ test("an approval survives a restart, and the decision after it runs the next st
   const flow = store.flows.create(org, workspace.id, "Pide", asking(target.id));
   await store.flows.enable(org, flow.id);
   const run = await store.flows.run(org, flow.id, null);
+  const step = stepOf(run, "wait")?.id;
   assert.equal(run.state, "waiting");
   await stop();
   const calls: string[] = [];
@@ -3918,8 +3927,8 @@ test("an approval survives a restart, and the decision after it runs the next st
   assert.equal(restarted.flows.show(org, run.id).state, "waiting", "a restart decides nothing");
   assert.deepEqual(calls, []);
   const results = await Promise.allSettled([
-    restarted.flows.approve(org, run.id),
-    restarted.flows.approve(org, run.id),
+    restarted.flows.approve(org, run.id, step),
+    restarted.flows.approve(org, run.id, step),
   ]);
   assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
   assert.equal(restarted.flows.show(org, run.id).state, "done");
@@ -3947,6 +3956,57 @@ test("a trigger scan that keeps failing does not starve a due delay", async (t) 
   store.flows.pumpInBackground();
   for (let turn = 0; turn < 20 && store.flows.show(org, run.id).state !== "done"; turn++) await flush();
   assert.equal(store.flows.show(org, run.id).state, "done");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+});
+
+/** Two approvals in a row, then the App that must not run until the second is decided. */
+const askingTwice = (appId: string) => ({
+  version: 1,
+  nodes: [
+    { id: "start", kind: "trigger.manual" },
+    { id: "first", kind: "approval" },
+    { id: "second", kind: "approval" },
+    { id: "after", kind: "app.invoke", appId, method: "after", arguments: [] },
+  ],
+  edges: [
+    { from: "start", to: "first" },
+    { from: "first", to: "second" },
+    { from: "second", to: "after" },
+  ],
+});
+
+test("a repeated approval of the first step is refused, and approving the next step by its id runs the app", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Dos", askingTwice(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  const first = stepOf(run, "first");
+  assert.ok(first);
+  assert.equal(run.state, "waiting");
+  assert.equal(first.state, "waiting");
+  assert.equal(store.flows.show(org, run.id).steps.find((step) => step.id === first.id)?.nodeId, "first");
+  const moved = await store.flows.approve(org, run.id, first.id);
+  assert.equal(stepOf(moved, "first")?.decision, "approved");
+  const second = stepOf(store.flows.show(org, run.id), "second");
+  assert.ok(second?.id, "the waiting approval's id is on the run agos flow show returns");
+  assert.equal(second.state, "waiting");
+  await assert.rejects(
+    store.flows.approve(org, run.id, first.id),
+    /no espera una aprobación/,
+    "a repeated decision for the first step is refused",
+  );
+  await assert.rejects(store.flows.deny(org, run.id, first.id), /no espera una aprobación/);
+  const still = store.flows.show(org, run.id);
+  assert.equal(stepOf(still, "second")?.state, "waiting");
+  assert.equal(stepOf(still, "first")?.decision, "approved", "the refusal changes nothing");
+  assert.equal(calls.length, 0, "the app behind the second approval was not invoked");
+  assert.equal(store.listAudit(org, { kind: "flow.approve" }).length, 1);
+  const finished = await store.flows.approve(org, run.id, second.id);
+  assert.equal(finished.state, "done", "the control: the waiting step, named by its own id, is approved");
   assert.deepEqual(
     calls.map((call) => call.method),
     ["after"],

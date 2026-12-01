@@ -229,11 +229,11 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   flowDrop(runId: unknown) {
     return this.#store.flows.drop(this.#scope(), runId);
   }
-  flowApprove(runId: unknown) {
-    return this.#store.flows.approve(this.#scope(), runId);
+  flowApprove(runId: unknown, stepId: unknown) {
+    return this.#store.flows.approve(this.#scope(), runId, stepId);
   }
-  flowDeny(runId: unknown) {
-    return this.#store.flows.deny(this.#scope(), runId);
+  flowDeny(runId: unknown, stepId: unknown) {
+    return this.#store.flows.deny(this.#scope(), runId, stepId);
   }
 }
 

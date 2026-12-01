@@ -633,33 +633,48 @@ export class Flows {
     return this.show(scope, run.id);
   }
 
-  async approve(scope: Scope, runId: unknown): Promise<FlowRunView> {
-    return this.#decide(scope, runId, "approved");
+  async approve(scope: Scope, runId: unknown, stepId: unknown): Promise<FlowRunView> {
+    return this.#decide(scope, runId, stepId, "approved");
   }
 
-  async deny(scope: Scope, runId: unknown): Promise<FlowRunView> {
-    return this.#decide(scope, runId, "denied");
+  async deny(scope: Scope, runId: unknown, stepId: unknown): Promise<FlowRunView> {
+    return this.#decide(scope, runId, stepId, "denied");
   }
 
   /**
-   * The owner's decision on the approval a run waits at. The write that moves the step out of `waiting` is the guard,
-   * so a second decision, in this process or another, finds nothing to decide.
+   * The owner's decision on one approval. The compare-and-swap names that run and that step while it is `waiting`
+   * and the node is an approval, so a retry of an earlier step cannot decide the next one. A step that is no longer
+   * waiting is refused the same way every time.
    */
-  async #decide(scope: Scope, runId: unknown, decision: "approved" | "denied"): Promise<FlowRunView> {
+  async #decide(
+    scope: Scope,
+    runId: unknown,
+    stepId: unknown,
+    decision: "approved" | "denied",
+  ): Promise<FlowRunView> {
     if (this.#closed) throw stopping();
     const run = this.#ownedRun(scope, runId);
+    const refused = () => new StoreInputError("Ese paso no espera una aprobación.");
+    if (typeof stepId !== "string") throw refused();
     transaction(this.#db, () => {
-      const nothing = () => new StoreInputError("La ejecución no espera una aprobación.");
       const state = this.#runState(run.orgId, run.id);
-      const step = this.#stepWhere(run.orgId, run.id, "waiting");
+      const step = this.#step(run.orgId, stepId);
       const node = step && this.#spec(run.orgId, run.flowId, run.version).nodes.find((item) => item.id === step.nodeId);
-      if (!step || node?.kind !== "approval" || (state !== "active" && state !== "paused")) throw nothing();
+      if (
+        !step ||
+        step.runId !== run.id ||
+        step.state !== "waiting" ||
+        node?.kind !== "approval" ||
+        (state !== "active" && state !== "paused")
+      ) {
+        throw refused();
+      }
       const to = decision === "approved" ? "done" : "failed";
       transition("waiting", to);
       const result = this.#db
         .prepare(
           `UPDATE flow_step SET state = ?, error = ?, decision = ?, decided_by = ?, decided_at = ?
-           WHERE org_id = ? AND id = ? AND state = 'waiting'`,
+           WHERE org_id = ? AND run_id = ? AND id = ? AND state = 'waiting'`,
         )
         .run(
           to,
@@ -668,9 +683,10 @@ export class Flows {
           run.actor ?? "local-owner",
           this.#now(),
           run.orgId,
+          run.id,
           step.id,
         );
-      if (Number(result.changes) !== 1) throw nothing();
+      if (Number(result.changes) !== 1) throw refused();
       const job = this.#jobFrom(run);
       this.#audit.append(
         run.orgId,

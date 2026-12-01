@@ -158,8 +158,8 @@ export interface FlowApi {
   flowShow(runId: string): FlowRunView;
   flowRetry(runId: string): Promise<FlowRunView>;
   flowDrop(runId: string): FlowRunView;
-  flowApprove(runId: string): Promise<FlowRunView>;
-  flowDeny(runId: string): Promise<FlowRunView>;
+  flowApprove(runId: string, stepId: string): Promise<FlowRunView>;
+  flowDeny(runId: string, stepId: string): Promise<FlowRunView>;
 }
 
 /** What a person does with apps that run. These calls wait on a runtime driver. */
