@@ -41,6 +41,7 @@ import {
   nodeSummary,
   PADDING,
   type Point,
+  parseLayout,
   placeNodes,
   removeNode,
   renameNode,
@@ -48,6 +49,7 @@ import {
   runIsOpen,
   runStates,
   type StateInfo,
+  serializeLayout,
   setTrigger,
   stateOf,
   stepKinds,
@@ -87,18 +89,18 @@ async function request<T>(path: string, method = "GET", body?: unknown): Promise
 
 const layoutKey = (flowId: string) => `ag-os.flow-layout.${flowId}`;
 
-function savedLayout(flowId: string): Record<string, Point> | undefined {
+function savedLayout(flowId: string): Canvas["positions"] | undefined {
   try {
     const raw = localStorage.getItem(layoutKey(flowId));
-    return raw ? (JSON.parse(raw) as Record<string, Point>) : undefined;
+    return raw ? parseLayout(raw) : undefined;
   } catch {
     return undefined;
   }
 }
 
-function saveLayout(flowId: string, positions: Record<string, Point>) {
+function saveLayout(flowId: string, positions: Canvas["positions"]) {
   try {
-    localStorage.setItem(layoutKey(flowId), JSON.stringify(positions));
+    localStorage.setItem(layoutKey(flowId), serializeLayout(positions));
   } catch {}
 }
 
@@ -241,7 +243,7 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   const [apps, setApps] = useState<FlowApp[]>([]);
   const [canvas, setCanvas] = useState<Canvas>();
   const [saved, setSaved] = useState("");
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [flowError, setFlowError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [busy, setBusy] = useState<"save" | "enable" | "disable" | "run">();
@@ -317,8 +319,9 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   function change(next: Canvas, touched?: string) {
     setCanvas(next);
     setNotice(undefined);
-    if (touched && errors[touched]) {
-      const { [touched]: _, ...rest } = errors;
+    if (touched && errors.has(touched)) {
+      const rest = new Map(errors);
+      rest.delete(touched);
       setErrors(rest);
     }
   }
@@ -331,13 +334,13 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
     setBusy(undefined);
     if (result.ok) {
       adopt(result.data);
-      setErrors({});
+      setErrors(new Map());
       setNotice(`Guardado como versión ${result.data.latest}.`);
       return;
     }
     const message = result.error ?? "No se pudo guardar el flujo.";
     const nodes = blame(canvas.spec, message, new Set(apps.map(({ id }) => id)));
-    setErrors(Object.fromEntries(nodes.map((id) => [id, message])));
+    setErrors(new Map(nodes.map((id) => [id, message])));
     setFlowError(nodes.length ? "El flujo no se guardó. Revisa los pasos marcados." : message);
   }
 
@@ -488,7 +491,7 @@ const edgePath = (from: Point, to: Point) => {
 const ERROR_HEIGHT = 44;
 
 /** The SVG canvas. Each node is a focusable control: arrows move it, Enter opens its settings. */
-function FlowCanvas({
+export function FlowCanvas({
   canvas,
   apps,
   errors,
@@ -496,7 +499,7 @@ function FlowCanvas({
 }: {
   canvas: Canvas;
   apps: FlowApp[];
-  errors: Record<string, string>;
+  errors: ReadonlyMap<string, string>;
   onChange: (next: Canvas, touched?: string) => void;
 }) {
   const [selected, setSelected] = useState<string>();
@@ -516,7 +519,7 @@ function FlowCanvas({
   }, [focusId]);
 
   const bounds = useMemo(() => {
-    const points = Object.values(canvas.positions);
+    const points = [...canvas.positions.values()];
     return {
       width: Math.max(...points.map((point) => point.x + NODE_WIDTH), NODE_WIDTH) + PADDING,
       height: Math.max(...points.map((point) => point.y + NODE_HEIGHT), NODE_HEIGHT) + PADDING + ERROR_HEIGHT,
@@ -548,7 +551,7 @@ function FlowCanvas({
 
   const pointerDown = (id: string) => (event: PointerEvent<SVGGElement>) => {
     if (event.button !== 0) return;
-    const origin = canvas.positions[id];
+    const origin = canvas.positions.get(id);
     if (!origin) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = { id, start: { x: event.clientX, y: event.clientY }, origin, moved: false };
@@ -560,7 +563,7 @@ function FlowCanvas({
     const dy = event.clientY - current.start.y;
     if (!current.moved && Math.hypot(dx, dy) < 4) return;
     current.moved = true;
-    const at = canvas.positions[current.id] ?? current.origin;
+    const at = canvas.positions.get(current.id) ?? current.origin;
     onChange(moveNode(canvas, current.id, { x: current.origin.x + dx - at.x, y: current.origin.y + dy - at.y }));
   };
   const pointerUp = (id: string) => () => {
@@ -604,8 +607,8 @@ function FlowCanvas({
             </marker>
           </defs>
           {canvas.spec.edges.map((edge) => {
-            const from = canvas.positions[edge.from];
-            const to = canvas.positions[edge.to];
+            const from = canvas.positions.get(edge.from);
+            const to = canvas.positions.get(edge.to);
             if (!from || !to) return null;
             const { d, mid } = edgePath(from, to);
             const label = edgeLabel(canvas.spec, edge.from, edge.to);
@@ -625,10 +628,10 @@ function FlowCanvas({
             );
           })}
           {canvas.spec.nodes.map((node) => {
-            const at = canvas.positions[node.id];
+            const at = canvas.positions.get(node.id);
             if (!at) return null;
             const info = kinds[node.kind];
-            const error = errors[node.id];
+            const error = errors.get(node.id);
             const errorId = `${hintId}-${node.id}-error`;
             return (
               // biome-ignore lint/a11y/useSemanticElements: an SVG node cannot be a <button>; the role, the tab stop, and the keys make it one.
@@ -692,7 +695,7 @@ function FlowCanvas({
           canvas={canvas}
           node={editingNode}
           apps={apps}
-          error={errors[editingNode.id]}
+          error={errors.get(editingNode.id)}
           onChange={onChange}
           onRenamed={(id) => {
             setEditing((current) => current && { ...current, id });

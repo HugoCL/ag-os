@@ -19,11 +19,13 @@ import {
   layout,
   moveNode,
   NODE_HEIGHT,
+  parseLayout,
   placeNodes,
   removeNode,
   renameNode,
   replaceNode,
   STEP,
+  serializeLayout,
   setTrigger,
   stateOf,
   stepStates,
@@ -142,7 +144,7 @@ test("a step added after a node that is gone is added unconnected", () => {
   const { canvas, id } = addNode(fresh(), "delay", "borrado");
   assert.equal(id, "espera");
   assert.deepEqual(canvas.spec.edges, []);
-  assert.ok(canvas.positions.espera);
+  assert.ok(canvas.positions.get("espera"));
 });
 
 test("removing an edge or a node drops the branch cases and the default that used it", () => {
@@ -155,7 +157,7 @@ test("removing an edge or a node drops the branch cases and the default that use
   });
   const removed = removeNode(flow, "espera");
   assert.deepEqual(node(removed, "bifurcacion"), { id: "bifurcacion", kind: "branch", cases: [], default: "app-2" });
-  assert.equal(removed.positions.espera, undefined);
+  assert.equal(removed.positions.get("espera"), undefined);
   assert.equal(
     removed.spec.edges.some((edge) => edge.from === "espera" || edge.to === "espera"),
     false,
@@ -166,7 +168,7 @@ test("renaming a step renames its edges, cases, references, and position", () =>
   const flow = ticket09();
   const renamed = renameNode(flow, "leer", "lista");
   kernelAccepts(renamed);
-  assert.deepEqual(renamed.positions.lista, flow.positions.leer);
+  assert.deepEqual(renamed.positions.get("lista"), flow.positions.get("leer"));
   assert.equal(JSON.stringify(renamed.spec).includes('"leer"'), false);
   assert.equal(idProblem(flow.spec, "leer", "espera"), "Ya hay un paso con ese nombre.");
   assert.equal(idProblem(flow.spec, "leer", ""), "Escribe un nombre.");
@@ -189,11 +191,11 @@ test("arrow keys move the focused node, Shift moves it farther, and nothing move
   assert.deepEqual(keyMove("ArrowRight", false), { x: STEP, y: 0 });
   assert.deepEqual(keyMove("ArrowDown", true), { x: 0, y: BIG_STEP });
   assert.equal(keyMove("Enter", false), undefined);
-  const before = flow.positions.leer;
+  const before = flow.positions.get("leer");
   assert.ok(before);
   const moved = moveNode(flow, "leer", { x: STEP, y: -STEP });
-  assert.deepEqual(moved.positions.leer, { x: before.x + STEP, y: before.y - STEP });
-  assert.deepEqual(moveNode(flow, "inicio", { x: -10_000, y: -10_000 }).positions.inicio, { x: 0, y: 0 });
+  assert.deepEqual(moved.positions.get("leer"), { x: before.x + STEP, y: before.y - STEP });
+  assert.deepEqual(moveNode(flow, "inicio", { x: -10_000, y: -10_000 }).positions.get("inicio"), { x: 0, y: 0 });
   assert.equal(moveNode(flow, "nada", { x: STEP, y: 0 }), flow);
 });
 
@@ -201,12 +203,21 @@ test("a computed layout puts each step below every step before it, and a saved p
   const flow = ticket09();
   const placed = layout(flow.spec);
   for (const edge of flow.spec.edges) {
-    assert.ok((placed[edge.from]?.y ?? 0) + NODE_HEIGHT < (placed[edge.to]?.y ?? 0), `${edge.from} -> ${edge.to}`);
+    assert.ok(
+      (placed.get(edge.from)?.y ?? 0) + NODE_HEIGHT < (placed.get(edge.to)?.y ?? 0),
+      `${edge.from} -> ${edge.to}`,
+    );
   }
-  const saved = placeNodes(flow.spec, { leer: { x: 500, y: 40 }, gone: { x: 1, y: 1 } });
-  assert.deepEqual(saved.leer, { x: 500, y: 40 });
-  assert.equal(saved.gone, undefined);
-  assert.deepEqual(saved.espera, placed.espera);
+  const saved = placeNodes(
+    flow.spec,
+    new Map([
+      ["leer", { x: 500, y: 40 }],
+      ["gone", { x: 1, y: 1 }],
+    ]),
+  );
+  assert.deepEqual(saved.get("leer"), { x: 500, y: 40 });
+  assert.equal(saved.get("gone"), undefined);
+  assert.deepEqual(saved.get("espera"), placed.get("espera"));
 });
 
 test("the kernel's refusal appears next to the node it is about, and a flow-level one next to none", () => {
@@ -271,4 +282,19 @@ test("a constant keeps its type, a bad number or JSON is refused, and every step
   assert.equal(edgeLabel(ticket09().spec, "bifurcacion", "espera"), "Caso 1");
   assert.equal(edgeLabel(ticket09().spec, "bifurcacion", "app-2"), "Si no");
   assert.equal(edgeLabel(ticket09().spec, "leer", "bifurcacion"), undefined);
+});
+
+test("a node named __proto__ gets its own position, through layout, a move, a rename, and a saved layout", () => {
+  const at = (positions: Canvas["positions"], id: string) => positions.get(id);
+  let canvas = renameNode(addNode(fresh(), "delay", "inicio").canvas, "espera", "__proto__");
+  assert.deepEqual(at(canvas.positions, "__proto__"), at(layout(canvas.spec), "__proto__"));
+  assert.ok(at(layout(canvas.spec), "__proto__"), "layout places the node");
+  canvas = moveNode(canvas, "__proto__", { x: STEP, y: 0 });
+  assert.equal(at(canvas.positions, "__proto__")?.x, (at(layout(canvas.spec), "__proto__")?.x ?? 0) + STEP);
+  const saved = parseLayout(serializeLayout(canvas.positions));
+  assert.deepEqual(at(placeNodes(canvas.spec, saved), "__proto__"), at(canvas.positions, "__proto__"));
+  assert.equal(at(removeNode(canvas, "__proto__").positions, "__proto__"), undefined);
+  // A saved layout that is not an object of points places nothing.
+  assert.equal(parseLayout("[1]"), undefined);
+  assert.deepEqual([...(parseLayout('{"a":{"x":1},"b":{"x":1,"y":2}}') ?? [])], [["b", { x: 1, y: 2 }]]);
 });

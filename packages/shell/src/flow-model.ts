@@ -16,8 +16,12 @@ import type { IconName } from "./ui/icons.ts";
 export type { BranchCase, Comparison, FlowArgument, FlowNode, FlowReference, FlowSpec };
 export type NodeKind = FlowNode["kind"];
 export type Point = { x: number; y: number };
-/** A flow on the canvas: the spec the kernel saves, and where each node sits for this viewer. */
-export type Canvas = { spec: FlowSpec; positions: Record<string, Point> };
+/**
+ * A flow on the canvas: the spec the kernel saves, and where each node sits for this viewer. Every dictionary keyed by
+ * a node id is a Map, because an id such as `__proto__` is valid in the kernel and breaks a plain object.
+ */
+export type Canvas = { spec: FlowSpec; positions: ReadonlyMap<string, Point> };
+type Positions = Canvas["positions"];
 export type FlowApp = { id: string; name: string; methods?: { name: string; params: string[] }[] };
 
 export const NODE_WIDTH = 216;
@@ -120,7 +124,7 @@ export const successors = (spec: FlowSpec, id: string) =>
   spec.edges.filter((edge) => edge.from === id).map((edge) => edge.to);
 
 /** Each node's layer is its longest path from a root, so every edge points down. Layers are centred on the widest. */
-export function layout(spec: FlowSpec): Record<string, Point> {
+export function layout(spec: FlowSpec): Map<string, Point> {
   const incoming = incomingOf(spec);
   const depth = new Map<string, number>();
   const visiting = new Set<string>();
@@ -137,35 +141,55 @@ export function layout(spec: FlowSpec): Record<string, Point> {
   };
   const layers = Map.groupBy(spec.nodes, (node) => depthOf(node.id));
   const widest = Math.max(1, ...[...layers.values()].map((layer) => layer.length));
-  const positions: Record<string, Point> = {};
+  const positions = new Map<string, Point>();
   for (const [row, layer] of layers) {
     const offset = ((widest - layer.length) * (NODE_WIDTH + GAP_X)) / 2;
     layer.forEach(({ id }, column) => {
-      positions[id] = {
+      positions.set(id, {
         x: PADDING + offset + column * (NODE_WIDTH + GAP_X),
         y: PADDING + row * (NODE_HEIGHT + GAP_Y),
-      };
+      });
     });
   }
   return positions;
 }
 
 /** The saved positions of nodes that still exist, over the computed layout for the rest. */
-export function placeNodes(spec: FlowSpec, saved: Record<string, Point> | undefined): Record<string, Point> {
+export function placeNodes(spec: FlowSpec, saved: Positions | undefined): Map<string, Point> {
   const positions = layout(spec);
   for (const node of spec.nodes) {
-    const point = saved?.[node.id];
-    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) positions[node.id] = point;
+    const point = saved?.get(node.id);
+    if (point) positions.set(node.id, point);
   }
   return positions;
+}
+
+const isPoint = (value: unknown): value is Point =>
+  typeof value === "object" &&
+  value !== null &&
+  Number.isFinite((value as Point).x) &&
+  Number.isFinite((value as Point).y);
+
+/** A layout as this viewer's browser stores it: an object of points by node id. */
+export const serializeLayout = (positions: Positions) => JSON.stringify(Object.fromEntries(positions));
+
+/** The points of a stored layout, or `undefined` when it is not one. JSON.parse keeps `__proto__` as an own key. */
+export function parseLayout(raw: string): Map<string, Point> | undefined {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    return new Map(Object.entries(value).filter((entry): entry is [string, Point] => isPoint(entry[1])));
+  } catch {
+    return undefined;
+  }
 }
 
 const overlaps = (a: Point, b: Point) =>
   Math.abs(a.x - b.x) < NODE_WIDTH + GAP_X / 2 && Math.abs(a.y - b.y) < NODE_HEIGHT + GAP_Y / 2;
 
 /** The first spot at or to the right of `near` that no node covers. */
-export function freeSpot(positions: Record<string, Point>, near: Point): Point {
-  const taken = Object.values(positions);
+export function freeSpot(positions: Positions, near: Point): Point {
+  const taken = [...positions.values()];
   let spot = near;
   while (taken.some((point) => overlaps(point, spot))) spot = { x: spot.x + NODE_WIDTH + GAP_X, y: spot.y };
   return spot;
@@ -189,10 +213,10 @@ export function keyMove(key: string, shift: boolean): Point | undefined {
 }
 
 export function moveNode(canvas: Canvas, id: string, by: Point): Canvas {
-  const at = canvas.positions[id];
+  const at = canvas.positions.get(id);
   if (!at) return canvas;
   const next = { x: Math.max(0, at.x + by.x), y: Math.max(0, at.y + by.y) };
-  return { ...canvas, positions: { ...canvas.positions, [id]: next } };
+  return { ...canvas, positions: new Map(canvas.positions).set(id, next) };
 }
 
 /** Adds a node. A step added after another node is connected from it and placed below it. */
@@ -200,8 +224,8 @@ export function addNode(canvas: Canvas, kind: NodeKind, wanted?: string): { canv
   const id = nextId(canvas.spec, kind);
   // A node that is gone, such as one just deleted, connects nothing.
   const after = canvas.spec.nodes.some((node) => node.id === wanted) ? wanted : undefined;
-  const parent = after === undefined ? undefined : canvas.positions[after];
-  const lowest = Math.max(PADDING - NODE_HEIGHT - GAP_Y, ...Object.values(canvas.positions).map((point) => point.y));
+  const parent = after === undefined ? undefined : canvas.positions.get(after);
+  const lowest = Math.max(PADDING - NODE_HEIGHT - GAP_Y, ...[...canvas.positions.values()].map((point) => point.y));
   const near = parent
     ? { x: parent.x, y: parent.y + NODE_HEIGHT + GAP_Y }
     : { x: PADDING, y: lowest + NODE_HEIGHT + GAP_Y };
@@ -210,7 +234,8 @@ export function addNode(canvas: Canvas, kind: NodeKind, wanted?: string): { canv
     nodes: [...canvas.spec.nodes, blankNode(kind, id)],
     edges: after === undefined ? canvas.spec.edges : [...canvas.spec.edges, { from: after, to: id }],
   };
-  return { canvas: { spec, positions: { ...canvas.positions, [id]: freeSpot(canvas.positions, near) } }, id };
+  const positions = new Map(canvas.positions).set(id, freeSpot(canvas.positions, near));
+  return { canvas: { spec, positions }, id };
 }
 
 /** Swaps the kind of the flow's trigger and keeps its id and its edges. */
@@ -245,7 +270,8 @@ export function removeNode(canvas: Canvas, id: string): Canvas {
     nodes: canvas.spec.nodes.filter((node) => node.id !== id),
     edges: canvas.spec.edges.filter((edge) => edge.from !== id && edge.to !== id),
   });
-  const { [id]: _, ...positions } = canvas.positions;
+  const positions = new Map(canvas.positions);
+  positions.delete(id);
   return { spec, positions };
 }
 
@@ -305,14 +331,14 @@ export function renameNode(canvas: Canvas, from: string, to: string): Canvas {
         return { ...node, id };
     }
   });
-  const { [from]: at, ...positions } = canvas.positions;
+  const positions = new Map([...canvas.positions].map(([id, point]) => [swap(id), point]));
   return {
     spec: {
       ...canvas.spec,
       nodes,
       edges: canvas.spec.edges.map((edge) => ({ from: swap(edge.from), to: swap(edge.to) })),
     },
-    positions: at ? { ...positions, [to]: at } : positions,
+    positions,
   };
 }
 
@@ -554,7 +580,7 @@ export const runStates: Record<string, StateInfo> = {
 };
 
 export const stateOf = (table: Record<string, StateInfo>, state: string): StateInfo =>
-  table[state] ?? { label: state, icon: "circle", tone: "neutral" };
+  (Object.hasOwn(table, state) ? table[state] : undefined) ?? { label: state, icon: "circle", tone: "neutral" };
 
 /** A run that can still change, so its view refreshes. */
 export const runIsOpen = (state: string) => state === "active" || state === "waiting" || state === "paused";
