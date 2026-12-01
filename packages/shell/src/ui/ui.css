@@ -1,5 +1,47 @@
 /* The Shell's primitives. Every colour, font, radius and shadow is a token from the preset; re-theme there, not here. */
 
+/* The page's base rules. A cascade layer ranks them below every rule outside it, so any component wins. */
+@layer base {
+  @font-face {
+    font-family: "Instrument Sans";
+    src: url("../../fonts/InstrumentSans-Variable.woff2") format("woff2");
+    font-weight: 400 700;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Geist Mono";
+    src: url("../../fonts/GeistMono-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-display: swap;
+  }
+
+  :root {
+    color-scheme: light dark;
+    background: var(--background);
+    color: var(--foreground);
+    font: var(--text-base) / 1.55 var(--font-sans);
+  }
+  :root[data-mode="light"] {
+    color-scheme: light;
+  }
+  :root[data-mode="dark"] {
+    color-scheme: dark;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+  }
+  :focus-visible {
+    outline: 3px solid var(--ring);
+    outline-offset: 3px;
+  }
+}
+
 [class^="ag-"],
 [class*=" ag-"] {
   box-sizing: border-box;
@@ -456,6 +498,20 @@
 .ag-select-option .ag-hint {
   font-weight: 400;
 }
+/* A field's list is as wide as its field, and a long option wraps inside it rather than leaving the panel. */
+.ag-select-field > .ag-select-list {
+  max-width: 100%;
+}
+.ag-select-field .ag-select-option {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ag-select-option > .ag-choice-text {
+  min-width: 0;
+}
+.ag-select-option > .ag-icon {
+  flex: none;
+}
 .ag-select-option[aria-disabled="true"] {
   color: var(--muted-foreground);
   cursor: not-allowed;
@@ -478,9 +534,12 @@
   justify-content: space-between;
   gap: var(--space-3);
 }
+/* A long word in the title or description wraps, so it never pushes the header's action out of the card. */
 .ag-card-heading {
   display: grid;
   gap: 0.125rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ag-card-title {
   margin: 0;
@@ -580,9 +639,10 @@
   display: inline-flex;
   flex-wrap: wrap;
   justify-self: start;
+  --ag-tablist-inset: calc(var(--space-1) * 0.75);
   gap: 0.125rem;
-  padding: 0.1875rem;
-  border-radius: calc(var(--radius) + 0.1875rem);
+  padding: var(--ag-tablist-inset);
+  border-radius: calc(var(--radius) + var(--ag-tablist-inset));
   background: var(--secondary);
 }
 .ag-tab,
@@ -805,6 +865,62 @@
   outline-offset: 2px;
 }
 
+/* ---------- AppCard ---------- */
+.ag-app {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  transition: border-color 0.15s;
+}
+.ag-app:hover {
+  border-color: var(--input);
+}
+.ag-app-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: var(--radius);
+  background: var(--secondary);
+  color: var(--foreground);
+  font: 600 1rem / 1 var(--font-heading);
+  letter-spacing: -0.02em;
+}
+.ag-app-main {
+  display: grid;
+  flex: 1;
+  gap: 0.125rem;
+  min-width: 0;
+}
+/* A name can be one long word; it wraps inside the card instead of running past the panel. */
+.ag-app-link {
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+a.ag-app-link:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+}
+.ag-app-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.ag-app-actions {
+  display: flex;
+  gap: 0.125rem;
+}
+
 /* ---------- ShellFrame, Rail ---------- */
 /* The document scrolls, not the panel: the chat follows the stream on the page and the composer is sticky. */
 .ag-shell {
@@ -825,7 +941,6 @@
   height: 100dvh;
   overflow-y: auto;
 }
-/* Every box property is set here, because the old theme still styles every main element. */
 .ag-shell-panel {
   display: flex;
   flex-direction: column;
@@ -1598,6 +1713,7 @@
   border-radius: var(--radius-full);
   background: var(--primary);
   color: var(--primary-foreground);
+  font: inherit;
   cursor: pointer;
   transition: opacity 0.15s;
 }

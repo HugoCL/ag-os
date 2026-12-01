@@ -55,14 +55,14 @@ export function AgentList({
   return (
     <section className="agents" aria-labelledby="agents-heading">
       <h1 id="agents-heading">Agentes</h1>
-      <p className="muted">Cada agente está pensado para un propósito. Tu organización elige cuáles puedes usar.</p>
+      <p className="ag-muted">Cada agente está pensado para un propósito. Tu organización elige cuáles puedes usar.</p>
       {startFailed && <p role="alert">No se pudo iniciar el chat.</p>}
       {listing && "failed" in listing ? (
         <p role="alert">No se pudieron cargar los agentes.</p>
       ) : !agents ? (
         <p role="status">Cargando agentes…</p>
       ) : agents.length === 0 ? (
-        <p className="muted">Tu organización no tiene agentes disponibles.</p>
+        <p className="ag-muted">Tu organización no tiene agentes disponibles.</p>
       ) : (
         <ul className="agent-cards">
           {agents.map((agent) => (
@@ -73,7 +73,7 @@ export function AgentList({
               </div>
               <p>{agent.summary}</p>
               {(agent.sources.length > 0 || agent.unavailableSources > 0) && (
-                <p className="agent-sources muted">
+                <p className="agent-sources ag-muted">
                   {agent.sources.length > 0 &&
                     `Funciona mejor con ${agent.sources.map(({ label }) => label).join(", ")}.`}
                   {agent.sources.length > 0 && agent.unavailableSources > 0 && " "}

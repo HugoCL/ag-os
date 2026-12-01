@@ -1,6 +1,6 @@
 # ag-os architecture
 
-This document explains the kernel design built in `.scratch/kernel-spine/`, which covers the kernel, its two runtime drivers, sign-in, and the audit log. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. The Shell, the Agent adapter, read-only MCP sources, app drafts, chat snapshot sharing, and the App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. Sharing of sourced work and live app shares are specified in `.scratch/read-through-sharing/spec.md`, with ADRs 0017 and 0018. The Agent marketplace is specified in `.scratch/agent-marketplace/spec.md`, with ADR 0019.
+This document explains the kernel design built in `.scratch/kernel-spine/`, which covers the kernel, its two runtime drivers, sign-in, and the audit log. The decisions behind it are in `docs/adr/`, and the words are in `GLOSSARY.md`. The Shell, the Agent adapter, read-only MCP sources, app drafts, chat snapshot sharing, and the App Gateway are specified in `.scratch/chat-shell/spec.md` and ADRs 0013 to 0015. Sharing of sourced work and live app shares are specified in `.scratch/read-through-sharing/spec.md`, with ADRs 0017 and 0018. The Agent marketplace is specified in `.scratch/agent-marketplace/spec.md`, with ADR 0019. The Shell's look, the Precise design system, is specified in `.scratch/design-system/spec.md`, with ADR 0016.
 
 ## What the kernel protects
 
@@ -46,7 +46,7 @@ ag-os runs code that an agent wrote and that nobody reviewed. That code is untru
 | `packages/guest` | The code that runs next to the app inside a sandbox and builds its `env`. |
 | `packages/cli` | `agos`, the command line client of the API. Every live check in the tickets drives the kernel through it. |
 | `packages/agent` | OpenAI-compatible model adapter, streaming replies, `UiSurface` and `AppSpec` schemas, and bounded tools (`displayUi`, `proposeApp`, `readApprovedSources`). |
-| `packages/shell` | The Spanish React web interface built with Vite, theme presets, chat history, source picker, draft and app views, and sharing UI. |
+| `packages/shell` | The Spanish React web interface built with Vite: theme presets, the components in `src/ui/` that read the presets' tokens, chat history, source picker, draft and app views, and sharing UI. |
 
 The toolchain is small on purpose. Node 26 runs server and CLI TypeScript files directly with no build step. As a browser-only exception recorded in [ADR 0013](adr/0013-shell-transport-and-agent-authority.md), Vite builds the static assets for `packages/shell`, and `pnpm check` runs that build. Tests use `node:test`. SQLite is `node:sqlite`. Each dependency is a supply chain risk in a security product, so a new one needs a reason in its pull request.
 

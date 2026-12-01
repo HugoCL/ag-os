@@ -49,6 +49,18 @@ test("the bar names the destination", () => {
   assert.equal(title({ kind: "chat", chatId: "c9" }), "Chat", "a chat missing from the list");
   assert.equal(title({ kind: "app", appId: "a1" }), "Inventario de bodega");
   assert.equal(destinationTitle({ kind: "app", appId: "a1" }, chats, undefined), "App", "the app list still loading");
+  const opened = { id: "a1", title: "Bodega central" };
+  assert.equal(
+    destinationTitle({ kind: "app", appId: "a1" }, chats, undefined, opened),
+    "Bodega central",
+    "a direct link names the app once it loads, while the list is still loading or failed",
+  );
+  assert.equal(destinationTitle({ kind: "app", appId: "a1" }, chats, apps, opened), "Bodega central");
+  assert.equal(
+    destinationTitle({ kind: "app", appId: "a2" }, chats, undefined, opened),
+    "App",
+    "another app's title never names this one",
+  );
   assert.equal(title({ kind: "apps" }), "Apps");
   assert.equal(title({ kind: "agents" }), "Agentes");
   assert.equal(title({ kind: "new-chat", appBrief: true }), "Nuevo chat");
