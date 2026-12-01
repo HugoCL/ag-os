@@ -85,6 +85,8 @@ type View = {
   decide: () => AccessDecision;
   /** The read set of the last render. Until one ends, the whole App. */
   reads: ChangeSet;
+  /** The resources that the App held a grant to when the last render started, or when the live view opened. */
+  granted: ReadonlySet<string>;
   /** A write met the read set and no push has settled it. */
   marked: boolean;
   timer: NodeJS.Timeout | undefined;
@@ -107,6 +109,17 @@ function sameSequences(before: ChangeSequences, after: ChangeSequences) {
     if (after.resources.get(id) !== value) return false;
   }
   return true;
+}
+
+/**
+ * Whether a write set reaches the read set of a live view. A whole-App read set stands for any resource that the App
+ * may have read, which is only those it holds a grant to: a write of another App elsewhere in the org reaches nothing.
+ * A grant or a revoke is a write of the App itself, so it refreshes the view, and the next render resolves them again.
+ */
+function reaches(write: ChangeSet, view: View) {
+  if (!meets(write, view.reads)) return false;
+  if (write.appId === view.app || !view.reads.entries.some(({ kind }) => kind === "app")) return true;
+  return write.entries.some((entry) => "resourceId" in entry && view.granted.has(entry.resourceId));
 }
 
 function reasonOf(decision: Extract<AccessDecision, { status: "denied" }>): LiveLossReason {
@@ -199,6 +212,12 @@ export class LiveHub {
     ) {
       return "limit";
     }
+    let granted: ReadonlySet<string>;
+    try {
+      granted = new Set(this.#options.sequences(user.orgId, app).resources.keys());
+    } catch {
+      granted = new Set();
+    }
     const id = randomUUID();
     this.#options.audit(user.orgId, "live_view.start", id, { appId: app }, user.id);
     if (replaced) this.#endView(replaced, "replaced", false);
@@ -208,6 +227,7 @@ export class LiveHub {
       app,
       decide,
       reads: { orgId: user.orgId, appId: app, entries: [{ kind: "app" }] },
+      granted,
       marked: false,
       timer: undefined,
       rendering: 0,
@@ -244,6 +264,7 @@ export class LiveHub {
     } catch {
       return undefined;
     }
+    view.granted = new Set(before.resources.keys());
     const number = ++view.started;
     view.rendering++;
     let done = false;
@@ -276,7 +297,7 @@ export class LiveHub {
   /** A write set committed. Each live view whose last render read something it changed starts its window. */
   written(writeSet: ChangeSet): void {
     for (const view of this.#views.values()) {
-      if (!meets(writeSet, view.reads)) continue;
+      if (!reaches(writeSet, view)) continue;
       view.marked = true;
       if (view.rendering === 0) this.#schedule(view);
     }

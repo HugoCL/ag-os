@@ -396,6 +396,27 @@ test("a failed render of a live view with no read set uses the whole App", () =>
   assert.deepEqual(ana.stale(), [{ type: "stale", live }]);
 });
 
+test("a live view that reads the whole App refreshes for a write of another App only to a resource it holds a grant to", () => {
+  const { hub, tab } = setup();
+  const ana = tab();
+  const never = ana.open();
+  const failed = tab(person("ben"), "session-b");
+  const live = failed.open();
+  const render = hub.beginRender(live, binding("session-b"), ORG, APP);
+  assert.ok(render);
+  render.fail();
+  // Another App writes a resource that this App holds no grant to, in the same org.
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r9", hash: "k1" }, "app-2" as AppId));
+  mock.timers.tick(1_000);
+  assert.deepEqual(ana.stale(), []);
+  assert.deepEqual(failed.stale(), []);
+  // The control: the same App writes `r1`, which this App holds a grant to.
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r1", hash: "k1" }, "app-2" as AppId));
+  mock.timers.tick(100);
+  assert.deepEqual(ana.stale(), [{ type: "stale", live: never }]);
+  assert.deepEqual(failed.stale(), [{ type: "stale", live }]);
+});
+
 test("a render that ended after a newer one does not replace its read set", () => {
   const { hub, tab } = setup();
   const ana = tab();
