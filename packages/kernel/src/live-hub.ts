@@ -123,14 +123,15 @@ function sameSequences(before: ChangeSequences, after: ChangeSequences) {
 }
 
 /**
- * Whether a write set reaches the read set of a live view. A whole-App read set stands for any resource that the App
- * may have read, which is only those it holds a grant to: a write of another App elsewhere in the org reaches nothing.
- * A grant or a revoke is a write of the App itself, so it refreshes the view and its grants are taken again then.
+ * Whether a write set reaches the read set of a live view. A write of another App reaches it only through a resource
+ * that the App holds a grant to now: a whole-App read set stands for any such resource, and an exact one may name a
+ * resource whose grant ended after its render. A grant or a revoke is a write of the App itself, so it refreshes the
+ * view and its grants are taken again then.
  */
 function reaches(write: ChangeSet, view: View) {
-  if (!meets(write, view.reads)) return false;
-  if (write.appId === view.app || !view.reads.entries.some(({ kind }) => kind === "app")) return true;
-  return write.entries.some((entry) => "resourceId" in entry && view.granted.has(entry.resourceId));
+  if (write.appId === view.app) return meets(write, view.reads);
+  const granted = write.entries.filter((entry) => "resourceId" in entry && view.granted.has(entry.resourceId));
+  return granted.length > 0 && meets({ ...write, entries: granted }, view.reads);
 }
 
 function reasonOf(decision: Extract<AccessDecision, { status: "denied" }>): LiveLossReason {

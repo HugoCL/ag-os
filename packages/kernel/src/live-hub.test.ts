@@ -480,6 +480,48 @@ test("a revoke stops a whole-App live view from refreshing for that resource, th
   ]);
 });
 
+test("a revoke stops a live view from refreshing for a resource its last render read, though the reload failed", () => {
+  const OTHER = "app-2" as AppId;
+  for (const revoked of [true, false]) {
+    // The control keeps the grant, and the same writes refresh the view.
+    mock.timers.reset();
+    const { hub, tab, sequences } = setup();
+    sequences.resources.set("r2", 0);
+    const ana = tab();
+    const live = ana.open();
+    const reads = new ChangeSetBuilder(ORG, APP);
+    reads.add({ kind: "kv-key", resourceId: "r1", hash: "k1" });
+    reads.add({ kind: "kv-key", resourceId: "r2", hash: "k2" });
+    ana.render(live, reads.seal());
+    if (revoked) sequences.resources.delete("r1");
+    sequences.app++;
+    hub.written(writeOf({ kind: "app" }));
+    mock.timers.tick(100);
+    assert.equal(ana.stale().length, 1);
+    // The reload fails, so the read set stays the one of the last render.
+    const render = hub.beginRender(live, binding(), ORG, APP);
+    assert.ok(render);
+    render.fail();
+    hub.written(writeOf({ kind: "kv-key", resourceId: "r1", hash: "k1" }, OTHER));
+    mock.timers.tick(1_000);
+    // A write that changes the read `r1` key and another key of `r2`, which the render did not read.
+    const mixed = new ChangeSetBuilder(ORG, OTHER);
+    mixed.add({ kind: "kv-key", resourceId: "r1", hash: "k1" });
+    mixed.add({ kind: "kv-key", resourceId: "r2", hash: "other" });
+    hub.written(mixed.seal());
+    mock.timers.tick(1_000);
+    assert.equal(
+      ana.stale().length,
+      revoked ? 1 : 3,
+      revoked ? "a write to the revoked resource refreshes nothing" : "the control refreshes",
+    );
+    // A resource that the App still holds a grant to refreshes the view either way.
+    hub.written(writeOf({ kind: "kv-key", resourceId: "r2", hash: "k2" }, OTHER));
+    mock.timers.tick(100);
+    assert.equal(ana.stale().length, revoked ? 2 : 4);
+  }
+});
+
 test("a render that ended after a newer one does not replace its read set", () => {
   const { hub, tab } = setup();
   const ana = tab();
