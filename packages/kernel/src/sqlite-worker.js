@@ -130,7 +130,7 @@ async function run({ path, lockPath, mode, args, changeSetLimit }) {
     }
     db.setAuthorizer((action, first, second) => {
       if (READ.has(action)) {
-        if (readOnly && action === sqlite.SQLITE_READ && first) {
+        if (readOnly && action === sqlite.SQLITE_READ && typeof first === "string") {
           // `dbstat` and `sqlite_dbpage` read the pages of every table, so a read of them depends on the whole App.
           if (WHOLE_DATABASE_READS.has(first.toLowerCase())) wholeApp = true;
           else addTable(first);
@@ -139,7 +139,7 @@ async function run({ path, lockPath, mode, args, changeSetLimit }) {
       }
       if (!readOnly && WRITE.has(action)) {
         if (SCHEMA_WRITE.has(action)) wholeApp = true;
-        if (DATA_WRITE.has(action) && first) {
+        if (DATA_WRITE.has(action) && typeof first === "string") {
           addTable(first);
           if (action === sqlite.SQLITE_INSERT && !first.toLowerCase().startsWith("sqlite_")) {
             addTable("sqlite_sequence");

@@ -483,6 +483,13 @@ test("SQLite changes match view reads, schema aliases, sequence and stats", asyn
   assert.ok(meets(insert, table));
   assert.ok(meets(insert, view));
   assert.ok(meets(insert, await query("SELECT * FROM sqlite_sequence")));
+  // SQLite accepts an empty quoted table name, and it is still a table.
+  await exec('CREATE TABLE "" (valor TEXT)');
+  const empty = await query('SELECT valor FROM ""');
+  assert.notDeepEqual(empty.entries, [], "a read of the table named '' records it");
+  const emptyWrite = await exec(`INSERT INTO "" VALUES ('nuevo')`);
+  assert.notDeepEqual(emptyWrite.entries, [], "a write to the table named '' records it");
+  assert.ok(meets(emptyWrite, empty));
   // `dbstat` reads the pages of every table, so a read of it depends on the whole App.
   assert.ok(meets(insert, await query("SELECT ncell FROM dbstat WHERE name = 'PrivateTable'")));
 
