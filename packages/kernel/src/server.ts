@@ -202,6 +202,39 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
   revokeApiToken(id: unknown) {
     return this.#store.identity.revokeToken(this.#identity(), id);
   }
+  flowCreate(workspaceId: unknown, name: unknown, spec: unknown) {
+    return this.#store.flows.create(this.#scope(), workspaceId, name, spec);
+  }
+  flowUpdate(flowId: unknown, spec: unknown) {
+    return this.#store.flows.update(this.#scope(), flowId, spec);
+  }
+  flowEnable(flowId: unknown, version?: unknown) {
+    return this.#store.flows.enable(this.#scope(), flowId, version);
+  }
+  flowDisable(flowId: unknown) {
+    return this.#store.flows.disable(this.#scope(), flowId);
+  }
+  flowRun(flowId: unknown, input?: unknown) {
+    return this.#store.flows.run(this.#scope(), flowId, input ?? null);
+  }
+  flowRuns(flowId: unknown) {
+    return this.#store.flows.runs(this.#scope(), flowId);
+  }
+  flowShow(runId: unknown) {
+    return this.#store.flows.show(this.#scope(), runId);
+  }
+  flowRetry(runId: unknown) {
+    return this.#store.flows.retry(this.#scope(), runId);
+  }
+  flowDrop(runId: unknown) {
+    return this.#store.flows.drop(this.#scope(), runId);
+  }
+  flowApprove(runId: unknown, stepId: unknown) {
+    return this.#store.flows.approve(this.#scope(), runId, stepId);
+  }
+  flowDeny(runId: unknown, stepId: unknown) {
+    return this.#store.flows.deny(this.#scope(), runId, stepId);
+  }
 }
 
 type ServerOptions = {
@@ -228,6 +261,9 @@ function createControl(options: ServerOptions) {
     throw error;
   }
   const kernel = new Kernel(store, options.drivers ?? {}, options.kernelOptions);
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
   const server = createServer();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
   let retention: NodeJS.Timeout | undefined;
@@ -235,6 +271,7 @@ function createControl(options: ServerOptions) {
     const prune = () => {
       try {
         store.pruneAudit(org);
+        store.flows.prune();
       } catch (error) {
         const detail = error instanceof StoreInputError ? ` ${error.message}` : "";
         console.error(`No se pudo aplicar la retención de auditoría.${detail}`);
@@ -254,6 +291,9 @@ function createControl(options: ServerOptions) {
         });
     } finally {
       try {
+        // Stop admitting steps. One already in flight is recovered on the next start, from its effect marker.
+        store.flows.close();
+        kernel.close();
         await kernel.shutdown();
       } finally {
         try {
@@ -266,6 +306,8 @@ function createControl(options: ServerOptions) {
   }
   async function listen() {
     await store.recoverActions();
+    store.flows.recover();
+    store.flows.pumpInBackground();
     store.chats.recover();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
