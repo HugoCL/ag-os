@@ -165,9 +165,6 @@ export type RunOptions = {
 type Admission = {
   /** This attempt already replaced a process that exited before the App was called. */
   reResolved?: boolean;
-  /** When the workspace is full, stop one idle cached process and try once. A flow step asks for this. */
-  reclaimIdle?: boolean;
-  reclaimed?: boolean;
 };
 
 const NO_INVOCATION = {
@@ -204,9 +201,6 @@ function failure(error: unknown): StoreInputError {
   if (error instanceof DriverInterrupted) return new DriverInterruptedError(message);
   return new StoreInputError(message);
 }
-
-const isWorkspaceLimit = (error: unknown) =>
-  error instanceof StoreInputError && error.message === "Límite de procesos del workspace alcanzado.";
 
 const silent = (error: unknown) =>
   error instanceof StoreInputError &&
@@ -532,40 +526,6 @@ export class Kernel {
   }
 
   /**
-   * Stops one cached process in this App's workspace that has no invocation in flight and nothing draining, so a start
-   * that hit the workspace limit can try again. A process that is still working is left alone.
-   */
-  async #reclaimIdle(scope: Scope, appId: AppId): Promise<boolean> {
-    const { org } = scopeOf(scope);
-    const apps = this.#store.listApps(scope);
-    const wanted = apps.find((item) => item.id === appId);
-    if (!wanted) return false;
-    for (const [key, cached] of this.#apps) {
-      if (!key.startsWith(`${org}:`) || cached.active !== 0 || cached.stopping) continue;
-      const cachedAppId = key.slice(org.length + 1) as AppId;
-      const info = apps.find((item) => item.id === cachedAppId);
-      if (info?.workspaceId !== wanted.workspaceId) continue;
-      let processId: ProcessId;
-      try {
-        processId = await cached.id;
-      } catch {
-        continue;
-      }
-      const running = this.#running.get(processId);
-      if (!running) continue;
-      const draining = [...running.invocations.values()].some(
-        (invocation) => invocation.open || invocation.accepted.size > 0,
-      );
-      if (running.invocations.size > 0 || draining) continue;
-      clearTimeout(cached.timer);
-      if (this.#apps.get(key) === cached) this.#apps.delete(key);
-      await this.stopProcess(cached.scope, processId).catch(() => {});
-      return true;
-    }
-    return false;
-  }
-
-  /**
    * Runs a method of an App in the process that the org keeps for it, and starts one when there is none. The Shell, the
    * App Gateway, and flows share these processes. An error of the App, `busy`, and a refusal leave the process
    * running. It ends when it exits, when an invocation times out, on a violation, or after a minute with no use when
@@ -632,12 +592,6 @@ export class Kernel {
         forget(running);
         return this.runApp(scope, appId, method, args, options, { ...admission, reResolved: true });
       }
-      if (isWorkspaceLimit(error) && admission.reclaimIdle && !admission.reclaimed) {
-        forget(running);
-        if (await this.#reclaimIdle(scope, appId)) {
-          return this.runApp(scope, appId, method, args, options, { ...admission, reclaimed: true });
-        }
-      }
       throw error;
     } finally {
       if (--running.active === 0 && running.expire && this.#apps.get(key) === running) {
@@ -664,25 +618,18 @@ export class Kernel {
     let invocationId = "";
     let unknownWrite = false;
     try {
-      const value = await this.runApp(
-        scope,
-        appId,
-        method,
-        args,
-        {
-          actor,
-          // A process that only flows use goes idle like a Shell one, so finished flows free their slots.
-          expireWhenIdle: true,
-          onInvocation: (id) => {
-            invocationId = id;
-            onInvocation?.(id);
-          },
-          onCall: (record) => {
-            if (isUnknownOutcome(record)) unknownWrite = true;
-          },
+      const value = await this.runApp(scope, appId, method, args, {
+        actor,
+        // A process that only flows use goes idle like a Shell one, so finished flows free their slots.
+        expireWhenIdle: true,
+        onInvocation: (id) => {
+          invocationId = id;
+          onInvocation?.(id);
         },
-        { reclaimIdle: true },
-      );
+        onCall: (record) => {
+          if (isUnknownOutcome(record)) unknownWrite = true;
+        },
+      });
       return { status: "done", value, unknownWrite, invocationId };
     } catch (error) {
       if (error instanceof AppBusyError) return { status: "busy" };

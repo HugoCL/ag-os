@@ -1288,54 +1288,6 @@ test("recovery activates a paused run when blocked runs free their slots, and le
   assert.ok(calls.includes("put"));
 });
 
-test("a flow reclaims an idle process so the next App starts within one workspace slot", async (t) => {
-  const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
-  const driver: RuntimeDriver = {
-    runtime: "container",
-    async spawn() {
-      const { promise, resolve } = Promise.withResolvers<ExitReason>();
-      return {
-        exited: promise,
-        stop: async () => resolve("stopped"),
-        invoke: async (_invocation, method) => {
-          if (method === "init") throw new GuestMethodNotFound();
-          return "ok";
-        },
-      };
-    },
-    async shutdown() {},
-  };
-  const kernel = new Kernel(store, { container: () => driver });
-  t.after(async () => {
-    await kernel.shutdown();
-    await store.close();
-  });
-  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
-    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
-  );
-  const org = store.createOrg();
-  const workspace = store.createWorkspace(org, "Taller");
-  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
-  const first = store.createApp(org, "Primera", workspace.id, bundle.id, "container");
-  const second = store.createApp(org, "Segunda", workspace.id, bundle.id, "container");
-  const flow = store.flows.create(org, workspace.id, "Sigue", {
-    version: 1,
-    nodes: [
-      { id: "start", kind: "trigger.manual" },
-      { id: "a", kind: "app.invoke", appId: first.id, method: "view", arguments: [] },
-      { id: "b", kind: "app.invoke", appId: second.id, method: "view", arguments: [] },
-    ],
-    edges: [
-      { from: "start", to: "a" },
-      { from: "a", to: "b" },
-    ],
-  });
-  await store.flows.enable(org, flow.id);
-  const run = await store.flows.run(org, flow.id, null);
-  assert.equal(run.state, "done");
-  assert.equal(run.steps.find((step) => step.nodeId === "b")?.output, "ok");
-});
-
 test("a busy process is not reclaimed when another flow needs the only slot", async (t) => {
   const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
   let release: () => void = () => {};
