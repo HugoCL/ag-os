@@ -272,11 +272,14 @@ export function createShell(
           if (!body) return;
           if (action === "run") {
             if (Object.keys(body).some((key) => key !== "input")) return response.writeHead(400).end();
-            return sendJson(response, 200, runView(await flows.run(user, flowId, body.input ?? null)));
+            const ran = await flows.run(user, flowId, body.input ?? null);
+            if (!sessionActive()) return response.writeHead(401).end();
+            return sendJson(response, 200, runView(ran));
           }
           if (Object.keys(body).length !== 0) return response.writeHead(400).end();
           if (action === "enable") await flows.enable(user, flowId);
           else flows.disable(user, flowId);
+          if (!sessionActive()) return response.writeHead(401).end();
           return sendJson(response, 200, flows.read(user, flowId));
         }
         return response.writeHead(405).end();
@@ -302,10 +305,13 @@ export function createShell(
               : decision === "approve"
                 ? await flows.approve(user, runId, stepId)
                 : await flows.deny(user, runId, stepId);
+        if (!sessionActive()) return response.writeHead(401).end();
         return sendJson(response, 200, runView(run));
       }
       return response.writeHead(404).end();
     } catch (error) {
+      // An action can end after the session did. Ask again before any other answer, as the Shell App route does.
+      if (!sessionActive()) return response.writeHead(401).end();
       if (!(error instanceof StoreInputError)) throw error;
       if (error.message === FLOW_UNAVAILABLE) return sendJson(response, 404, { error: FLOW_UNAVAILABLE });
       return sendJson(response, 409, { error: error.message });
