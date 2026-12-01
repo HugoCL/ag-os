@@ -862,7 +862,7 @@ const flowRow = (db: DatabaseSync, orgId: string, workspaceId: string, id: strin
   ).run(orgId, id, workspaceId, id);
 };
 
-test("one growth helper bumps an App only when a grant, a seed, a flow link, or a sourced flow grows its requirements", (t) => {
+test("one growth helper bumps an App only when a grant, a seed, or a flow link grows its requirements", (t) => {
   const f = fixture(t);
   const { appId: writer } = sourcedApp(f);
   const own = requirementsOf(f.db, f.org, { kind: "app", id: writer });
@@ -893,30 +893,22 @@ test("one growth helper bumps an App only when a grant, a seed, a flow link, or 
 
   const downstream = plainApp(f, "Abajo");
   flowRow(f.db, f.org, f.workspace.id, "flow");
-  applyGrowth(f.db, f.org, { kind: "flow-link", upstreamAppId: writer, downstreamAppId: downstream.id }, () => {
-    f.db
-      .prepare(
-        `INSERT INTO flow_link (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
-         VALUES (?, ?, ?, 'flow', 1, 1)`,
-      )
-      .run(f.org, writer, downstream.id);
-  });
+  applyGrowth(
+    f.db,
+    f.org,
+    { kind: "flow-link", links: [{ upstreamAppId: writer, downstreamAppId: downstream.id }] },
+    () => {
+      f.db
+        .prepare(
+          `INSERT INTO flow_link (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
+           VALUES (?, ?, ?, 'flow', 1, 1)`,
+        )
+        .run(f.org, writer, downstream.id);
+    },
+  );
   assert.deepEqual(effectiveRequirements(f.db, f.org, downstream.id), own);
   assert.equal(versionOf(f.db, downstream.id), 1);
   assert.deepEqual(effectiveRequirements(f.db, f.org, writer), own, "control: no link runs back to the upstream App");
-
-  const sourced = plainApp(f, "Encendida");
-  flowRow(f.db, f.org, f.workspace.id, "sourced");
-  applyGrowth(f.db, f.org, { kind: "sourced-flow", appIds: [sourced.id] }, () => {
-    f.db
-      .prepare(
-        `INSERT INTO flow_link (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
-         VALUES (?, ?, ?, 'sourced', 1, 1)`,
-      )
-      .run(f.org, writer, sourced.id);
-  });
-  assert.deepEqual(effectiveRequirements(f.db, f.org, sourced.id), own);
-  assert.equal(versionOf(f.db, sourced.id), 1);
 });
 
 test("growth ends the App session and a cycle of grants and links finishes", (t) => {

@@ -53,10 +53,11 @@ const identifier = (value: unknown, message: string): string => {
   return value;
 };
 
-/** A JSON pointer is empty or starts with `/`, and `~` escapes only as `~0` and `~1`. */
+/** A JSON pointer is empty or starts with `/`, and `~` escapes only as `~0` and `~1`. The empty pointer is the whole document. */
 const pointer = (value: unknown) => {
+  if (value === "") return "";
   const text = identifier(value, "Un argumento tiene un puntero JSON no válido.");
-  if (text !== "" && !text.startsWith("/")) return refuse("Un argumento tiene un puntero JSON no válido.");
+  if (!text.startsWith("/")) return refuse("Un argumento tiene un puntero JSON no válido.");
   for (const token of text.slice(1).split("/")) {
     if (/~(?!0|1)/.test(token)) return refuse("Un argumento tiene un puntero JSON no válido.");
   }

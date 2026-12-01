@@ -27,7 +27,7 @@ import type {
   RuntimeDriver,
   WorkspaceId,
 } from "@ag-os/protocol";
-import { bundlePath, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
+import { bundlePath, DriverInterrupted, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
 import { type SupervisorFrame, SupervisorFrameReader } from "./protocol.ts";
 
 const run = promisify(execFile);
@@ -310,7 +310,7 @@ export class WorkspaceChannel {
           this.#reason ?? (code === 137 || signal === "SIGKILL" || (code === 134 && sawHeapOom) ? "oom" : "exited");
         this.#ready?.reject(new GuestError(reason === "exited" ? "start_failed" : reason, "La app no pudo iniciar."));
         for (const pending of [...this.#loads.values(), ...this.#invokes.values()]) {
-          pending.reject(new GuestError("process_exited", "El proceso terminó."));
+          pending.reject(new DriverInterrupted());
         }
         this.#loads.clear();
         this.#invokes.clear();

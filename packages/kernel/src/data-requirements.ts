@@ -256,8 +256,7 @@ export const resourceRequirements = (db: DatabaseSync, orgId: string, resourceId
 export type GrowthEvent =
   | { kind: "grant"; appId: string; resourceId: string; type: string; methods: readonly string[] }
   | { kind: "seed"; resourceId: string }
-  | { kind: "flow-link"; upstreamAppId: string; downstreamAppId: string }
-  | { kind: "sourced-flow"; appIds: readonly string[] };
+  | { kind: "flow-link"; links: readonly { upstreamAppId: string; downstreamAppId: string }[] };
 
 type GrantRow = { appId: string; resourceId: string; type: string; methods: string };
 
@@ -305,10 +304,7 @@ function affectedApps(db: DatabaseSync, orgId: string, event: GrowthEvent): stri
       start.push(...readersOf(grants, event.resourceId));
       break;
     case "flow-link":
-      start.push(event.downstreamAppId);
-      break;
-    case "sourced-flow":
-      start.push(...event.appIds);
+      for (const link of event.links) start.push(link.downstreamAppId);
       break;
     default: {
       const unreachable: never = event;
@@ -361,9 +357,10 @@ const endSessions = (db: DatabaseSync, orgId: string, appId: string) => {
 };
 
 /**
- * Handles one growth event. The caller mutates inside `mutate`. This finds the Apps that can be affected, asks
- * `effectiveRequirements` before and after, and bumps the requirement version of each App whose set grew. It ends
- * those Apps' sessions. It does not compute a requirement set of its own and it does not know about live views.
+ * Handles one growth event. The caller mutates inside `mutate`. This finds the Apps that can be affected, reads one
+ * requirement-graph snapshot before the mutation and one after, and bumps the requirement version of each App whose
+ * set grew. It ends those Apps' sessions. It does not compute a requirement set of its own and it does not know about
+ * live views.
  */
 export function applyGrowth(
   db: DatabaseSync,
@@ -372,11 +369,13 @@ export function applyGrowth(
   mutate: () => void,
 ): readonly string[] {
   const apps = affectedApps(db, orgId, event);
-  const before = new Map(apps.map((appId) => [appId, requirementKeys(effectiveRequirements(db, orgId, appId))]));
+  const beforeGraph = requirementGraph(db, orgId);
+  const before = new Map(apps.map((appId) => [appId, requirementKeys(beforeGraph.effective(appId))]));
   mutate();
+  const afterGraph = requirementGraph(db, orgId);
   const bumped: string[] = [];
   for (const appId of apps) {
-    const after = requirementKeys(effectiveRequirements(db, orgId, appId));
+    const after = requirementKeys(afterGraph.effective(appId));
     const prior = before.get(appId) ?? new Set<string>();
     if ([...after].every((key) => prior.has(key))) continue;
     db.prepare("UPDATE app SET requirement_version = requirement_version + 1 WHERE org_id = ? AND id = ?").run(

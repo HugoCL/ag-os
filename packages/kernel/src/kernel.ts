@@ -12,7 +12,14 @@ import type {
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { GuestError, GuestMethodNotFound, InvokeTimeout, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import {
+  DriverInterrupted,
+  GuestError,
+  GuestMethodNotFound,
+  InvokeTimeout,
+  parseJsonValue,
+  StoreInputError,
+} from "@ag-os/protocol";
 import { type ChangeSet, ChangeSetBuilder } from "./change-sets.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter, GateBusy, type GateRelease } from "./limits.ts";
@@ -81,6 +88,9 @@ export class AccessDeniedError extends RefusedError {}
 
 /** The App did not answer within the invoke limit. The driver has ended the process. */
 export class InvokeTimeoutError extends StoreInputError {}
+
+/** The process exited during an invocation. The class is the driver's, as with `InvokeTimeoutError`. */
+export class DriverInterruptedError extends StoreInputError {}
 
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
@@ -169,8 +179,10 @@ function failure(error: unknown): StoreInputError {
   const refused = PROPAGATED.find((code) => error instanceof GuestError && error.code === code);
   if (refused) return new RefusedError(refused, REFUSALS[refused]);
   const message = error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.";
-  // The class is the driver's. An App that sets the code `timeout` itself reaches here as a plain GuestError.
-  return error instanceof InvokeTimeout ? new InvokeTimeoutError(message) : new StoreInputError(message);
+  // The class is the driver's. An App that sets the code `timeout` or the exit message itself reaches here as a plain GuestError.
+  if (error instanceof InvokeTimeout) return new InvokeTimeoutError(message);
+  if (error instanceof DriverInterrupted) return new DriverInterruptedError(message);
+  return new StoreInputError(message);
 }
 
 const silent = (error: unknown) =>
@@ -590,7 +602,9 @@ export class Kernel {
       return { status: "done", value, unknownWrite, invocationId };
     } catch (error) {
       if (error instanceof AppBusyError) return { status: "busy" };
-      if (error instanceof InvokeTimeoutError || silent(error)) return { status: "silent", unknownWrite, invocationId };
+      if (error instanceof InvokeTimeoutError || error instanceof DriverInterruptedError || silent(error)) {
+        return { status: "silent", unknownWrite, invocationId };
+      }
       const message = error instanceof Error ? error.message : "La app no completó el paso.";
       return { status: "failed", message, unknownWrite, invocationId };
     }

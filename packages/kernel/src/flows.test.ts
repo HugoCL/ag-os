@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { ExitReason, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/protocol";
-import { GuestMethodNotFound, StoreInputError } from "@ag-os/protocol";
+import { DriverInterrupted, GuestMethodNotFound, StoreInputError } from "@ag-os/protocol";
 import { effectiveRequirements, mcpSource, recordRequirements } from "./data-requirements.ts";
-import { type FlowRunner, HISTORY_MS, markFlowEffect } from "./flows.ts";
+import { type FlowRunner, HISTORY_MS, MAX_OUTPUT_BYTES, markFlowEffect, type StepState, transition } from "./flows.ts";
 import type { FlowAttempt } from "./kernel.ts";
 import { Kernel } from "./kernel.ts";
 import { Store } from "./store.ts";
@@ -288,17 +290,57 @@ test("a busy step runs again after its backoff, and stays failed after the 8 sec
     if (busy && method === "add") return { status: "busy" };
     return done({ method, args }, "ok");
   });
-  const flow = store.flows.create(org, workspace.id, "Ocupada", chain(local.id, local.id));
+  const spec = {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      {
+        id: "read",
+        kind: "app.invoke",
+        appId: local.id,
+        method: "list",
+        arguments: [{ constant: "all" }, { source: "input", pointer: "/item" }],
+      },
+      {
+        id: "add",
+        kind: "app.invoke",
+        appId: local.id,
+        method: "add",
+        arguments: [{ source: "node", node: "read", pointer: "/args/1" }],
+      },
+      {
+        id: "tail",
+        kind: "app.invoke",
+        appId: local.id,
+        method: "tail",
+        arguments: [{ source: "node", node: "add", pointer: "/args/0" }],
+      },
+    ],
+    edges: [
+      { from: "start", to: "read" },
+      { from: "read", to: "add" },
+      { from: "add", to: "tail" },
+    ],
+  };
+  const flow = store.flows.create(org, workspace.id, "Ocupada", spec);
   await store.flows.enable(org, flow.id);
   const parked = await store.flows.run(org, flow.id, { item: "cajas" });
   assert.equal(parked.steps.find((step) => step.nodeId === "add")?.state, "ready");
+  assert.equal(parked.steps.find((step) => step.nodeId === "tail")?.state, "ready");
   const before = calls.length;
   await store.flows.pump();
   assert.equal(calls.length, before, "the step waits out its backoff");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["list", "add"],
+    "a successor does not run while its predecessor backs off",
+  );
   now += 1000;
   busy = false;
   await store.flows.pump();
-  assert.equal(store.flows.show(org, parked.id).state, "done");
+  const finished = store.flows.show(org, parked.id);
+  assert.equal(finished.state, "done");
+  assert.deepEqual(calls.at(-1), { appId: local.id, method: "tail", args: ["cajas"] });
 
   busy = true;
   calls.length = 0;
@@ -312,6 +354,7 @@ test("a busy step runs again after its backoff, and stays failed after the 8 sec
     store.flows.show(org, stubborn.id).steps.find((step) => step.nodeId === "add")?.error,
     "La app siguió ocupada.",
   );
+  assert.equal(calls.filter((call) => call.method === "tail").length, 0);
 });
 
 test("disabling a flow admits no next step, and the owner can drop the paused run", async (t) => {
@@ -558,4 +601,453 @@ test("recovery of a marked step does not invoke it again after the audit is prun
   assert.equal(store.flows.show(org, run.id).steps.find((step) => step.nodeId === "write")?.state, "unknown");
   await store.flows.pump();
   assert.deepEqual(calls, ["put"]);
+});
+
+test("a slow run does not delay another run's step or the reply of flow run", { timeout: 3_000 }, async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const local = app("Lista");
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = false;
+  store.flows.bind(async (_scope, appId, method, args, _actor, onInvocation) => {
+    onInvocation(`s-${calls.length}`);
+    calls.push({ appId, method, args });
+    if (!held && method === "list") {
+      held = true;
+      await gate;
+    }
+    return done({ method, args }, "ok");
+  });
+  const flow = store.flows.create(org, workspace.id, "Paralelo", chain(local.id, local.id));
+  await store.flows.enable(org, flow.id);
+  const slow = store.flows.run(org, flow.id, { item: "lenta" });
+  while (!held) await new Promise((resolve) => setImmediate(resolve));
+  const started = Date.now();
+  const fast = await store.flows.run(org, flow.id, { item: "rapida" });
+  const elapsed = Date.now() - started;
+  assert.equal(fast.state, "done");
+  assert.ok(elapsed < 1_000, `the reply waited ${elapsed}ms`);
+  assert.ok(calls.some((call) => call.method === "add" && call.args[0] === "rapida"));
+  assert.equal(calls.filter((call) => call.method === "add" && call.args[0] === "lenta").length, 0);
+  release();
+  assert.equal((await slow).state, "done");
+});
+
+test("a manual run refuses an input over 1 MiB, and a smaller input is kept", async (t) => {
+  const { store, org, workspace } = fixture(t);
+  const flow = store.flows.create(org, workspace.id, "Entrada", {
+    version: 1,
+    nodes: [{ id: "start", kind: "trigger.manual" }],
+    edges: [],
+  });
+  await store.flows.enable(org, flow.id);
+  await assert.rejects(store.flows.run(org, flow.id, "a".repeat(MAX_OUTPUT_BYTES)), /1 MiB/);
+  assert.equal(store.flows.runs(org, flow.id).length, 0);
+  const under = "a".repeat(32);
+  const run = await store.flows.run(org, flow.id, under);
+  assert.equal(run.state, "done");
+  assert.equal(run.steps[0]?.output, under);
+});
+
+test("a driver exit after a kv write is unknown, and an exit with no write fails", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const calls: string[] = [];
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn(_spec, guest) {
+      return {
+        exited: new Promise<ExitReason>(() => {}),
+        invoke: async (invocation, method, args) => {
+          if (method === "init") throw new GuestMethodNotFound();
+          calls.push(method);
+          if (method === "put") await guest.call(invocation, "NOTES", "put", args);
+          throw new DriverInterrupted();
+        },
+        stop: async () => {},
+      };
+    },
+    shutdown: async () => {},
+  };
+  const kernel = new Kernel(store, { container: () => driver });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  try {
+    const write = store.flows.create(org, workspace.id, "Marca", {
+      version: 1,
+      nodes: [
+        { id: "start", kind: "trigger.manual" },
+        {
+          id: "write",
+          kind: "app.invoke",
+          appId: local.id,
+          method: "put",
+          arguments: [{ constant: "k" }, { constant: "hola" }],
+        },
+      ],
+      edges: [{ from: "start", to: "write" }],
+    });
+    await store.flows.enable(org, write.id);
+    const marked = await store.flows.run(org, write.id, null);
+    assert.equal(marked.steps.find((step) => step.nodeId === "write")?.state, "unknown");
+    assert.equal(
+      db.prepare("SELECT effect_marker AS marker FROM flow_step WHERE run_id = ? AND node_id = 'write'").get(marked.id)
+        ?.marker,
+      1,
+    );
+    const plain = store.flows.create(org, workspace.id, "Limpia", {
+      version: 1,
+      nodes: [
+        { id: "start", kind: "trigger.manual" },
+        { id: "read", kind: "app.invoke", appId: local.id, method: "look", arguments: [] },
+      ],
+      edges: [{ from: "start", to: "read" }],
+    });
+    await store.flows.enable(org, plain.id);
+    const unmarked = await store.flows.run(org, plain.id, null);
+    assert.equal(unmarked.steps.find((step) => step.nodeId === "read")?.state, "failed");
+    assert.equal(
+      db.prepare("SELECT effect_marker AS marker FROM flow_step WHERE run_id = ? AND node_id = 'read'").get(unmarked.id)
+        ?.marker,
+      0,
+    );
+    assert.deepEqual(calls, ["put", "look"]);
+  } finally {
+    await kernel.shutdown();
+  }
+});
+
+test("an unresolved SQL write settles unknown even when the App answers, and a recorded unknown is the control", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const local = app("Datos");
+  const database = store.createResource(org, workspace.id, "sqlite");
+  store.createGrant(org, local.id, database.id, "DB", ["exec"]);
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn(_spec, guest) {
+        return {
+          exited: new Promise<ExitReason>(() => {}),
+          invoke: async (invocation, method, args) => {
+            if (method === "init") throw new GuestMethodNotFound();
+            await guest.call(invocation, "DB", "exec", args);
+            return { answered: true };
+          },
+          stop: async () => {},
+        };
+      },
+      shutdown: async () => {},
+    }),
+  });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  const flow = store.flows.create(org, workspace.id, "Duda", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      {
+        id: "write",
+        kind: "app.invoke",
+        appId: local.id,
+        method: "save",
+        arguments: [{ constant: "CREATE TABLE note (n INTEGER)" }],
+      },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  await store.flows.enable(org, flow.id);
+  const prepare = DatabaseSync.prototype.prepare;
+  let mode: "record" | "defer" = "record";
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (!sql.includes("INSERT INTO audit_event")) return statement;
+    const run = statement.run;
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      const detail = typeof args[6] === "string" ? (JSON.parse(args[6]) as { callId?: string; status?: string }) : null;
+      const outcome = args[3] === "capability.call" && detail?.callId;
+      if (outcome && (mode === "defer" || detail?.status !== "unknown"))
+        throw new Error("control database write failed");
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  const recorded = await store.flows.run(org, flow.id, null);
+  assert.equal(recorded.steps.find((step) => step.nodeId === "write")?.state, "unknown");
+  mode = "defer";
+  const deferred = await store.flows.run(org, flow.id, null);
+  assert.equal(deferred.steps.find((step) => step.nodeId === "write")?.state, "unknown");
+  assert.equal(deferred.state, "blocked");
+  await kernel.shutdown();
+});
+
+test("the step reducer accepts only the specified transitions", () => {
+  const states: StepState[] = ["ready", "started", "waiting", "skipped", "done", "failed", "unknown"];
+  const allowed = new Set([
+    "ready:started",
+    "ready:done",
+    "ready:failed",
+    "ready:waiting",
+    "ready:skipped",
+    "started:done",
+    "started:failed",
+    "started:unknown",
+    "started:ready",
+    "waiting:done",
+    "waiting:failed",
+    "unknown:ready",
+    "unknown:failed",
+  ]);
+  for (const from of states) {
+    for (const to of states) {
+      const edge = `${from}:${to}`;
+      if (allowed.has(edge)) assert.equal(transition(from, to), to, edge);
+      else assert.throws(() => transition(from, to), /no permitida/, edge);
+    }
+  }
+});
+
+test("a non-owner cannot show, list, retry, or drop a run, and the owner can", async (t) => {
+  const { store, org, workspace, app, member } = fixture(t);
+  const local = app("Lista");
+  let unknown = true;
+  store.flows.bind(async (_scope, _appId, method, args, _actor, onInvocation) => {
+    onInvocation("id");
+    if (unknown) return { status: "done", value: { method, args }, unknownWrite: true, invocationId: "id" };
+    return done({ method, args }, "id");
+  });
+  const flow = store.flows.create(org, workspace.id, "Ajena", chain(local.id, local.id));
+  await store.flows.enable(org, flow.id);
+  const blocked = await store.flows.run(org, flow.id, { item: "cajas" });
+  assert.equal(blocked.state, "blocked");
+  assert.throws(() => store.flows.show(member, blocked.id), /no está disponible/);
+  assert.throws(() => store.flows.runs(member, flow.id), /no está disponible/);
+  await assert.rejects(store.flows.retry(member, blocked.id), /no está disponible/);
+  assert.throws(() => store.flows.drop(member, blocked.id), /no está disponible/);
+  assert.equal(store.flows.show(org, blocked.id).id, blocked.id);
+  assert.equal(
+    store.flows.runs(org, flow.id).some((run) => run.id === blocked.id),
+    true,
+  );
+  unknown = false;
+  assert.equal((await store.flows.retry(org, blocked.id)).state, "done");
+  unknown = true;
+  const again = await store.flows.run(org, flow.id, { item: "cajas" });
+  assert.equal(store.flows.drop(org, again.id).state, "failed");
+});
+
+test("a manual approval returns pending through dispatch, and an automatic write is applied", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, local.id, resource.id, "MANUAL", ["put"], "manual");
+  store.createGrant(org, local.id, resource.id, "AUTO", ["put"], "auto");
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn(_spec, guest) {
+        return {
+          exited: new Promise<ExitReason>(() => {}),
+          invoke: async (invocation, method, args) => {
+            if (method === "init") throw new GuestMethodNotFound();
+            const binding = method === "propose" ? "MANUAL" : "AUTO";
+            const result = await guest.call(invocation, binding, "put", args);
+            return result.status;
+          },
+          stop: async () => {},
+        };
+      },
+      shutdown: async () => {},
+    }),
+  });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  const flow = store.flows.create(org, workspace.id, "Aprueba", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      {
+        id: "propose",
+        kind: "app.invoke",
+        appId: local.id,
+        method: "propose",
+        arguments: [{ constant: "k" }, { constant: "pendiente" }],
+      },
+      {
+        id: "direct",
+        kind: "app.invoke",
+        appId: local.id,
+        method: "direct",
+        arguments: [{ constant: "k" }, { constant: "aplicado" }],
+      },
+    ],
+    edges: [
+      { from: "start", to: "propose" },
+      { from: "propose", to: "direct" },
+    ],
+  });
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.equal(run.steps.find((step) => step.nodeId === "propose")?.output, "pending");
+  assert.equal(run.steps.find((step) => step.nodeId === "direct")?.output, "done");
+  assert.equal(run.state, "done");
+  const proposed = db.prepare("SELECT state FROM action WHERE org_id = ? AND state = 'proposed'").all(org);
+  assert.equal(proposed.length, 1);
+  const marker = db
+    .prepare("SELECT effect_marker AS marker FROM flow_step WHERE run_id = ? AND node_id = 'propose'")
+    .get(run.id)?.marker;
+  assert.equal(marker, 1);
+  const stored = db
+    .prepare("SELECT value FROM kv_entry WHERE org_id = ? AND resource_id = ? AND key = 'k'")
+    .get(org, resource.id)?.value;
+  assert.equal(stored, JSON.stringify("aplicado"));
+  await kernel.shutdown();
+});
+
+test("a crash between a SQL effect and its outcome leaves the step unknown and does not run it again", {
+  timeout: 20_000,
+}, async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-flow-sql-crash-"));
+  const path = join(dir, "control.sqlite");
+  const store = new Store(path, { freeDiskFraction: () => 1 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const created = store.createApp(org, "Datos", workspace.id, bundle.id, "container");
+  const resource = store.createResource(org, workspace.id, "sqlite");
+  store.createGrant(org, created.id, resource.id, "DB", ["exec"]);
+  const flow = store.flows.create(org, workspace.id, "Choque", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      {
+        id: "write",
+        kind: "app.invoke",
+        appId: created.id,
+        method: "save",
+        arguments: [{ constant: "CREATE TABLE note (n INTEGER)" }],
+      },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  await store.flows.enable(org, flow.id);
+  await store.close();
+  const source = `
+      import { GuestMethodNotFound } from ${JSON.stringify(new URL("../../protocol/src/index.ts", import.meta.url).href)};
+      import { Kernel } from ${JSON.stringify(new URL("./kernel.ts", import.meta.url).href)};
+      import { SqlPool } from ${JSON.stringify(new URL("./sqlite.ts", import.meta.url).href)};
+      import { Store } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
+      const [path, org, flowId] = process.argv.slice(1);
+      const run = SqlPool.prototype.run;
+      SqlPool.prototype.run = async function (request) {
+        const result = await run.call(this, request);
+        process.send?.("effect");
+        return new Promise(() => {});
+      };
+      const store = new Store(path, { freeDiskFraction: () => 1 });
+      const kernel = new Kernel(store, {
+        container: () => ({
+          runtime: "container",
+          async spawn(_spec, guest) {
+            return {
+              exited: new Promise(() => {}),
+              stop: async () => {},
+              invoke: async (invocation, method, args) => {
+                if (method === "init") throw new GuestMethodNotFound();
+                await guest.call(invocation, "DB", "exec", args);
+                return null;
+              },
+            };
+          },
+          shutdown: async () => {},
+        }),
+      });
+      store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+        kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+      );
+      await store.flows.run(org, flowId, null);
+    `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source, path, org, flow.id], {
+    stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const exit = once(child, "exit");
+  t.after(() => child.kill("SIGKILL"));
+  await Promise.race([
+    once(child, "message"),
+    exit.then(([code, signal]) => {
+      throw new Error(`El kernel terminó antes del efecto: ${code ?? signal}.`);
+    }),
+  ]);
+  child.kill("SIGKILL");
+  assert.deepEqual(await exit, [null, "SIGKILL"]);
+  using seen = new DatabaseSync(path, { readOnly: true });
+  const kinds = seen
+    .prepare("SELECT kind FROM audit_event WHERE kind IN ('capability.effect.start', 'capability.call')")
+    .all()
+    .map((row) => row.kind);
+  assert.ok(kinds.includes("capability.effect.start"));
+  assert.equal(kinds.includes("capability.call"), false);
+  assert.equal(seen.prepare("SELECT effect_marker AS marker FROM flow_step WHERE node_id = 'write'").get()?.marker, 1);
+  const restarted = new Store(path, { freeDiskFraction: () => 1 });
+  t.after(() => restarted.close());
+  const calls: string[] = [];
+  restarted.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    onInvocation("again");
+    calls.push(method);
+    return done(null, "again");
+  });
+  restarted.flows.recover();
+  const runId = restarted.flows.runs(org, flow.id)[0]?.id;
+  assert.equal(restarted.flows.show(org, runId).steps.find((step) => step.nodeId === "write")?.state, "unknown");
+  await restarted.flows.pump();
+  assert.deepEqual(calls, []);
+});
+
+test("enabling a 50-node chain records every link from one growth snapshot", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const nodes = Array.from({ length: 49 }, (_, index) => app(`N${index}`));
+  const source = mcpSource({
+    sourceId: "north",
+    sourceKey: "north-key",
+    credentialRef: "AGOS_MCP_CREDENTIAL_NORTH",
+    label: "Norte",
+  });
+  const first = nodes[0];
+  assert.ok(first);
+  recordRequirements(db, org, { kind: "app", id: first.id }, [source]);
+  const spec = {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      ...nodes.map((item, index) => ({
+        id: `n${index}`,
+        kind: "app.invoke",
+        appId: item.id,
+        method: "list",
+        arguments: [] as { constant: string }[],
+      })),
+    ],
+    edges: [
+      { from: "start", to: "n0" },
+      ...nodes.slice(1).map((_, index) => ({ from: `n${index}`, to: `n${index + 1}` })),
+    ],
+  };
+  const flow = store.flows.create(org, workspace.id, "Larga", spec);
+  const prepare = DatabaseSync.prototype.prepare;
+  let reads = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (sql.includes("FROM flow_link") && /^\s*SELECT\b/i.test(sql)) reads += 1;
+    return prepare.call(this, sql);
+  });
+  await store.flows.enable(org, flow.id);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM flow_link WHERE flow_id = ?").get(flow.id)?.n, 1176);
+  const last = nodes[48];
+  assert.ok(last);
+  assert.deepEqual(effectiveRequirements(db, org, last.id), [source]);
+  assert.ok(reads < 100, `flow_link was read ${reads} times`);
 });

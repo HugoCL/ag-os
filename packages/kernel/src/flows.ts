@@ -23,6 +23,9 @@ import type { InvocationActor } from "./store.ts";
 export const MAX_IN_FLIGHT = 10;
 export const MAX_WAITING = 100;
 export const MAX_OUTPUT_BYTES = 1024 * 1024;
+
+/** The serialized JSON of a step output or a run input, measured the same way. */
+export const exceedsOutputLimit = (text: string) => Buffer.byteLength(text) > MAX_OUTPUT_BYTES;
 export const HISTORY_MS = 30 * 24 * 60 * 60 * 1000;
 export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
 
@@ -136,7 +139,9 @@ export class Flows {
   #now: () => number;
   #manual: boolean;
   #run: FlowRunner | undefined;
-  #tail: Promise<void> = Promise.resolve();
+  /** Runs whose current step is in flight. A run has at most one. */
+  #busy = new Set<string>();
+  #waiters = new Map<string, Array<() => void>>();
   #timer: NodeJS.Timeout | undefined;
 
   constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
@@ -234,34 +239,34 @@ export class Flows {
     const selected = this.#version(flow, version ?? this.#nextVersion(flow.orgId, flow.id) - 1);
     const parsed = parseFlowSpec(JSON.parse(selected.spec) as unknown, this.#appIds(flow.orgId, flow.workspaceId));
     const now = this.#now();
-    transaction(this.#db, () => {
+    const resumed = transaction(this.#db, () => {
       const seen = new Set<string>();
+      const links: { upstreamAppId: string; downstreamAppId: string }[] = [];
       for (const link of flowLinks(parsed)) {
         const key = `${link.upstreamAppId}\0${link.downstreamAppId}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        applyGrowth(
-          this.#db,
-          flow.orgId,
-          { kind: "flow-link", upstreamAppId: link.upstreamAppId, downstreamAppId: link.downstreamAppId },
-          () => {
-            this.#db
-              .prepare(
-                `INSERT INTO flow_link
-                   (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
-                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-              )
-              .run(flow.orgId, link.upstreamAppId, link.downstreamAppId, flow.id, selected.version, now);
-          },
-        );
+        links.push(link);
+      }
+      if (links.length > 0) {
+        applyGrowth(this.#db, flow.orgId, { kind: "flow-link", links }, () => {
+          const insert = this.#db.prepare(
+            `INSERT INTO flow_link
+               (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+          );
+          for (const link of links) {
+            insert.run(flow.orgId, link.upstreamAppId, link.downstreamAppId, flow.id, selected.version, now);
+          }
+        });
       }
       this.#db
         .prepare("UPDATE flow SET enabled = 1, enabled_version = ?, updated_at = ? WHERE org_id = ? AND id = ?")
         .run(selected.version, now, flow.orgId, flow.id);
       this.#audit(flow.orgId, "flow.enable", flow.id, { version: selected.version }, actorOf(flow.actor));
-      this.#resume(flow.orgId, flow.workspaceId);
+      return this.#resume(flow.orgId, flow.workspaceId);
     });
-    await this.pump();
+    await Promise.all(resumed.map((id) => this.#untilSettled(id)));
     return this.#info(flow.orgId, flow.id);
   }
 
@@ -290,6 +295,8 @@ export class Flows {
     if (flow.enabled !== 1 || flow.enabledVersion === null) throw notRunnable();
     const parsedInput = parseJsonValue(input);
     if (!parsedInput.ok) throw new StoreInputError("La entrada del flujo no es JSON.");
+    const inputText = JSON.stringify(parsedInput.value);
+    if (exceedsOutputLimit(inputText)) throw new StoreInputError("La entrada del flujo supera 1 MiB.");
     const version = this.#version(flow, flow.enabledVersion);
     const spec = parseFlowSpec(JSON.parse(version.spec) as unknown, this.#appIds(flow.orgId, flow.workspaceId));
     const order = executionOrder(spec);
@@ -306,16 +313,7 @@ export class Flows {
           `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
         )
-        .run(
-          flow.orgId,
-          runId,
-          flow.id,
-          version.version,
-          flow.workspaceId,
-          JSON.stringify(parsedInput.value),
-          now,
-          now,
-        );
+        .run(flow.orgId, runId, flow.id, version.version, flow.workspaceId, inputText, now, now);
       const insert = this.#db.prepare(
         `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
       );
@@ -324,7 +322,7 @@ export class Flows {
       }
       this.#audit(flow.orgId, "flow.run", runId, { flowId: flow.id, version: version.version }, actorOf(flow.actor));
     });
-    await this.pump();
+    await this.#untilSettled(runId);
     return this.show(scope, runId);
   }
 
@@ -373,7 +371,7 @@ export class Flows {
         actorOf(run.actor),
       );
     });
-    await this.pump();
+    await this.#untilSettled(run.id);
     return this.show(scope, run.id);
   }
 
@@ -413,29 +411,103 @@ export class Flows {
     return this.show(scope, run.id);
   }
 
-  pump(): Promise<void> {
-    const run = this.#tail.then(() => this.#drain());
-    this.#tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  /** Runs every due step that is not already in flight, and waits for the runs this call started. */
+  async pump(): Promise<void> {
+    const watched = new Set<string>();
+    for (;;) {
+      for (const id of this.#launch()) watched.add(id);
+      const live = [...watched].filter((id) => !this.#settled(id));
+      if (live.length === 0) return;
+      await new Promise<void>((resolve) => {
+        const cancel = live.map((id) => this.#listen(id, resolve));
+        if (live.every((id) => this.#settled(id))) {
+          for (const drop of cancel) drop();
+          resolve();
+        }
+      });
+    }
   }
 
-  async #drain() {
+  /** Waits until this run has no invocation in flight and no step that can run now. */
+  async #untilSettled(runId: string): Promise<void> {
     for (;;) {
-      const job = this.#nextJob();
-      if (!job) return;
-      if (job.enabled !== 1) {
-        this.#pause(job);
-        continue;
-      }
-      if (job.notBefore > this.#now()) {
-        this.#arm(job.notBefore - this.#now());
-        return;
-      }
-      await this.#execute(job);
+      this.#launch();
+      if (this.#settled(runId)) return;
+      await new Promise<void>((resolve) => {
+        const cancel = this.#listen(runId, resolve);
+        if (this.#settled(runId)) {
+          cancel();
+          resolve();
+        }
+      });
     }
+  }
+
+  #listen(runId: string, resolve: () => void): () => void {
+    const list = this.#waiters.get(runId) ?? [];
+    list.push(resolve);
+    this.#waiters.set(runId, list);
+    return () => {
+      const current = this.#waiters.get(runId);
+      if (!current) return;
+      const next = current.filter((item) => item !== resolve);
+      if (next.length === 0) this.#waiters.delete(runId);
+      else this.#waiters.set(runId, next);
+    };
+  }
+
+  #wake(runId: string) {
+    const list = this.#waiters.get(runId);
+    this.#waiters.delete(runId);
+    for (const resolve of list ?? []) resolve();
+  }
+
+  #settled(runId: string): boolean {
+    return !this.#busy.has(runId) && !this.#hasDueStep(runId);
+  }
+
+  #hasDueStep(runId: string): boolean {
+    const now = this.#now();
+    return this.#candidates().some((job) => job.runId === runId && job.enabled === 1 && job.notBefore <= now);
+  }
+
+  /**
+   * Starts the first unfinished step of each active run whose time has come, one step per run. A later step of a run
+   * is not eligible while an earlier one is unfinished, including while that earlier step is backing off.
+   */
+  #launch(): string[] {
+    const started: string[] = [];
+    const now = this.#now();
+    let earliest: number | undefined;
+    for (;;) {
+      let paused = false;
+      for (const job of this.#candidates()) {
+        if (this.#busy.has(job.runId)) continue;
+        if (job.enabled !== 1) {
+          this.#pause(job);
+          paused = true;
+          continue;
+        }
+        if (job.notBefore > now) {
+          earliest = earliest === undefined ? job.notBefore : Math.min(earliest, job.notBefore);
+          continue;
+        }
+        this.#busy.add(job.runId);
+        started.push(job.runId);
+        void this.#execute(job).finally(() => {
+          this.#busy.delete(job.runId);
+          this.#launch();
+          this.#wake(job.runId);
+        });
+      }
+      if (!paused) break;
+    }
+    if (earliest !== undefined) this.#arm(earliest - now);
+    else if (this.#timer) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    return started;
   }
 
   #arm(ms: number) {
@@ -497,8 +569,15 @@ export class Flows {
       return;
     }
     if (node.kind === "trigger.manual") {
+      const text = JSON.stringify(JSON.parse(job.input) as JsonValue);
+      if (exceedsOutputLimit(text)) {
+        transition("ready", "failed");
+        this.#save(job, step, "failed", "El resultado del paso supera 1 MiB.", null);
+        this.#failRunState(job);
+        return;
+      }
       transition("ready", "done");
-      this.#save(job, step, "done", null, JSON.stringify(JSON.parse(job.input) as JsonValue));
+      this.#save(job, step, "done", null, text);
       this.#advance(job);
       return;
     }
@@ -540,7 +619,7 @@ export class Flows {
       let state = to;
       if (attempt.status === "done") {
         const text = JSON.stringify(attempt.value);
-        if (Buffer.byteLength(text) > MAX_OUTPUT_BYTES) {
+        if (exceedsOutputLimit(text)) {
           if (state === "done") state = "failed";
           error = "El resultado del paso supera 1 MiB.";
         } else {
@@ -627,9 +706,10 @@ export class Flows {
     this.#resume(job.orgId, job.workspaceId);
   }
 
-  #resume(orgId: string, workspaceId: string) {
+  #resume(orgId: string, workspaceId: string): string[] {
+    const activated: string[] = [];
     let room = MAX_IN_FLIGHT - this.#count(orgId, workspaceId, "active");
-    if (room <= 0) return;
+    if (room <= 0) return activated;
     const paused = this.#db
       .prepare(
         `SELECT r.id FROM flow_run r JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
@@ -638,14 +718,16 @@ export class Flows {
       )
       .all(orgId, workspaceId) as { id: string }[];
     for (const row of paused) {
-      if (room <= 0) return;
-      this.#db
+      if (room <= 0) return activated;
+      const result = this.#db
         .prepare(
           "UPDATE flow_run SET state = 'active', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'paused'",
         )
         .run(this.#now(), orgId, row.id);
+      if (Number(result.changes) > 0) activated.push(row.id);
       room -= 1;
     }
+    return activated;
   }
 
   #note(orgId: string, stepId: string, invocationId: string) {
@@ -680,19 +762,24 @@ export class Flows {
     return outputs;
   }
 
-  #nextJob(): Job | undefined {
-    const row = this.#db
+  /** The first unfinished step of each active run, when that step is ready. */
+  #candidates(): Job[] {
+    return this.#db
       .prepare(
         `SELECT r.org_id AS orgId, r.id AS runId, r.flow_id AS flowId, r.version, r.workspace_id AS workspaceId,
                 r.input, s.id AS stepId, s.not_before AS notBefore, f.enabled
-         FROM flow_step s
-         JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id
+         FROM flow_run r
          JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
-         WHERE s.state = 'ready' AND r.state = 'active'
-         ORDER BY s.not_before, r.created_at, s.position LIMIT 1`,
+         JOIN flow_step s ON s.org_id = r.org_id AND s.run_id = r.id
+         WHERE r.state = 'active' AND s.state = 'ready'
+           AND NOT EXISTS (
+             SELECT 1 FROM flow_step earlier
+             WHERE earlier.org_id = s.org_id AND earlier.run_id = s.run_id
+               AND earlier.position < s.position
+               AND earlier.state NOT IN ('done', 'skipped'))
+         ORDER BY s.not_before, r.created_at, s.position`,
       )
-      .get() as Job | undefined;
-    return row;
+      .all() as Job[];
   }
 
   #count(orgId: string, workspaceId: string, which: "active" | "waiting") {

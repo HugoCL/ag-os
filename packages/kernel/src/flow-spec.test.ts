@@ -155,6 +155,40 @@ test("the parser refuses hostile flow specs", () => {
   }
 });
 
+test("an empty pointer maps the whole document from the input and from a predecessor", () => {
+  const parsed = parseFlowSpec(
+    spec({
+      nodes: [
+        { id: "start", kind: "trigger.manual" },
+        {
+          id: "read",
+          kind: "app.invoke",
+          appId: "app-a",
+          method: "list",
+          arguments: [{ source: "input", pointer: "" }],
+        },
+        {
+          id: "add",
+          kind: "app.invoke",
+          appId: "app-b",
+          method: "add",
+          arguments: [{ source: "node", node: "read", pointer: "" }],
+        },
+      ],
+    }),
+    apps,
+  );
+  const read = parsed.nodes.find((node) => node.id === "read");
+  const add = parsed.nodes.find((node) => node.id === "add");
+  assert.equal(read?.kind, "app.invoke");
+  assert.equal(add?.kind, "app.invoke");
+  if (read?.kind !== "app.invoke" || add?.kind !== "app.invoke") return;
+  const input = { item: "cajas", n: 2 };
+  const output = { text: "cajas", extra: true };
+  assert.deepEqual(resolveArguments(read, input, new Map()), [input]);
+  assert.deepEqual(resolveArguments(add, null, new Map([["read", output]])), [output]);
+});
+
 test("control: the same pointer to a graph predecessor is accepted", () => {
   const parsed = parseFlowSpec(spec(), apps);
   const add = parsed.nodes.find((node) => node.id === "add");

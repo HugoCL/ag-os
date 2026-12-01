@@ -112,3 +112,14 @@ export class InvokeTimeout extends GuestError {
     this.name = "InvokeTimeout";
   }
 }
+
+/**
+ * The driver's own signal that the process exited while an invoke was in flight. An App cannot raise it. A guest error
+ * with the same message stays a plain `GuestError`, so the kernel tells the two apart by class.
+ */
+export class DriverInterrupted extends GuestError {
+  constructor() {
+    super("process_exited", "El proceso terminó.");
+    this.name = "DriverInterrupted";
+  }
+}

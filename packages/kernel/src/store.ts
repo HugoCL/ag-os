@@ -1317,10 +1317,18 @@ export class Store {
         callId,
         onCall,
       });
-    return callId ? this.#completeSqlEffect(org, app, outcome, record) : transaction(this.#db, () => record(outcome));
+    return callId
+      ? this.#completeSqlEffect(org, app, outcome, record, () => onCall?.({ status: "unknown", code: "internal" }))
+      : transaction(this.#db, () => record(outcome));
   }
 
-  #completeSqlEffect<T>(org: OrgId, app: AppId, outcome: SqlOutcome, record: (outcome: SqlOutcome) => T): T {
+  #completeSqlEffect<T>(
+    org: OrgId,
+    app: AppId,
+    outcome: SqlOutcome,
+    record: (outcome: SqlOutcome) => T,
+    onUnresolved?: () => void,
+  ): T {
     try {
       return transaction(this.#db, () => record(outcome));
     } catch {
@@ -1337,6 +1345,7 @@ export class Store {
         const pending = this.#pendingSqlOutcomes.get(key) ?? [];
         pending.push(recordUnknown);
         this.#pendingSqlOutcomes.set(key, pending);
+        onUnresolved?.();
         throw error;
       }
     }
