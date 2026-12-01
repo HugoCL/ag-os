@@ -14,7 +14,7 @@ import type {
   UserId,
 } from "../../protocol/src/index.ts";
 import { GuestError, InvokeTimeout } from "../../protocol/src/index.ts";
-import { AccessDeniedError, AppBusyError, BUSY_MESSAGE, Kernel, type KernelOptions } from "./kernel.ts";
+import { AccessDeniedError, AppBusyError, BUSY_MESSAGE, InvokeTimeoutError, Kernel, type KernelOptions } from "./kernel.ts";
 import { type AccessDecision, type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
 const NO_METHOD = () => new GuestError("unknown_method", "Método desconocido.");
@@ -567,6 +567,24 @@ test("an init write on a grant with manual approval proposes no action, and init
   assert.deepEqual(store.listActions(org), [], "no action was proposed");
   assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
   assert.deepEqual(guest.methods, [], "the invocation did not run on a missing schema");
+});
+
+test("a driver timeout takes precedence over a manual approval refusal during init", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t, undefined, "manual");
+  const { process, guest } = await start();
+  guest.init = async (invocation) => {
+    assert.deepEqual(await call(guest, invocation, "put", "schema", 1), {
+      status: "error",
+      code: "approval_required",
+      message: SETUP_NEEDS_AUTO,
+    });
+    guest.exit("timeout");
+    throw new InvokeTimeout();
+  };
+  await assert.rejects(invoke(process.id, "toggle"), InvokeTimeoutError);
+  assert.equal(store.getProcess(org, process.id)?.exitReason, "timeout");
+  assert.equal(store.initPending(org, app.id, app.bundleId), true);
+  assert.deepEqual(guest.methods, []);
 });
 
 test("an init write on a grant with automatic approval is applied, and init is recorded", async (t) => {

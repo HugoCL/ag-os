@@ -375,6 +375,7 @@ export class Kernel {
     try {
       await this.#call(running, { actor: { kind: "lifecycle" }, readOnly: false, access: undefined, setup }, INIT, []);
     } catch (error) {
+      if (error instanceof InvokeTimeout) throw failure(error);
       // An App with no `init` is done at once. A failed `init` stays pending and runs again before the next invocation.
       const missing =
         error instanceof GuestError && error.code === NO_METHOD.code && error.message === NO_METHOD.message;
