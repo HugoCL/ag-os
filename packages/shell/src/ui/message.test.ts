@@ -47,12 +47,12 @@ test("text parts come first, then tool and data parts, each group in arrival ord
   );
 });
 
-const plain = (parts: UIMessage["parts"], renderTool?: () => null) =>
+const plain = (parts: UIMessage["parts"], renderTool?: () => ReturnType<typeof createElement> | null | undefined) =>
   renderToStaticMarkup(
     createElement(MessageParts, { message: { id: "m2", role: "assistant", parts }, ...(renderTool && { renderTool }) }),
   );
 
-test("the trace: reasoning becomes Reasoning, a tool becomes Tool, displayUi stays for renderTool", () => {
+test("the trace: reasoning becomes Reasoning and a tool becomes Tool", () => {
   const thinking = { type: "reasoning", text: "Sumo las dos fuentes.", state: "done" } as const;
   const read = {
     type: "tool-readApprovedSources",
@@ -61,16 +61,30 @@ test("the trace: reasoning becomes Reasoning, a tool becomes Tool, displayUi sta
     input: {},
     output: true,
   } as const;
-  const surface = { ...tool, toolCallId: "t2", state: "output-available", output: {} } as const;
-  const markup = plain([thinking, read, surface, reply], () => null);
+  const markup = plain([thinking, read, reply]);
   assert.match(markup, /class="ag-disclosure ag-reasoning".*Razonamiento/);
   assert.match(markup, /class="ag-disclosure ag-tool".*readApprovedSources.*Completada/);
-  assert.equal(markup.match(/ag-disclosure /g)?.length, 2, "displayUi draws no Tool line");
   assert.ok(markup.indexOf("Según") < markup.indexOf("Razonamiento"), "the trace sits under the reply");
   assert.equal(
     plain([{ type: "reasoning", text: "", state: "done" }]),
     "",
     "an empty finished reasoning draws nothing",
+  );
+});
+
+test("renderTool: undefined draws the default Tool, null draws nothing, anything else replaces it", () => {
+  const surface = { ...tool, toolCallId: "t2", state: "output-available", output: {} } as const;
+  const view = { type: "tool-displayUi", toolCallId: "t3", state: "output-available", input: {}, output: {} } as const;
+  const lines = (markup: string) => markup.match(/class="ag-disclosure ag-tool"/g)?.length ?? 0;
+  assert.equal(lines(plain([surface, view])), 2, "without renderTool every tool, displayUi too, is a Tool line");
+  assert.equal(lines(plain([surface, view], () => undefined)), 2);
+  assert.equal(
+    plain([surface, view], () => null),
+    "",
+  );
+  assert.equal(
+    plain([surface], () => createElement("aside", null, "vista")),
+    "<aside>vista</aside>",
   );
 });
 

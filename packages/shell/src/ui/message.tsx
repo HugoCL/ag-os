@@ -1,4 +1,4 @@
-import { getToolName, isToolUIPart, type UIMessage } from "ai";
+import { isToolUIPart, type UIMessage } from "ai";
 import { Fragment, type HTMLAttributes, type ReactNode } from "react";
 import { Badge, type Tone } from "./badge";
 import { Button, type ButtonProps } from "./button";
@@ -6,7 +6,7 @@ import { Avatar } from "./card";
 import { Icon, type IconName } from "./icon";
 import { Response } from "./response";
 import { cx } from "./state.ts";
-import { Reasoning, Tool } from "./trace";
+import { Reasoning, Tool, type ToolPart } from "./trace";
 
 /** The kernel's state of a Turn, not the AI SDK's `status`. */
 export type TurnState = "streaming" | "completed" | "cancelled" | "failed" | "interrupted";
@@ -78,8 +78,8 @@ type Part<M extends UIMessage> = M["parts"][number];
 
 export type MessagePartsProps<M extends UIMessage> = {
   message: M;
-  /** Replaces a tool part's default `Tool` line. Return null to keep it. */
-  renderTool?: (part: Part<M>) => ReactNode;
+  /** Draws a tool part. Return undefined for the default `Tool` line, or null to draw nothing. */
+  renderTool?: (part: ToolPart) => ReactNode;
   renderData?: (part: Part<M>) => ReactNode;
 };
 
@@ -117,8 +117,7 @@ export function MessageParts<M extends UIMessage>({ message, renderTool, renderD
     }
     if (isToolUIPart(part)) {
       const custom = renderTool?.(part);
-      if (custom != null) return <Fragment key={key}>{custom}</Fragment>;
-      return getToolName(part) === "displayUi" ? null : <Tool key={key} part={part} />;
+      return custom === undefined ? <Tool key={key} part={part} /> : <Fragment key={key}>{custom}</Fragment>;
     }
     if (part.type.startsWith("data-")) return <Fragment key={key}>{renderData?.(part)}</Fragment>;
     return null;

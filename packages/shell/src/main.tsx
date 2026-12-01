@@ -11,6 +11,7 @@ import { rejectedPrompt } from "./draft.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeSelection, themeStorageKey } from "./theme.ts";
+import { renderTool } from "./tool-parts";
 import {
   Action,
   Actions,
@@ -33,7 +34,6 @@ import {
   type TurnState,
   useCopy,
 } from "./ui";
-import { UiSurfacePart } from "./ui-surface-part";
 import "virtual:ag-os-theme.css";
 import "./legacy.css";
 
@@ -409,7 +409,7 @@ function ChatThread({
                 >
                   <MessageParts
                     message={message}
-                    renderTool={(part) => (part.type === "tool-displayUi" ? <UiSurfacePart part={part} /> : null)}
+                    renderTool={renderTool}
                     renderData={(part) =>
                       part.type === "data-sources" ? (
                         <SourceCitations
