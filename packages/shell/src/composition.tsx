@@ -308,9 +308,14 @@ export function Composition({
     const form = blocks.find((item) => item.kind === "form" && item.collection === collection);
     const columns = form?.kind === "form" && "fields" in form ? form.fields : undefined;
     const rows =
-      state?.[collection] ?? (seed?.kind === "checklist" ? seed.items.map((text) => ({ text, done: false })) : []);
+      state && Object.hasOwn(state, collection)
+        ? (state[collection] ?? [])
+        : seed?.kind === "checklist"
+          ? seed.items.map((text) => ({ text, done: false }))
+          : [];
+    const selectedId = Object.hasOwn(selectedRows, collection) ? selectedRows[collection] : undefined;
     if (block.kind === "detail") {
-      const row = rows.filter(identified).find((row) => row.id === selectedRows[collection]);
+      const row = rows.filter(identified).find((row) => row.id === selectedId);
       return <RecordDetail title={block.title} labels={columns?.map((field) => field.label) ?? []} row={row} />;
     }
     if (block.kind === "board") {
@@ -372,7 +377,7 @@ export function Composition({
                             <Button
                               variant="ghost"
                               size="sm"
-                              aria-pressed={selectedRows[collection] === row.id}
+                              aria-pressed={selectedId === row.id}
                               onClick={() => setSelectedRows((current) => ({ ...current, [collection]: row.id }))}
                             >
                               {row.values[at]}
