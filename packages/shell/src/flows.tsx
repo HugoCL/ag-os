@@ -59,7 +59,16 @@ import {
 import { Alert, Badge, Button, Dialog, Field, Icon, Input, Select, Tabs } from "./ui";
 import "./flows.css";
 
-type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec };
+type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec; sourced?: boolean };
+type Proposal = {
+  id: string;
+  chatId: string;
+  workspaceId: string;
+  state: "proposed" | "cancelled" | "confirmed";
+  flowId: string | null;
+  spec: FlowSpec;
+  sourced: boolean;
+};
 type RunRow = FlowRunSummary & { trigger?: string };
 type RunDetail = { run: FlowRunView; spec: FlowSpec };
 type Result<T> = { ok: true; data: T } | { ok: false; status: number; error: string | undefined };
@@ -442,6 +451,12 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           cuando la actives.
         </Alert>
       ) : null}
+      {detail.sourced && !flow.enabled ? (
+        <Alert tone="warning">
+          Este flujo viene de un chat que leyó fuentes externas. Al activarlo, las apps que llama heredan esas fuentes
+          para siempre.
+        </Alert>
+      ) : null}
       {!flow.enabled && trigger?.kind === "trigger.manual" ? (
         <p className="ag-hint">Activa el flujo para ejecutarlo.</p>
       ) : null}
@@ -471,6 +486,211 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           },
         ]}
       />
+    </section>
+  );
+}
+
+const proposalLayout = (proposalId: string) => `propuesta-${proposalId}`;
+
+/**
+ * A flow that the agent proposed in a chat. The owner changes it on the canvas and confirms it, which creates the flow
+ * disabled, or discards it. Nothing here saves a version or runs anything before the confirm.
+ */
+export function FlowProposalEditor({
+  proposalId,
+  onConfirmed,
+  onBack,
+}: {
+  proposalId: string;
+  onConfirmed: (flowId: string, replace?: boolean) => void;
+  onBack: (chatId: string | undefined) => void;
+}) {
+  const [proposal, setProposal] = useState<Proposal | "failed" | "missing">();
+  const [apps, setApps] = useState<FlowApp[]>([]);
+  const [canvas, setCanvas] = useState<Canvas>();
+  const [name, setName] = useState("Flujo propuesto");
+  const [nameError, setNameError] = useState<string>();
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [flowError, setFlowError] = useState<string>();
+  const [busy, setBusy] = useState<"confirm" | "cancel">();
+  const confirmed = useRef(onConfirmed);
+  confirmed.current = onConfirmed;
+
+  useEffect(() => {
+    let cancelled = false;
+    void request<Proposal>(`/shell/api/flow-proposals/${proposalId}`).then(async (result) => {
+      if (cancelled) return;
+      if (!result.ok) {
+        setProposal(result.status === 404 ? "missing" : "failed");
+        return;
+      }
+      // A confirmed proposal is its flow now, so the address moves there and Back does not return here.
+      if (result.data.state === "confirmed" && result.data.flowId) {
+        confirmed.current(result.data.flowId, true);
+        return;
+      }
+      setProposal(result.data);
+      setCanvas({
+        spec: result.data.spec,
+        positions: placeNodes(result.data.spec, savedLayout(proposalLayout(proposalId))),
+      });
+      const listing = await request<{ apps: FlowApp[] }>(
+        `/shell/api/flows?workspaceId=${encodeURIComponent(result.data.workspaceId)}`,
+      );
+      if (!cancelled && listing.ok) setApps(listing.data.apps);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [proposalId]);
+
+  useEffect(() => {
+    if (canvas) saveLayout(proposalLayout(proposalId), canvas.positions);
+  }, [proposalId, canvas]);
+
+  const edited =
+    typeof proposal === "object" &&
+    canvas !== undefined &&
+    JSON.stringify(canvas.spec) !== JSON.stringify(proposal.spec);
+  useEffect(() => {
+    if (!edited) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [edited]);
+
+  if (proposal === "missing" || proposal === "failed") {
+    return (
+      <section className="flows" aria-label="Propuesta de flujo">
+        <Alert tone="destructive" action={<Button onClick={() => onBack(undefined)}>Volver a Flujos</Button>}>
+          {proposal === "missing" ? "Esa propuesta no está disponible." : "No se pudo cargar la propuesta."}
+        </Alert>
+      </section>
+    );
+  }
+  if (!proposal || !canvas) {
+    return (
+      <p role="status" className="ag-hint">
+        Cargando propuesta…
+      </p>
+    );
+  }
+  const { chatId } = proposal;
+  if (proposal.state === "cancelled") {
+    return (
+      <section className="flows" aria-label="Propuesta de flujo">
+        <Alert tone="primary" action={<Button onClick={() => onBack(chatId)}>Volver al chat</Button>}>
+          Descartaste esta propuesta.
+        </Alert>
+      </section>
+    );
+  }
+
+  function change(next: Canvas, touched?: string) {
+    setCanvas(next);
+    if (touched && errors[touched]) {
+      const { [touched]: _, ...rest } = errors;
+      setErrors(rest);
+    }
+  }
+
+  async function confirm() {
+    if (!canvas) return;
+    if (!name.trim()) {
+      setNameError("Escribe un nombre para el flujo.");
+      return;
+    }
+    setBusy("confirm");
+    setFlowError(undefined);
+    const result = await request<Detail>(`/shell/api/flow-proposals/${proposalId}/confirm`, "POST", {
+      name: name.trim(),
+      spec: canvas.spec,
+    });
+    setBusy(undefined);
+    if (result.ok) {
+      saveLayout(result.data.flow.id, canvas.positions);
+      onConfirmed(result.data.flow.id);
+      return;
+    }
+    const message = result.error ?? "No se pudo confirmar el flujo.";
+    if (message === "Nombre no válido.") {
+      setNameError(message);
+      return;
+    }
+    const nodes = blame(canvas.spec, message, new Set(apps.map(({ id }) => id)));
+    setErrors(Object.fromEntries(nodes.map((id) => [id, message])));
+    setFlowError(nodes.length ? "El flujo no se creó. Revisa los pasos marcados." : message);
+  }
+
+  async function discard() {
+    setBusy("cancel");
+    setFlowError(undefined);
+    const result = await request<Proposal>(`/shell/api/flow-proposals/${proposalId}/cancel`, "POST");
+    setBusy(undefined);
+    if (result.ok) onBack(chatId);
+    else setFlowError(result.error ?? "No se pudo descartar la propuesta.");
+  }
+
+  return (
+    <section className="flows flow-editor" aria-labelledby="proposal-heading">
+      <header className="flows-header">
+        <div className="flow-title">
+          <a
+            className="flow-back"
+            href={`/shell/chats/${chatId}`}
+            onClick={(event) => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              onBack(chatId);
+            }}
+          >
+            <Icon name="chevron-right" size={14} className="flow-back-icon" />
+            Volver al chat
+          </a>
+          <h2 id="proposal-heading">Propuesta de flujo</h2>
+          <p className="flow-meta">
+            <Badge tone="primary" icon="sparkles" className="flow-state">
+              Propuesta del agente
+            </Badge>
+            <span className="ag-hint">Sin confirmar{edited ? " · Con tus cambios" : ""}</span>
+          </p>
+        </div>
+        <div className="flow-actions">
+          <Button
+            variant="ghost"
+            loading={busy === "cancel"}
+            disabled={busy === "confirm"}
+            onClick={() => void discard()}
+          >
+            Descartar
+          </Button>
+          <Button loading={busy === "confirm"} disabled={busy === "cancel"} onClick={() => void confirm()}>
+            Confirmar flujo
+          </Button>
+        </div>
+      </header>
+      <p className="ag-hint flow-proposal-hint">
+        Revisa los pasos y cámbialos en el lienzo si hace falta. Al confirmar, el flujo se crea desactivado: nada se
+        ejecuta hasta que lo actives.
+      </p>
+      {proposal.sourced ? (
+        <Alert tone="warning">
+          Este chat leyó fuentes externas. El flujo guardará esas fuentes y, cuando lo actives, las apps que llama las
+          heredarán para siempre.
+        </Alert>
+      ) : null}
+      {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
+      <Field label="Nombre del flujo" error={nameError} className="flow-proposal-name">
+        <Input
+          value={name}
+          maxLength={256}
+          onChange={(event) => {
+            setName(event.target.value);
+            setNameError(undefined);
+          }}
+        />
+      </Field>
+      <FlowCanvas canvas={canvas} apps={apps} errors={errors} onChange={change} />
     </section>
   );
 }

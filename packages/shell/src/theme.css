@@ -132,6 +132,15 @@ main {
   display: none;
 }
 
+/* The agent's flow proposals close the transcript, one card each. */
+.flow-proposals {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .app-actions,
 .app-check {
   display: flex;
