@@ -291,6 +291,10 @@ export interface SourcesProps extends Disclosure {
   sources: Array<{ id?: string; sourceId?: string; title?: string; label?: string; url?: string }>;
   /** Sources that could not be read, as sentences. */
   failures?: string[];
+  /** The Shell: each label becomes a button that opens the source in a dialog the caller owns. */
+  onOpen?: (source: { id: string; label: string }) => void;
+  /** The Shell: disables those buttons, for example while a draft is being created. */
+  disabled?: boolean;
   className?: string;
 }
 export declare function Sources(props: SourcesProps): React.ReactElement;

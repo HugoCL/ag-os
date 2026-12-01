@@ -336,7 +336,8 @@ render(<Demo />);`,
     `The model's thinking, folded away. Pass the text as children, \`isStreaming\` while the \`reasoning\` part is open, and \`duration\` in seconds once it closes.
 
 - Open while it streams, closed afterwards. The person can reopen it.
-- It is part of the agent's trace: a quiet line of \`text-small\`, and when open its text hangs from a hairline. No box.`,
+- It is part of the agent's trace: a quiet line of \`text-small\`, and when open its text hangs from a hairline. No box.
+- In the Shell, \`defaultOpen\` follows the part until the person opens or closes the line, so it folds when the part ends. The server does not send reasoning to the browser yet, so the Shell never shows one.`,
     `render(<>
   <A.Reasoning isStreaming>{"La persona pide una lista para una mudanza. Reviso si hay fuentes aprobadas…"}</A.Reasoning>
   <A.Reasoning duration={4}>{"Agrupé las tareas por semana."}</A.Reasoning>
@@ -349,7 +350,8 @@ render(<Demo />);`,
 - Collapsed, it is one line: the tool's code name in mono and a \`Status\` in Spanish (Preparando, En curso, Espera aprobación, Completada, Error, Denegada). No box, so six calls in a row stay readable.
 - Open, its input and output hang from a hairline, in mono on \`muted\`. Closed by default, open on error.
 - Pass \`title\` to show a human name instead of the code name.
-- A call that waits for a person is not a \`Tool\`; render \`Confirmation\`.`,
+- A call that waits for a person is not a \`Tool\`; render \`Confirmation\`.
+- In the Shell it shows only the part's name, state, \`input\`, \`output\` and \`errorText\`; an empty input is left out, and an open line with nothing yet says "Sin detalles todavía.". A call that fails after it is drawn opens then.`,
     `render(<>
   <A.Tool part={{type:"tool-readSource",toolCallId:"a",state:"input-available",input:{source:"inventario",rows:20}}} />
   <A.Tool defaultOpen part={{type:"tool-readSource",toolCallId:"b",state:"output-available",input:{source:"inventario",rows:2},output:"2 filas leídas de “Inventario de bodega”."}} />
@@ -377,7 +379,8 @@ render(<Demo />);`,
 
 - A source with a \`url\` is a link that opens in a new tab; an Approved MCP source has no URL and is shown by its label.
 - The number, in mono, matches the \`InlineCitation\` in the text.
-- A source that could not be read goes in \`failures\`, not silently missing.`,
+- A source that could not be read goes in \`failures\`, not silently missing.
+- The Shell passes approved-source labels only, with \`onOpen(source)\` (each label becomes a button that opens the source's excerpt in a dialog the Shell owns) and \`disabled\`. The line opens on its own when a source failed, and its label counts both: "1 fuente · 1 sin leer".`,
     `render(<>
   <A.Sources defaultOpen sources={[{id:"inv",label:"Inventario de bodega"},{sourceId:"s2",url:"https://docs.empresa.com/mudanzas",title:"Política de mudanzas"}]} failures={["No se pudo leer “Proveedores”."]} />
   <A.Sources sources={[{id:"a",label:"Inventario de bodega"}]} />
