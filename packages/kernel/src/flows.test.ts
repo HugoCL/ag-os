@@ -3896,3 +3896,59 @@ test("a delay wake that cannot read retries on the backoff without rejecting, an
   await assert.rejects(store.flows.pump(), /deteniendo/);
   assert.deepEqual(unhandled, []);
 });
+
+test("an approval survives a restart, and the decision after it runs the next step once", async (t) => {
+  const { store, org, workspace, app, path, stop } = fixture(t);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Pide", asking(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.equal(run.state, "waiting");
+  await stop();
+  const calls: string[] = [];
+  const restarted = new Store(path, { freeDiskFraction: () => 1 });
+  t.after(() => restarted.close());
+  restarted.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    onInvocation("id");
+    calls.push(method);
+    return done(method, "id");
+  });
+  restarted.flows.recover();
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.show(org, run.id).state, "waiting", "a restart decides nothing");
+  assert.deepEqual(calls, []);
+  const results = await Promise.allSettled([
+    restarted.flows.approve(org, run.id),
+    restarted.flows.approve(org, run.id),
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(restarted.flows.show(org, run.id).state, "done");
+  assert.deepEqual(calls, ["after"]);
+  await restarted.flows.pump();
+  assert.deepEqual(calls, ["after"]);
+});
+
+test("a trigger scan that keeps failing does not starve a due delay", async (t) => {
+  const f = fixture(t, Date.now, { timers: true });
+  const { store, db, org, workspace, app, calls } = f;
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Espera", delayed(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  db.prepare("UPDATE flow_step SET wake_at = 1 WHERE state = 'waiting'").run();
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (sql.includes("FROM flow_trigger t")) throw new Error("trigger read refused");
+    return prepare.call(this, sql);
+  });
+  t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  store.flows.pumpInBackground();
+  for (let turn = 0; turn < 20 && store.flows.show(org, run.id).state !== "done"; turn++) await flush();
+  assert.equal(store.flows.show(org, run.id).state, "done");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+});

@@ -225,13 +225,17 @@ export class Flows {
   pumpInBackground(): void {
     if (this.#closed) return;
     if (!this.#pumpRetry) {
-      try {
-        this.#triggers.scan();
-        this.#wakeDelays();
-        this.#armTriggers();
-      } catch (error) {
-        this.#failPump(error);
+      // A trigger scan that keeps failing must not starve the delays, so each has its own try.
+      let failed = false;
+      for (const work of [() => this.#triggers.scan(), () => this.#wakeDelays()]) {
+        try {
+          work();
+        } catch (error) {
+          if (!failed) this.#failPump(error);
+          failed = true;
+        }
       }
+      if (!failed) this.#armTriggers();
     }
     if (this.#pumping) {
       try {
