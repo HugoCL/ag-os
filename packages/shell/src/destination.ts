@@ -5,18 +5,23 @@ export type Destination =
   | { kind: "agents" }
   | { kind: "apps" }
   | { kind: "app"; appId: string }
-  | { kind: "flows" }
+  /** With `proposalId`, a flow the agent proposed in a chat, on the canvas. */
+  | { kind: "flows"; proposalId?: string }
   | { kind: "flow"; flowId: string };
 
 const chatPath = /^\/shell\/chats\/([A-Za-z0-9-]+)$/;
 const appPath = /^\/shell\/apps\/([A-Za-z0-9-]+)$/;
 const flowPath = /^\/shell\/flows\/([A-Za-z0-9-]+)$/;
+const proposalSearch = /^\?proposal=([0-9a-f-]{36})$/u;
 
 /** Any other path under /shell is a new chat. */
 export function parseDestination(pathname: string, search: string): Destination {
   if (pathname === "/shell/agents") return { kind: "agents" };
   if (pathname === "/shell/apps") return { kind: "apps" };
-  if (pathname === "/shell/flows") return { kind: "flows" };
+  if (pathname === "/shell/flows") {
+    const proposalId = search.match(proposalSearch)?.[1];
+    return proposalId ? { kind: "flows", proposalId } : { kind: "flows" };
+  }
   const flowId = pathname.match(flowPath)?.[1];
   if (flowId) return { kind: "flow", flowId };
   const appId = pathname.match(appPath)?.[1];
@@ -57,7 +62,7 @@ export function destinationPath(destination: Destination): string {
     case "app":
       return `/shell/apps/${destination.appId}`;
     case "flows":
-      return "/shell/flows";
+      return destination.proposalId ? `/shell/flows?proposal=${destination.proposalId}` : "/shell/flows";
     case "flow":
       return `/shell/flows/${destination.flowId}`;
   }
@@ -135,12 +140,12 @@ const indexOf = (state: unknown) =>
 
 /**
  * The Shell's guard for a flow with unsaved changes. Each entry the Shell pushes carries its index, so Cancelar on
- * Back or Forward returns to the entry it left with `go` and the forward entries stay. A sign-out asks before its
- * request; once the session is gone nothing can be saved, so the reload after it does not ask again.
+ * Back or Forward returns to the entry it left with `go` and the forward entries stay. Staying on an entry with no
+ * index pushes `shownPath`, the address of the destination the Shell shows. A sign-out asks before its request; once
+ * the session is gone nothing can be saved, so the reload after it does not ask again.
  */
-export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, here: () => string) {
+export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, shownPath: () => string) {
   let shown = indexOf(history.state) ?? 0;
-  let shownAt = here();
   if (indexOf(history.state) === undefined) history.replaceState({ index: shown }, "");
   let unsaved = false;
   let signedOut = false;
@@ -148,7 +153,6 @@ export function leaveGuard(history: ShellHistory, ask: (message: string) => bool
   const mayLeaveNow = () => signedOut || mayLeave(unsaved, ask);
   const push = (url: string) => {
     shown += 1;
-    shownAt = url;
     history.pushState({ index: shown }, "", url);
   };
   return {
@@ -159,7 +163,6 @@ export function leaveGuard(history: ShellHistory, ask: (message: string) => bool
     push,
     /** Shows `url` in place of the current entry, which keeps its index. */
     replace(url: string) {
-      shownAt = url;
       history.replaceState({ index: shown }, "", url);
     },
     /** After a popstate: whether the Shell shows the new location. The popstate of an undo shows nothing. */
@@ -172,12 +175,11 @@ export function leaveGuard(history: ShellHistory, ask: (message: string) => bool
       undoing = false;
       if (mayLeaveNow()) {
         if (index !== undefined) shown = index;
-        shownAt = here();
         return true;
       }
       if (index === undefined) {
-        // An entry without an index cannot be undone with `go`, so the shown address comes back as a new entry.
-        push(shownAt);
+        // An entry without an index cannot be undone with `go`, so the shown destination comes back as a new entry.
+        push(shownPath());
       } else {
         undoing = true;
         history.go(shown - index);

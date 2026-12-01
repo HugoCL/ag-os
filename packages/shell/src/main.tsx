@@ -113,7 +113,7 @@ function FlowProposals({ proposals, onOpen }: { proposals: FlowProposalSummary[]
         const path =
           proposal.state === "confirmed" && proposal.flowId
             ? `/shell/flows/${proposal.flowId}`
-            : `/shell/flows?proposal=${proposal.id}`;
+            : destinationPath({ kind: "flows", proposalId: proposal.id });
         const steps = `${proposal.steps} ${proposal.steps === 1 ? "paso" : "pasos"}`;
         return (
           <li key={proposal.id}>
@@ -150,11 +150,6 @@ const flowsPath = destinationPath({ kind: "flows" });
 const FlowList = lazy(() => import("./flows").then((module) => ({ default: module.FlowList })));
 const FlowEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowEditor })));
 const FlowProposalEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowProposalEditor })));
-/** A proposal opens on the canvas at `/shell/flows?proposal=<id>`. */
-const proposalOf = (search: string) => {
-  const id = new URLSearchParams(search).get("proposal");
-  return id && /^[0-9a-f-]{36}$/u.test(id) ? id : undefined;
-};
 const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });
 
 const viewHere = (navigation: number) => viewAt(window.location.pathname, window.location.search, navigation);
@@ -771,7 +766,7 @@ function Shell() {
     leaveGuard(
       window.history,
       (message) => window.confirm(message),
-      () => window.location.pathname + window.location.search,
+      () => destinationPath(viewRef.current.destination),
     ),
   );
   const markUnsavedFlow = useCallback((unsaved: boolean) => guard.mark(unsaved), [guard]);
@@ -873,7 +868,6 @@ function Shell() {
     href: `/shell/apps/${id}`,
   }));
   const current = railCurrent(destination);
-  const proposalId = destination.kind === "flows" ? proposalOf(window.location.search) : undefined;
   const settings = (
     <Dialog open={settingsOpen} onOpenChange={setSettingsOpen} title="Configuración" size="sm">
       <ThemeSettings presets={presets} preset={theme.preset} mode={theme.mode} onChange={changeTheme} />
@@ -996,10 +990,10 @@ function Shell() {
               </p>
             }
           >
-            {destination.kind === "flows" && proposalId ? (
+            {destination.kind === "flows" && destination.proposalId ? (
               <FlowProposalEditor
-                key={proposalId}
-                proposalId={proposalId}
+                key={destination.proposalId}
+                proposalId={destination.proposalId}
                 onConfirmed={(id, replace) => go(`${flowsPath}/${id}`, replace)}
                 onBack={(chatId) => go(chatId ? `/shell/chats/${chatId}` : flowsPath)}
                 onUnsavedChange={markUnsavedFlow}
