@@ -1,0 +1,10 @@
+/* A source's excerpt and its rows are literal text: their line breaks stay, and a long value wraps. */
+.source-text,
+.source-row .ag-choice-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.source-options {
+  gap: var(--space-1);
+}

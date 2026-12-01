@@ -1,6 +1,7 @@
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { AppDraft } from "./apps";
-import { Button, Sources } from "./ui";
+import { Alert, Button, Checkbox, Dialog, Skeleton, Sources } from "./ui";
+import "./sources.css";
 
 export type SourceLabel = { id: string; label: string };
 export type SourceParts = { references: SourceLabel[]; failures: string[] };
@@ -21,68 +22,98 @@ export function SourcePicker({
   onSelect: (ids: string[]) => void;
   disabled: boolean;
 }) {
-  const title = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [sources, setSources] = useState<SourceLabel[]>([]);
-  const [status, setStatus] = useState("");
+  const [open, setOpen] = useState(false);
+  const [sources, setSources] = useState<SourceLabel[]>();
+  const [failed, setFailed] = useState(false);
 
-  async function open() {
-    dialog.current?.showModal();
-    setSources([]);
-    setStatus("Cargando fuentes…");
+  async function load() {
+    setSources(undefined);
+    setFailed(false);
     const query = new URLSearchParams();
     if (chatId) query.set("chatId", chatId);
     else if (workspaceId) query.set("workspaceId", workspaceId);
     try {
       const response = await fetch(`/shell/api/sources?${query}`);
       if (!response.ok) throw new Error();
-      const data = (await response.json()) as { sources: SourceLabel[] };
-      setSources(data.sources);
-      setStatus(data.sources.length ? "" : "No hay fuentes aprobadas disponibles.");
+      setSources(((await response.json()) as { sources: SourceLabel[] }).sources);
     } catch {
-      setStatus("No se pudieron cargar las fuentes.");
+      setFailed(true);
     }
   }
 
   return (
     <>
-      <Button variant="outline" size="sm" aria-haspopup="dialog" disabled={disabled} onClick={() => void open()}>
+      <Button
+        variant="outline"
+        size="sm"
+        aria-haspopup="dialog"
+        disabled={disabled}
+        onClick={() => {
+          setOpen(true);
+          void load();
+        }}
+      >
         Fuentes{selected.length ? ` (${selected.length})` : ""}
       </Button>
-      <dialog className="source-dialog" ref={dialog} aria-labelledby={title}>
-        <h2 id={title}>Fuentes</h2>
-        <p>Elige hasta dos fuentes para el próximo mensaje.</p>
-        {status && <p role="status">{status}</p>}
-        <div className="source-options">
-          {sources.map(({ id, label }) => (
-            <label key={id}>
-              <input
-                type="checkbox"
+      <Dialog
+        open={open}
+        onOpenChange={setOpen}
+        size="md"
+        title="Fuentes"
+        description="Elige hasta dos fuentes para el próximo mensaje."
+        footer={
+          <>
+            {selected.length > 0 && (
+              <Button variant="outline" onClick={() => onSelect([])}>
+                Quitar selección
+              </Button>
+            )}
+            <Button onClick={() => setOpen(false)}>Listo</Button>
+          </>
+        }
+      >
+        {failed ? (
+          <Alert
+            tone="destructive"
+            title="No se pudieron cargar las fuentes."
+            action={
+              <Button variant="outline" size="sm" onClick={() => void load()}>
+                Reintentar
+              </Button>
+            }
+          />
+        ) : !sources ? (
+          <>
+            <p className="ag-hint" role="status">
+              Cargando fuentes…
+            </p>
+            <Skeleton height="1.25rem" />
+            <Skeleton height="1.25rem" />
+          </>
+        ) : sources.length === 0 ? (
+          <p className="ag-hint" role="status">
+            No hay fuentes aprobadas disponibles.
+          </p>
+        ) : null}
+        {sources && (sources.length > 0 || unavailable > 0) && (
+          <fieldset className="ag-fieldset source-options">
+            {sources.map(({ id, label }) => (
+              <Checkbox
+                key={id}
+                label={label}
                 checked={selected.includes(id)}
                 disabled={selected.length === 2 && !selected.includes(id)}
                 onChange={(event) =>
                   onSelect(event.target.checked ? [...selected, id] : selected.filter((item) => item !== id))
                 }
               />
-              {label}
-            </label>
-          ))}
-          {Array.from({ length: unavailable }, (_, index) => `hidden-${index}`).map((key) => (
-            <label key={key} className="muted">
-              <input type="checkbox" disabled />
-              No disponible para ti
-            </label>
-          ))}
-        </div>
-        {selected.length > 0 && (
-          <button type="button" onClick={() => onSelect([])}>
-            Quitar selección
-          </button>
+            ))}
+            {Array.from({ length: unavailable }, (_, index) => `hidden-${index}`).map((key) => (
+              <Checkbox key={key} className="source-unavailable" label="No disponible para ti" disabled />
+            ))}
+          </fieldset>
         )}
-        <button type="button" onClick={() => dialog.current?.close()}>
-          Listo
-        </button>
-      </dialog>
+      </Dialog>
     </>
   );
 }
@@ -93,16 +124,21 @@ export function SourceCitations({
   chatId,
   onDraft,
 }: SourceParts & { chatId: string | null; onDraft: (draft: AppDraft) => void }) {
-  const title = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState({ label: "", text: "" });
+  const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<{ id: string; rows: SourceRow[] }>();
   const [selected, setSelected] = useState<number[]>([]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const request = useRef<AbortController | undefined>(undefined);
 
-  async function open(reference: SourceLabel) {
+  function close() {
+    request.current?.abort();
+    setOpen(false);
+  }
+
+  async function show(reference: SourceLabel) {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -110,7 +146,8 @@ export function SourceCitations({
     setSelected([]);
     setError("");
     setDetail({ label: reference.label, text: "Cargando extracto…" });
-    dialog.current?.showModal();
+    setLoading(true);
+    setOpen(true);
     try {
       const response = await fetch(`/shell/api/source-results/${encodeURIComponent(reference.id)}`, {
         signal: controller.signal,
@@ -122,6 +159,8 @@ export function SourceCitations({
       if (data.rows?.length) setResult({ id: reference.id, rows: data.rows });
     } catch {
       if (!controller.signal.aborted) setDetail({ label: reference.label, text: "Fuente no disponible." });
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
     }
   }
 
@@ -143,7 +182,7 @@ export function SourceCitations({
       }
       if (!response.ok) throw new Error();
       const { draft } = (await response.json()) as { draft: AppDraft };
-      dialog.current?.close();
+      close();
       onDraft(draft);
     } catch {
       setError("No se pudo abrir la vista previa.");
@@ -157,55 +196,52 @@ export function SourceCitations({
       <Sources
         sources={references}
         failures={failures}
-        onOpen={(reference) => void open(reference)}
+        onOpen={(reference) => void show(reference)}
         disabled={pending}
       />
-      <dialog
-        className="source-dialog"
-        ref={dialog}
-        aria-labelledby={title}
-        onClose={() => request.current?.abort()}
-        onCancel={(event) => {
-          if (pending) event.preventDefault();
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) close();
         }}
+        dismissible={!pending}
+        size="md"
+        title={detail.label}
+        footer={
+          <>
+            <Button variant="outline" aria-disabled={pending || undefined} onClick={close}>
+              Cerrar fuente
+            </Button>
+            {result && chatId && (
+              <Button aria-disabled={pending || !selected.length || undefined} onClick={() => void preview()}>
+                Vista previa ({selected.length})
+              </Button>
+            )}
+          </>
+        }
       >
-        <h2 id={title}>{detail.label}</h2>
-        <p className="source-excerpt" aria-live="polite">
+        <p className={loading ? "ag-hint source-text" : "source-text"} aria-live="polite">
           {detail.text}
         </p>
         {result && chatId && (
-          <>
-            <fieldset className="source-options">
-              <legend>Elige las filas para tu app privada</legend>
-              {result.rows.map(({ id, text }) => (
-                <label key={id}>
-                  <input
-                    type="checkbox"
-                    checked={selected.includes(id)}
-                    disabled={pending}
-                    onChange={(event) =>
-                      setSelected((ids) => (event.target.checked ? [...ids, id] : ids.filter((value) => value !== id)))
-                    }
-                  />
-                  <span className="source-excerpt">{text}</span>
-                </label>
-              ))}
-            </fieldset>
-            <button
-              className="primary"
-              type="button"
-              disabled={pending || !selected.length}
-              onClick={() => void preview()}
-            >
-              Vista previa ({selected.length})
-            </button>
-          </>
+          <fieldset className="ag-fieldset source-options">
+            <legend className="ag-field-label">Elige las filas para tu app privada</legend>
+            {result.rows.map(({ id, text }) => (
+              <Checkbox
+                key={id}
+                className="source-row"
+                label={text}
+                checked={selected.includes(id)}
+                disabled={pending}
+                onChange={(event) =>
+                  setSelected((ids) => (event.target.checked ? [...ids, id] : ids.filter((value) => value !== id)))
+                }
+              />
+            ))}
+          </fieldset>
         )}
-        {error && <p role="alert">{error}</p>}
-        <button type="button" disabled={pending} onClick={() => dialog.current?.close()}>
-          Cerrar fuente
-        </button>
-      </dialog>
+        {error && <Alert tone="destructive" title={error} />}
+      </Dialog>
     </>
   );
 }
