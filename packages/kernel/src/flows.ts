@@ -159,6 +159,8 @@ export class Flows {
    */
   #unstartable = new Set<string>();
   #retryCancels: Array<() => void> = [];
+  /** Start-retry timers, keyed by run, so a pause or a drop can stop them. */
+  #startAborts = new Map<string, Array<() => void>>();
 
   constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
     this.#db = db;
@@ -310,10 +312,17 @@ export class Flows {
   disable(scope: Scope, flowId: unknown): FlowInfo {
     const flow = this.#ownedFlow(scope, flowId);
     const now = this.#now();
-    transaction(this.#db, () => {
+    const paused = transaction(this.#db, () => {
       this.#db
         .prepare("UPDATE flow SET enabled = 0, updated_at = ? WHERE org_id = ? AND id = ?")
         .run(now, flow.orgId, flow.id);
+      const rows = this.#db
+        .prepare(
+          `SELECT id FROM flow_run WHERE org_id = ? AND flow_id = ? AND state = 'active'
+           AND NOT EXISTS (
+             SELECT 1 FROM flow_step s WHERE s.org_id = flow_run.org_id AND s.run_id = flow_run.id AND s.state = 'started')`,
+        )
+        .all(flow.orgId, flow.id) as { id: string }[];
       this.#db
         .prepare(
           `UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND flow_id = ? AND state = 'active'
@@ -323,7 +332,9 @@ export class Flows {
         .run(now, flow.orgId, flow.id);
       this.#audit(flow.orgId, "flow.disable", flow.id, null, actorOf(flow.actor));
       this.#resume(flow.orgId, flow.workspaceId);
+      return rows.map((row) => row.id);
     });
+    for (const id of paused) this.#releaseStart(id);
     return this.#info(flow.orgId, flow.id);
   }
 
@@ -445,6 +456,7 @@ export class Flows {
       }
       throw new StoreInputError("La ejecución no está en pausa ni esperando una decisión.");
     });
+    this.#releaseStart(run.id);
     return this.show(scope, run.id);
   }
 
@@ -605,6 +617,7 @@ export class Flows {
         if (!plan) return;
         const claimed = this.#durable(() => {
           if (this.#state(job.orgId, plan.stepId) !== "ready") return false;
+          if (this.#runState(job.orgId, job.runId) !== "active") return false;
           transition("ready", "started");
           this.#db
             .prepare("UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?")
@@ -614,7 +627,8 @@ export class Flows {
         if (!claimed) return;
         return plan;
       } catch (error) {
-        await this.#waitOrGiveUp(attempt, error, () => this.#giveUpOnStart(job, error));
+        const outcome = await this.#waitOrGiveUp(attempt, error, () => this.#giveUpOnStart(job, error), job.runId);
+        if (outcome === "aborted") return;
       }
     }
   }
@@ -639,6 +653,7 @@ export class Flows {
       transaction(this.#db, () => {
         const step = this.#step(job.orgId, job.stepId);
         if (step?.state !== "ready") return;
+        if (this.#runState(job.orgId, job.runId) !== "active") return;
         this.#failRun(job, step, saveFailure(error).message);
       });
     } catch {
@@ -647,32 +662,66 @@ export class Flows {
     }
   }
 
-  async #waitOrGiveUp(index: number, error: unknown, onGiveUp?: () => void): Promise<void> {
+  async #waitOrGiveUp(
+    index: number,
+    error: unknown,
+    onGiveUp?: () => void,
+    runId?: string,
+  ): Promise<"retry" | "aborted"> {
     const delay = SAVE_BACKOFF_MS[index];
     if (this.#closed || delay === undefined) {
       if (!this.#closed) onGiveUp?.();
       throw saveFailure(error);
     }
-    await new Promise<void>((resolve, reject) => {
+    if (await this.#delay(delay, error, runId)) return "aborted";
+    if (this.#closed) throw saveFailure(error);
+    return "retry";
+  }
+
+  /** Waits out a save retry. Shutdown rejects it. Pausing or dropping `runId` resolves `true` and leaves the step. */
+  #delay(ms: number, error: unknown, runId?: string): Promise<boolean> {
+    if (this.#closed) throw saveFailure(error);
+    return new Promise((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
-      const cancel = () => {
+      let abort: (() => void) | undefined;
+      const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
         this.#retryCancels = this.#retryCancels.filter((item) => item !== cancel);
+        if (runId !== undefined && abort) this.#forgetAbort(runId, abort);
         clearTimeout(timer);
-        reject(saveFailure(error));
+        fn();
       };
+      const cancel = () => finish(() => reject(saveFailure(error)));
+      abort = () => finish(() => resolve(true));
       timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.#retryCancels = this.#retryCancels.filter((item) => item !== cancel);
-        if (this.#closed) reject(saveFailure(error));
-        else resolve();
-      }, delay);
+        finish(() => (this.#closed ? reject(saveFailure(error)) : resolve(false)));
+      }, ms);
       timer.unref();
       this.#retryCancels.push(cancel);
+      if (runId !== undefined) {
+        const list = this.#startAborts.get(runId) ?? [];
+        list.push(abort);
+        this.#startAborts.set(runId, list);
+      }
     });
+  }
+
+  #forgetAbort(runId: string, abort: () => void) {
+    const list = this.#startAborts.get(runId);
+    if (!list) return;
+    const next = list.filter((item) => item !== abort);
+    if (next.length === 0) this.#startAborts.delete(runId);
+    else this.#startAborts.set(runId, next);
+  }
+
+  /** Drops a start retry and the held-out mark so a later resume is scheduled normally. */
+  #releaseStart(runId: string) {
+    this.#unstartable.delete(runId);
+    const aborts = this.#startAborts.get(runId) ?? [];
+    this.#startAborts.delete(runId);
+    for (const abort of aborts) abort();
   }
 
   #plan(job: Job): { stepId: string; appId: AppId; method: string; args: JsonValue[] } | undefined {
@@ -824,6 +873,7 @@ export class Flows {
       .prepare("UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'active'")
       .run(this.#now(), job.orgId, job.runId);
     this.#resume(job.orgId, job.workspaceId);
+    this.#releaseStart(job.runId);
   }
 
   #resume(orgId: string, workspaceId: string): string[] {
@@ -1082,6 +1132,12 @@ export class Flows {
 
   #state(orgId: string, stepId: string) {
     return this.#db.prepare("SELECT state FROM flow_step WHERE org_id = ? AND id = ?").get(orgId, stepId)?.state as
+      | string
+      | undefined;
+  }
+
+  #runState(orgId: string, runId: string) {
+    return this.#db.prepare("SELECT state FROM flow_run WHERE org_id = ? AND id = ?").get(orgId, runId)?.state as
       | string
       | undefined;
   }

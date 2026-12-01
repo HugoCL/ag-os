@@ -12,6 +12,7 @@ import { effectiveRequirements, mcpSource, recordRequirements } from "./data-req
 import {
   type FlowRunner,
   HISTORY_MS,
+  MAX_IN_FLIGHT,
   MAX_OUTPUT_BYTES,
   markFlowEffect,
   SAVE_BACKOFF_MS,
@@ -1449,7 +1450,7 @@ test("recovery activates a paused run when blocked runs free their slots, and le
   assert.ok(calls.includes("put"));
 });
 
-test("a busy process is not reclaimed when another flow needs the only slot", async (t) => {
+test("a second flow gets the workspace-limit error while the first completes", async (t) => {
   const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
   let release: () => void = () => {};
   let held = false;
@@ -1508,4 +1509,111 @@ test("a busy process is not reclaimed when another flow needs the only slot", as
   assert.match(step?.error ?? "", /Límite de procesos del workspace/);
   release();
   assert.equal((await pending).state, "done");
+});
+
+test("a paused run is not started when its save retry fires", async (t) => {
+  const { store, db, org, workspace, otherWorkspace, app } = fixture(t);
+  const local = app("Notas");
+  const elsewhere = app("Otra", otherWorkspace.id);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  t.after(release);
+  let victimId = "";
+  let controlId = "";
+  let fillerId = "";
+  let resumedId = "";
+  let victimStarts = 0;
+  let controlStarts = 0;
+  let held = 0;
+  let resumedStarts = 0;
+  store.flows.bind(async (_scope, _appId, _method, _args, actor, onInvocation) => {
+    const invocationId = `inv-${victimStarts + controlStarts + held + resumedStarts + 1}`;
+    onInvocation(invocationId);
+    if (actor.kind === "flow" && actor.flowId === victimId) victimStarts += 1;
+    else if (actor.kind === "flow" && actor.flowId === controlId) {
+      controlStarts += 1;
+      await gate;
+    } else if (actor.kind === "flow" && actor.flowId === fillerId) {
+      held += 1;
+      await gate;
+    } else if (actor.kind === "flow" && actor.flowId === resumedId) resumedStarts += 1;
+    return done(null, invocationId);
+  });
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  const victim = store.flows.create(org, workspace.id, "Pausa", spec(local.id));
+  const control = store.flows.create(org, workspace.id, "Sigue", spec(local.id));
+  const filler = store.flows.create(org, workspace.id, "Llena", spec(local.id));
+  const resumed = store.flows.create(org, otherWorkspace.id, "Retoma", spec(elsewhere.id));
+  victimId = victim.id;
+  controlId = control.id;
+  fillerId = filler.id;
+  resumedId = resumed.id;
+  for (const item of [victim, control, filler, resumed]) await store.flows.enable(org, item.id);
+  const prepare = DatabaseSync.prototype.prepare;
+  const failedOnce = new Set<string>();
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql !== "UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?") return statement;
+    const run = statement.run;
+    const ownerOf = prepare.call(
+      this,
+      `SELECT r.flow_id AS flowId FROM flow_step s
+       JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id WHERE s.id = ?`,
+    );
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      const stepId = args[1];
+      const row = typeof stepId === "string" ? (ownerOf.get(stepId) as { flowId: string } | undefined) : undefined;
+      const watched = row?.flowId === victimId || row?.flowId === controlId || row?.flowId === resumedId;
+      if (watched && row && !failedOnce.has(row.flowId)) {
+        failedOnce.add(row.flowId);
+        throw new Error("sqlite refuses");
+      }
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const victimRun = store.flows.run(org, victim.id, null);
+  const controlRun = store.flows.run(org, control.id, null);
+  const resumedRun = store.flows.run(org, resumed.id, null);
+  for (const pending of [victimRun, controlRun, resumedRun]) pending.catch(() => {});
+  for (let turn = 0; turn < 20 && failedOnce.size < 3; turn++) await flush();
+  assert.equal(failedOnce.size, 3, "control: each run failed its first start write");
+  store.flows.disable(org, victim.id);
+  store.flows.disable(org, resumed.id);
+  const fillers = Array.from({ length: MAX_IN_FLIGHT - 1 }, () => store.flows.run(org, filler.id, null));
+  for (const pending of fillers) pending.catch(() => {});
+  for (let turn = 0; turn < 40 && held < MAX_IN_FLIGHT - 1; turn++) await flush();
+  assert.equal(held, MAX_IN_FLIGHT - 1);
+  await store.flows.enable(org, victim.id);
+  const victimRow = db.prepare("SELECT id, state FROM flow_run WHERE flow_id = ?").get(victim.id) as {
+    id: string;
+    state: string;
+  };
+  assert.equal(victimRow.state, "paused");
+  let resumedDone = false;
+  const enabling = store.flows.enable(org, resumed.id).then(() => {
+    resumedDone = true;
+  });
+  for (let turn = 0; turn < 20 && !resumedDone; turn++) await flush();
+  assert.equal(resumedDone, true, "the scheduler starts a resumed run without waiting for the old retry");
+  assert.equal(resumedStarts, 1);
+  await enabling;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  for (let turn = 0; turn < 20 && controlStarts < 1; turn++) await flush();
+  assert.equal(victimStarts, 0, "a paused run is not started by its retry");
+  assert.equal(store.flows.show(org, victimRow.id).state, "paused");
+  assert.equal(controlStarts, 1, "an active run's retry still starts the step");
+  release();
+  await Promise.all([victimRun, controlRun, resumedRun, ...fillers].map((pending) => pending.catch(() => undefined)));
 });
