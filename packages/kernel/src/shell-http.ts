@@ -248,7 +248,12 @@ export function createShell(
       const flowMatch = path.match(/^\/shell\/api\/flows\/([0-9a-f-]{36})(?:\/(enable|disable|run|runs))?$/u);
       if (flowMatch?.[1]) {
         const [, flowId, action] = flowMatch;
-        if (!action && request.method === "GET") return sendJson(response, 200, flows.read(user, flowId));
+        if (!action && request.method === "GET") {
+          const version = url.searchParams.get("version");
+          const selected =
+            version === null ? undefined : /^[1-9][0-9]{0,8}$/u.test(version) ? Number(version) : version;
+          return sendJson(response, 200, flows.read(user, flowId, selected));
+        }
         if (!action && request.method === "PATCH") {
           const body = await write(maxFlowBytes);
           if (!body) return;

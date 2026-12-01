@@ -1047,6 +1047,40 @@ test("only the owner reaches the flow routes, and the owner builds, runs, approv
   assert.equal(((await dropped.json()) as { run: { state: string } }).run.state, "failed");
 });
 
+test("only the owner reads an older version of a flow through the Shell", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const manual = { version: 1, nodes: [{ id: "start", kind: "trigger.manual" }], edges: [] };
+  const schedule = { version: 1, nodes: [{ id: "start", kind: "trigger.schedule", cron: "0 9 * * 1-5" }], edges: [] };
+  const { chat } = (await (await call("POST", "chats", {})).json()) as { chat: { workspaceId: string } };
+  const created = await call("POST", "flows", { workspaceId: chat.workspaceId, name: "Versiones", spec: manual });
+  const { flow } = (await created.json()) as { flow: { id: string } };
+  assert.equal((await call("PATCH", `flows/${flow.id}`, { spec: schedule })).status, 200);
+  const older = await call("GET", `flows/${flow.id}?version=1`);
+  assert.equal(older.status, 200);
+  const { version, latest, spec } = (await older.json()) as { version: number; latest: number; spec: unknown };
+  assert.deepEqual({ version, latest, spec }, { version: 1, latest: 2, spec: manual });
+  // Control: without a version the route answers the latest one.
+  assert.equal(((await (await call("GET", `flows/${flow.id}`)).json()) as { version: number }).version, 2);
+  assert.deepEqual(await (await call("GET", `flows/${flow.id}?version=1`, undefined, foreign)).json(), {
+    error: "Ese flujo no está disponible.",
+  });
+  for (const missing of ["3", "0", "uno"]) {
+    const refused = await call("GET", `flows/${flow.id}?version=${missing}`);
+    assert.equal(refused.status, 409);
+    assert.deepEqual(await refused.json(), { error: "Esa versión no existe." });
+  }
+});
+
 test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);
