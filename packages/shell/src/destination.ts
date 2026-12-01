@@ -128,6 +128,7 @@ export const mayLeave = (unsaved: boolean, ask: (message: string) => boolean) =>
 /** The part of `window.history` the guard uses. */
 export type ShellHistory = {
   readonly state: unknown;
+  readonly length: number;
   pushState(state: unknown, unused: string, url: string): void;
   replaceState(state: unknown, unused: string, url?: string): void;
   go(delta: number): void;
@@ -145,7 +146,8 @@ const indexOf = (state: unknown) =>
  * the session is gone nothing can be saved, so the reload after it does not ask again.
  */
 export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, shownPath: () => string) {
-  let shown = indexOf(history.state) ?? 0;
+  // A load with no state, such as a plain link, adds the last entry. A reload or a traversal keeps the entry's index.
+  let shown = indexOf(history.state) ?? history.length - 1;
   if (indexOf(history.state) === undefined) history.replaceState({ index: shown }, "");
   let unsaved = false;
   let signedOut = false;
