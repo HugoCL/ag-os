@@ -40,7 +40,10 @@ export function Artifact({ title, description, badge, actions, footer, titleId, 
         </div>
         {actions ? <div className="ag-artifact-actions">{actions}</div> : null}
       </header>
-      <div className="ag-artifact-body">{children}</div>
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: the body scrolls beside the chat, and Safari does not focus a scroll container on its own. */}
+      <div className="ag-artifact-body" tabIndex={0}>
+        {children}
+      </div>
       {footer ? <footer className="ag-artifact-footer">{footer}</footer> : null}
     </section>
   );

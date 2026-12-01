@@ -1752,6 +1752,10 @@
   padding: var(--space-5);
   overflow: auto;
 }
+/* The panel clips its corners, so the ring sits inside the body. */
+.ag-artifact-body:focus-visible {
+  outline-offset: -2px;
+}
 .ag-artifact-footer {
   display: flex;
   flex-wrap: wrap;

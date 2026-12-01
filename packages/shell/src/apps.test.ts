@@ -41,6 +41,7 @@ test("a draft is an Artifact: its title, a signal Borrador badge, the trust line
   assert.match(markup, /<p class="ag-hint" id="[^"]+">Solo lectura\. No se ha creado ninguna app\.<\/p>/);
   assert.match(markup, /<ul class="ag-checklist"><li>Reserva el transporte<\/li><li>Consigue cajas<\/li><\/ul>/);
   assert.doesNotMatch(markup, /<input/, "a draft's rows are not controls");
+  assert.match(markup, /<div class="ag-artifact-body" tabindex="0">/, "a keyboard can reach and scroll a long draft");
   const footer = markup.slice(markup.indexOf('<footer class="ag-artifact-footer">'));
   assert.deepEqual(buttons(footer), ["Cancelar borrador", "Crear app"]);
   assert.deepEqual(buttons(markup.slice(0, markup.indexOf("</header>"))), ["Volver al chat"]);
