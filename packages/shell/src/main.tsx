@@ -40,7 +40,7 @@ import "./legacy.css";
 
 const loginPath = "/auth/shell/login";
 /** The width at which an open draft replaces the chat. Same value as `ui.css`. */
-const draftReplacesChat = "(max-width: 900px)";
+const draftReplacesChat = "(width <= 900px)";
 const suggestions = ["Ayúdame a organizar mis ideas", "Explícame algo nuevo", "Dame ideas para empezar"];
 
 type Workspace = { id: string; name: string };

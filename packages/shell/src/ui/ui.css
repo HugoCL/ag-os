@@ -886,7 +886,7 @@
   padding: var(--space-5);
 }
 /* A chat with its draft beside it needs more than the reading column. */
-@media (min-width: 901px) {
+@media (width > 900px) {
   .ag-shell-body:has(> .ag-chat-layout[data-draft]) {
     max-width: 75rem;
   }
@@ -1784,7 +1784,7 @@
   align-self: flex-start;
 }
 /* Beside the chat the draft stays in view under the bar while the page scrolls; its body scrolls inside. */
-@media (min-width: 901px) {
+@media (width > 900px) {
   .ag-chat-layout[data-draft] {
     display: grid;
     grid-template-columns: minmax(0, 1fr) clamp(16rem, 36%, 22rem);
@@ -1802,7 +1802,7 @@
   }
 }
 /* At 900px and below an open draft replaces the chat. */
-@media (max-width: 900px) {
+@media (width <= 900px) {
   .ag-chat-layout[data-draft="closed"] > .ag-draft,
   .ag-chat-layout[data-draft="open"] > .ag-chat-thread {
     display: none;
