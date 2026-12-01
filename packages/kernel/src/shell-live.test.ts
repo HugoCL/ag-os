@@ -129,14 +129,17 @@ async function fixture(t: TestContext, options: StoreOptions = {}) {
   const kernel = new Kernel(store, { container: () => checklistDriver(holds) });
   const org = store.createOrg();
   const sessions = new Map<string, Identity>();
-  const person = (name: string) => {
+  /** A session is active while the test has not expired it and the store has not reached its deadline. */
+  const active = (value: string) =>
+    sessions.has(value) && store.identity.authenticate(org, "https://issuer.example", "session", value) !== undefined;
+  const person = (name: string, lifetimeMs = 600_000) => {
     const value = store.identity.signIn(
       org,
       "https://issuer.example",
       name,
       `${name}@example.test`,
       "member",
-      Date.now() + 600_000,
+      Date.now() + lifetimeMs,
     );
     const user = store.identity.authenticate(org, "https://issuer.example", "session", value);
     assert.ok(user);
@@ -146,11 +149,11 @@ async function fixture(t: TestContext, options: StoreOptions = {}) {
   const oidc = {
     browserSession(request: IncomingMessage) {
       const value = /agos_session=([^;]+)/.exec(request.headers.cookie ?? "")?.[1];
-      return value && sessions.has(value) ? value : undefined;
+      return value && active(value) ? value : undefined;
     },
-    authenticate: ({ value }: { value: string }) => sessions.get(value),
+    authenticate: ({ value }: { value: string }) => (active(value) ? sessions.get(value) : undefined),
     originAllowed: (request: IncomingMessage) => request.headers.origin === origin,
-    sessionActive: (value: string) => sessions.has(value),
+    sessionActive: active,
     handle: async (_request: IncomingMessage, response: ServerResponse) => response.writeHead(404).end(),
   } as unknown as Oidc;
   const server = createServer((request, response) => {
@@ -485,6 +488,21 @@ test("a session that expires with no write ends its live views and closes its st
   f.expire(f.ana);
   assert.deepEqual((await one.stream.next("ended")).data, { live: one.live, reason: "session_ended" });
   assert.ok(await one.stream.waitClosed());
+  assert.deepEqual(await control.stream.since("ended", 100), []);
+  assert.equal(control.stream.closed, false);
+  control.stream.close();
+});
+
+test("a session that reaches its deadline ends its stream at that moment, with no sweep", async (t) => {
+  const f = await fixture(t, { live: { sweepMs: 60_000, recheckMs: 60_000 } });
+  const deadline = Date.now() + 1_000;
+  const brief = f.person("ana", 1_000);
+  const one = await tab(f, f.appId, brief);
+  const control = await tab(f);
+  assert.deepEqual((await one.stream.next("ended", 3_000)).data, { live: one.live, reason: "session_ended" });
+  assert.ok(Date.now() - deadline < 500, `ended ${Date.now() - deadline} ms after the deadline`);
+  assert.ok(await one.stream.waitClosed());
+  // The control: a session whose deadline is later keeps its stream.
   assert.deepEqual(await control.stream.since("ended", 100), []);
   assert.equal(control.stream.closed, false);
   control.stream.close();

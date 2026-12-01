@@ -180,12 +180,17 @@ export class LiveHub {
     if ((this.#streamsOf.get(person) ?? 0) >= this.#limits.streamsPerUser) return "limit";
     const id = randomBytes(32).toString("base64url");
     const stream: Stream = { id, user, binding: { ...binding }, sink, views: new Map(), expiry: undefined };
-    if (sink.sessionExpires !== undefined) {
-      const delay = Math.min(Math.max(sink.sessionExpires - Date.now(), 0), MAX_DELAY_MS);
-      stream.expiry = setTimeout(() => {
-        // The sweep stays the backstop for a session that ends any other way.
-        if (!this.#sessionActive(stream)) this.#endStream(stream, "session_ended", TOLD);
-      }, delay).unref();
+    const expires = sink.sessionExpires;
+    if (expires !== undefined) {
+      const arm = () => {
+        const delay = Math.min(Math.max(expires - Date.now(), 0), MAX_DELAY_MS);
+        stream.expiry = setTimeout(() => {
+          // A timer may fire a moment early. The sweep stays the backstop for a session that ends any other way.
+          if (!this.#sessionActive(stream)) this.#endStream(stream, "session_ended", TOLD);
+          else if (Date.now() < expires && this.#streams.get(stream.id) === stream) arm();
+        }, delay).unref();
+      };
+      arm();
     }
     this.#streams.set(id, stream);
     this.#streamsOf.set(person, (this.#streamsOf.get(person) ?? 0) + 1);
