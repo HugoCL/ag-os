@@ -15,6 +15,7 @@
 }
 .composition-column {
   align-content: start;
+  grid-template-columns: minmax(0, 1fr);
 }
 .composition-header {
   display: flex;
@@ -29,6 +30,9 @@
 .composition .ag-card {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.composition .ag-card-body {
+  min-width: 0;
 }
 .composition-stat {
   font-size: clamp(1.35rem, 2.2vw, 2rem);
@@ -57,8 +61,10 @@
   stroke: var(--border);
 }
 .composition-table {
+  min-width: 0;
   max-width: 100%;
   overflow-x: auto;
+  overflow-wrap: normal;
 }
 .composition-table table {
   width: 100%;
@@ -72,6 +78,9 @@
 }
 .composition-table th {
   color: var(--muted-foreground);
+}
+.composition-table .composition-number {
+  white-space: nowrap;
 }
 @container (max-width: 600px) {
   .composition-columns {

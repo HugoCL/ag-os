@@ -184,7 +184,7 @@ export function Composition({
                 {sales.map((row) => (
                   <tr key={`${row.month}:${row.region}`}>
                     {block.columns.map((field) => (
-                      <td key={field}>
+                      <td key={field} className={field === "region" ? undefined : "composition-number"}>
                         {field === "revenue" || field === "target"
                           ? money.format(row[field])
                           : field === "orders"
