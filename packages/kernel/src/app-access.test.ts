@@ -32,9 +32,9 @@ function fixture(t: TestContext, origin: string, live?: StoreOptions["live"]) {
   const app = store.createApp(owner, "Notas", place.id, bundle.id, "container");
   const routes = new Map<string, AppId>([[origin, app.id]]);
   store.appAccess.publish(org, routes);
-  const session = (binding: string) => {
-    const code = store.appAccess.issueHandoff(owner, origin, binding, 60_000) as string;
-    const redeemed = store.appAccess.redeem(origin, code, binding, 3_600_000);
+  const session = (binding: string, at = origin) => {
+    const code = store.appAccess.issueHandoff(owner, at, binding, 60_000) as string;
+    const redeemed = store.appAccess.redeem(at, code, binding, 3_600_000);
     assert.equal(typeof redeemed, "object");
     return (redeemed as { value: string }).value;
   };
@@ -227,7 +227,9 @@ test("an unpublish ends the live views of that App at once, after it commits, an
   store.appAccess.publish(org, both);
   const view = gatewayStream(store, owner, origin, session("a"), app.id);
   const empty = gatewayStream(store, owner, origin, session("empty"), app.id, false);
-  const kept = gatewayStream(store, owner, otherOrigin, session("kept"), other.id);
+  const keptValue = session("kept", otherOrigin);
+  assert.equal(typeof store.appAccess.authorize(otherOrigin, keptValue), "object", "control: authorized on its origin");
+  const kept = gatewayStream(store, owner, otherOrigin, keptValue, other.id);
   const sink = { send() {}, close() {}, sessionActive: () => true };
   const again = (mark: string) =>
     store.live.openStream(owner, { session: sha256(mark), surface: "gateway", origin, app: app.id }, sink);
@@ -270,7 +272,9 @@ test("a provider switch, an unlinked identity, and a removed provider end the li
   );
   const provider = { id: "alt", key: "approved-client", label: "Alt" };
   access.configureProviders(org, new Map([[app.id, [provider]]]));
-  const kept = gatewayStream(store, owner, otherOrigin, session("kept"), other.id);
+  const keptValue = session("kept", otherOrigin);
+  assert.equal(typeof store.appAccess.authorize(otherOrigin, keptValue), "object", "control: authorized on its origin");
+  const kept = gatewayStream(store, owner, otherOrigin, keptValue, other.id);
   const sink = { send() {}, close() {}, sessionActive: () => true };
   const openAnother = (mark: string) =>
     store.live.openStream(owner, { session: sha256(mark), surface: "gateway", origin, app: app.id }, sink);
