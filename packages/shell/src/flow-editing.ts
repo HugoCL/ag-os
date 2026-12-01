@@ -156,3 +156,12 @@ export function watchListField(watch: ChangeTrigger["watch"]) {
 }
 
 export const triggerOf = (spec: FlowSpec) => spec.nodes.find((node) => isTriggerKind(node.kind));
+
+/**
+ * What a run's step shows of its output. The engine keeps a manual run's input as the output of its trigger, so that
+ * one reads as the run's input. A step with no output shows nothing.
+ */
+export function stepOutput(kind: string | undefined, output: unknown): { label: string; text: string } | undefined {
+  if (output === null || output === undefined) return undefined;
+  return { label: kind === "trigger.manual" ? "Entrada" : "Salida", text: JSON.stringify(output, null, 2) };
+}

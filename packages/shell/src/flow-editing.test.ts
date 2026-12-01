@@ -10,6 +10,7 @@ import {
   nextPoll,
   parseRunInput,
   runTarget,
+  stepOutput,
   switchWatch,
   unsaved,
   watchListField,
@@ -234,4 +235,13 @@ test("a case's draft follows its case when a cut edge or a removed step drops an
   // Cutting the edge of the case that has the draft drops the draft with the case.
   const cut = disconnect(canvas, "bifurcacion", "aprobacion");
   assert.equal(invalidDrafts(cut).size, 0);
+});
+
+test("a run shows a manual trigger's output as the run's input, and every other step's as its output", () => {
+  const input = { nombre: "Mudanza" };
+  assert.deepEqual(stepOutput("trigger.manual", input), { label: "Entrada", text: JSON.stringify(input, null, 2) });
+  assert.deepEqual(stepOutput("app.invoke", [1]), { label: "Salida", text: "[\n  1\n]" });
+  assert.deepEqual(stepOutput("trigger.change", 2), { label: "Salida", text: "2" });
+  assert.equal(stepOutput("trigger.manual", null), undefined, "a run without input shows nothing");
+  assert.equal(stepOutput("delay", null), undefined);
 });

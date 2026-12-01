@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import type { FlowStepView } from "../../protocol/src/store-api.ts";
 import { type RunDetail, type RunRow, request } from "./flow-api.ts";
-import { nextPoll } from "./flow-editing.ts";
+import { nextPoll, stepOutput } from "./flow-editing.ts";
 import {
   type FlowApp,
   type FlowNode,
@@ -206,6 +206,7 @@ function StepRow({
   const { node, title } = stepTitle(spec, step.nodeId);
   const info = stateOf(stepStates, step.state);
   const awaitingApproval = node?.kind === "approval" && step.state === "waiting";
+  const output = stepOutput(node?.kind, step.output);
   let body: ReactNode = null;
   if (awaitingApproval) {
     body = (
@@ -266,10 +267,10 @@ function StepRow({
           {step.error}
         </p>
       ) : null}
-      {step.output !== null && node?.kind !== "trigger.manual" ? (
+      {output ? (
         <details className="flow-output">
-          <summary>Salida</summary>
-          <pre>{JSON.stringify(step.output, null, 2)}</pre>
+          <summary>{output.label}</summary>
+          <pre>{output.text}</pre>
         </details>
       ) : null}
       {body}
