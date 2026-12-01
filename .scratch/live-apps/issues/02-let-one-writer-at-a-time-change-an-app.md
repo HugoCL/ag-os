@@ -4,7 +4,7 @@
 
 **Blocked by:** [01](./01-attribute-each-capability-call-to-its-invocation.md)
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/61
 
