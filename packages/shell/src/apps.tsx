@@ -200,7 +200,16 @@ export function AppList({
   );
 }
 
-export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
+export function RunningApp({
+  id,
+  onShare,
+  onLoad,
+}: {
+  id: string;
+  onShare: () => void;
+  /** The app's own title, once it loads, for the bar. */
+  onLoad: (app: { id: string; title: string }) => void;
+}) {
   const [view, setView] = useState<Checklist>();
   const [access, setAccess] = useState<AppAccess>();
   const [unavailable, setUnavailable] = useState<"missing" | "failed">();
@@ -222,7 +231,9 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         } else if (response.status === 204) {
           const preview = await fetch(path, { signal: controller.signal });
           if (!preview.ok) throw new Error();
-          setView(await preview.json());
+          const checklist = (await preview.json()) as Checklist;
+          setView(checklist);
+          onLoad({ id, title: checklist.title });
         } else if (response.ok) {
           setAccess(await response.json());
         } else {
@@ -233,7 +244,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         if (!controller.signal.aborted) setUnavailable("failed");
       });
     return () => controller.abort();
-  }, [path, attempt]);
+  }, [path, attempt, id, onLoad]);
 
   async function mutate(action: "toggle" | "add", body: Record<string, unknown>) {
     setPending(true);

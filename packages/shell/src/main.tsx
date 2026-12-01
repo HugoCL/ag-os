@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
-import { destinationPath, destinationTitle, promoteDraft, railCurrent, viewAt } from "./destination.ts";
+import { destinationPath, destinationTitle, type Named, promoteDraft, railCurrent, viewAt } from "./destination.ts";
 import { draftFocus, rejectedPrompt } from "./draft.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
@@ -613,6 +613,7 @@ function Shell() {
   const { destination } = view;
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
+  const [openApp, setOpenApp] = useState<Named>();
   const [headingFocusChatId, setHeadingFocusChatId] = useState<string>();
   const navigation = useRef(0);
 
@@ -798,7 +799,7 @@ function Shell() {
       <ShellFrame
         railOpen={railOpen}
         onRailOpenChange={setRailOpen}
-        title={destinationTitle(destination, railChats, railApps)}
+        title={destinationTitle(destination, railChats, railApps, openApp)}
         actions={
           destination.kind === "chat" && (
             <Button
@@ -872,6 +873,7 @@ function Shell() {
             key={destination.appId}
             id={destination.appId}
             onShare={() => setShareDialog({ kind: "blueprint", id: destination.appId })}
+            onLoad={setOpenApp}
           />
         ) : (
           <ChatThread
