@@ -558,6 +558,15 @@ export const migrations = [
     -- The Bundle that \`init\` last finished for, or NULL when it has not run. It runs again for a new Bundle.
     ALTER TABLE app ADD COLUMN init_bundle TEXT;
   `,
+  `
+    ALTER TABLE app ADD COLUMN change_sequence INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE resource ADD COLUMN change_sequence INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE change_hash_key (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      secret BLOB NOT NULL CHECK (length(secret) = 32)
+    );
+    INSERT INTO change_hash_key VALUES (1, randomblob(32));
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

@@ -14,6 +14,7 @@ import type {
   UserId,
 } from "../../protocol/src/index.ts";
 import { GuestError, GuestMethodNotFound, InvokeTimeout } from "../../protocol/src/index.ts";
+import type { ChangeSet } from "./change-sets.ts";
 import {
   AccessDeniedError,
   AppBusyError,
@@ -122,7 +123,7 @@ function fixture(
   });
   const resource = store.createResource(org, workspace.id, "kv");
   const app = store.createApp(org, "Notas", workspace.id, bundle.id, "container");
-  store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"], approval);
+  const grant = store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"], approval);
   const start = async () => {
     const process = await kernel.startApp(org, app.id);
     return { process, guest: guests.at(-1) as Guest };
@@ -137,7 +138,23 @@ function fixture(
   };
   const call = (guest: Guest, invocation: string, method: string, ...args: JsonValue[]): Promise<CallResult> =>
     guest.calls.call(invocation, "NOTES", method, args);
-  return { dir, path, store, org, app, workspace, bundle, resource, kernel, guests, start, invoke, parked, call };
+  return {
+    dir,
+    path,
+    store,
+    org,
+    app,
+    workspace,
+    bundle,
+    resource,
+    grant,
+    kernel,
+    guests,
+    start,
+    invoke,
+    parked,
+    call,
+  };
 }
 
 const person = (userId: string, level: "owner" | "user" | "reader" = "owner"): InvocationActor => ({
@@ -305,17 +322,25 @@ test("the gate holds until the calls that the kernel accepted settle, after the 
     settledCalls.push(args[3]);
     return result;
   };
-  const first = invoke(process.id, "hold");
+  let readSet: ChangeSet | undefined;
+  const first = invoke(process.id, "hold", {
+    onReadSet: (reads) => {
+      readSet = reads;
+    },
+  });
   const live = await parked(guest, 1);
   // The guest sends a call and then its result, without waiting for the answer.
-  void call(guest, live.invocation, "put", "k", "late");
+  void call(guest, live.invocation, "get", "late");
+  void call(guest, live.invocation, "put", "late", 1);
   const second = invoke(process.id, "hold");
   live.release();
   await tick();
   assert.equal(guest.held.length, 1, "the next writer has not started: the call is still in flight");
   await first;
   slowed = false;
-  assert.deepEqual(settledCalls, ["put"], "the call settled before the invoke resolved");
+  assert.deepEqual(settledCalls, ["get", "put"], "the call settled before the invoke resolved");
+  assert.equal(readSet?.entries[0]?.kind, "kv-key");
+  assert.ok(Object.isFrozen(readSet?.entries));
   const next = await parked(guest, 2);
   next.release();
   await second;
@@ -572,6 +597,72 @@ test("an init write on a grant with manual approval proposes no action, and init
   assert.deepEqual(store.listActions(org), [], "no action was proposed");
   assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
   assert.deepEqual(guest.methods, [], "the invocation did not run on a missing schema");
+});
+
+test("an init write that the kernel refuses as internal keeps init pending, even if the audit recovers before the end", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  const seen: CallResult[] = [];
+  guest.init = async (invocation) => {
+    // The App ignores the result, as one that does not check it.
+    seen.push(await call(guest, invocation, "put", "schema", 1));
+  };
+  const reconcile = store.reconcileAppSqlEffects.bind(store);
+  let calls = 0;
+  // The audit is down only for the write of `init`: up when the invocation is admitted, and back before the final check.
+  store.reconcileAppSqlEffects = (o, a) => (++calls === 2 ? false : reconcile(o, a));
+  t.after(() => {
+    store.reconcileAppSqlEffects = reconcile;
+  });
+  await assert.rejects(invoke(process.id, "toggle"), { code: "internal" });
+  assert.equal(seen[0]?.status, "error");
+  assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
+  assert.deepEqual(guest.methods, [], "the invocation did not run on a missing write of init");
+  // Control: once the audit works, the next invocation runs init and records it.
+  await invoke(process.id, "toggle");
+  assert.equal(store.initPending(org, app.id, app.bundleId), false);
+});
+
+test("a read of init that the kernel refuses is the App's to handle, and init still records", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  const seen: CallResult[] = [];
+  guest.init = async (invocation) => {
+    // An optional read that the App handles, then the write that sets the schema.
+    seen.push(await call(guest, invocation, "get", "schema"));
+    seen.push(await call(guest, invocation, "put", "schema", 1));
+  };
+  const reconcile = store.reconcileAppSqlEffects.bind(store);
+  let calls = 0;
+  store.reconcileAppSqlEffects = (o, a) => (++calls === 2 ? false : reconcile(o, a));
+  t.after(() => {
+    store.reconcileAppSqlEffects = reconcile;
+  });
+  await invoke(process.id, "toggle");
+  assert.equal(seen[0]?.status, "error", "the read was refused");
+  assert.equal(seen[1]?.status, "done");
+  assert.equal(store.initPending(org, app.id, app.bundleId), false, "init recorded");
+});
+
+test("an init write whose grant is revoked while it runs keeps init pending", async (t) => {
+  const { store, org, app, grant, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  guest.init = async (invocation) => {
+    await call(guest, invocation, "put", "schema", 1);
+  };
+  const reconcile = store.reconcileAppSqlEffects.bind(store);
+  let calls = 0;
+  // While the write of `init` runs, the owner revokes its grant and the kernel cannot finish the write.
+  store.reconcileAppSqlEffects = (o, a) => {
+    if (++calls !== 2) return reconcile(o, a);
+    store.revokeGrant(o, grant.id);
+    return false;
+  };
+  t.after(() => {
+    store.reconcileAppSqlEffects = reconcile;
+  });
+  await assert.rejects(invoke(process.id, "toggle"), { code: "internal" });
+  assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
 });
 
 test("a driver timeout takes precedence over a manual approval refusal during init", async (t) => {
