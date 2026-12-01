@@ -94,6 +94,14 @@ export class GuestError extends Error {
   }
 }
 
+/** The guest runtime found no callable method. An error thrown by the App arrives as a plain GuestError. */
+export class GuestMethodNotFound extends GuestError {
+  constructor() {
+    super("unknown_method", "Método desconocido.");
+    this.name = "GuestMethodNotFound";
+  }
+}
+
 /**
  * The driver's own timeout of an invoke: it fired, and the driver ends the process. An App cannot raise it. The error
  * code `timeout` an App sets crosses the boundary as a plain `GuestError`, so the kernel tells the two apart by class.

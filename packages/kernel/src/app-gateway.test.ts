@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
-import { GuestError } from "@ag-os/protocol";
+import { GuestError, GuestMethodNotFound } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { appGatewayConfig } from "./app-gateway.ts";
@@ -68,7 +68,7 @@ const driver: RuntimeDriver = {
       invoke: (invocation, method, args) =>
         current.run(invocation, async () => {
           // An App without `init`, as the guest shim answers.
-          if (method === "init") throw new GuestError("unknown_method", "Método desconocido.");
+          if (method === "init") throw new GuestMethodNotFound();
           runs.invoked++;
           if (runs.tryWriteWhenReading && (method === "view" || method === "list")) {
             const attempt = await calls.call(invocation, runs.binding, "put", ["probe", 1]);

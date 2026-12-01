@@ -11,7 +11,7 @@ import type {
   RuntimeDriver,
   UserId,
 } from "../../protocol/src/index.ts";
-import { GuestError, InvokeTimeout } from "../../protocol/src/index.ts";
+import { GuestError, GuestMethodNotFound, InvokeTimeout } from "../../protocol/src/index.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
@@ -52,7 +52,7 @@ function fakeDriver() {
         invoke: async (invocation, method, args, ended) => {
           if (method === "init") {
             guest.inits.push(invocation);
-            throw new GuestError("unknown_method", "Método desconocido.");
+            throw new GuestMethodNotFound();
           }
           guest.invocations.push(invocation);
           if (method === "timeout") throw new InvokeTimeout();

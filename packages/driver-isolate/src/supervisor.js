@@ -104,7 +104,7 @@ export default class extends WorkerEntrypoint {
       return await invocations.run(store, async () => {
         const target = ensureApp();
         const run = callable(target, method);
-        if (!run) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
+        if (!run) return { status: "method_not_found" };
         const value = (await run.apply(target, args)) ?? null;
         return { status: "done", value };
       });

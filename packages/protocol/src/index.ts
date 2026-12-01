@@ -7,8 +7,16 @@ export {
   StoreInputError,
   sha256,
 } from "./bundle.ts";
-export type { CallResult, Frame } from "./guest.ts";
-export { decodeFrame, encodeFrame, FrameReader, frameFrom, MAX_FRAME_BYTES, ProtocolViolation } from "./guest.ts";
+export type { CallResult, Frame, MethodNotFound } from "./guest.ts";
+export {
+  decodeFrame,
+  encodeFrame,
+  FrameReader,
+  frameFrom,
+  isMethodNotFound,
+  MAX_FRAME_BYTES,
+  ProtocolViolation,
+} from "./guest.ts";
 export type { AdminApi, ApiToken, Identity, IdentityApi } from "./identity-api.ts";
 export { API_TOKEN, RPC_PATH } from "./identity-api.ts";
 export type {
@@ -49,7 +57,7 @@ export type {
   ProcessSpec,
   RuntimeDriver,
 } from "./runtime.ts";
-export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError, InvokeTimeout } from "./runtime.ts";
+export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError, GuestMethodNotFound, InvokeTimeout } from "./runtime.ts";
 export type {
   Action,
   ActionDecision,

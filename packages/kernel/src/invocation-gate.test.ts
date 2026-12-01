@@ -13,11 +13,16 @@ import type {
   RuntimeDriver,
   UserId,
 } from "../../protocol/src/index.ts";
-import { GuestError, InvokeTimeout } from "../../protocol/src/index.ts";
-import { AccessDeniedError, AppBusyError, BUSY_MESSAGE, InvokeTimeoutError, Kernel, type KernelOptions } from "./kernel.ts";
+import { GuestError, GuestMethodNotFound, InvokeTimeout } from "../../protocol/src/index.ts";
+import {
+  AccessDeniedError,
+  AppBusyError,
+  BUSY_MESSAGE,
+  InvokeTimeoutError,
+  Kernel,
+  type KernelOptions,
+} from "./kernel.ts";
 import { type AccessDecision, type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
-
-const NO_METHOD = () => new GuestError("unknown_method", "Método desconocido.");
 
 type Guest = {
   spec: ProcessSpec;
@@ -53,7 +58,7 @@ function fakeDriver() {
         invoke: async (invocation, method) => {
           if (method === "init") {
             guest.inits++;
-            if (!guest.init) throw NO_METHOD();
+            if (!guest.init) throw new GuestMethodNotFound();
             await guest.init(invocation);
             return null;
           }
@@ -602,10 +607,13 @@ test("an error that only looks like a missing init does not record it", async (t
   const { process, guest } = await start();
   // The App has an `init`, and a call of it fails with the code that the shim gives a missing method.
   guest.init = async () => {
-    throw new GuestError("unknown_method", "El tipo de recurso no tiene ese método.");
+    throw new GuestError("unknown_method", "Método desconocido.");
   };
-  await assert.rejects(invoke(process.id, "toggle"), { message: "El tipo de recurso no tiene ese método." });
+  await assert.rejects(invoke(process.id, "toggle"), { message: "Método desconocido." });
   assert.equal(store.initPending(org, app.id, app.bundleId), true);
+  guest.init = undefined;
+  assert.equal(await invoke(process.id, "toggle"), "toggle");
+  assert.equal(store.initPending(org, app.id, app.bundleId), false, "an absent init records setup");
 });
 
 test("a crash between the commit of init and its record makes init run again", async (t) => {

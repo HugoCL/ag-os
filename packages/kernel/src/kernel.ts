@@ -13,7 +13,7 @@ import type {
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { GuestError, InvokeTimeout, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { GuestError, GuestMethodNotFound, InvokeTimeout, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter, GateBusy, type GateRelease } from "./limits.ts";
 import {
@@ -70,9 +70,6 @@ const CONTROL_CHARS = /\p{Cc}/gu;
 
 /** The method that the kernel runs once for each Bundle. No caller invokes it by name. */
 const INIT = "init";
-
-/** The error of a guest that has no method of that name. `shim.ts` and `supervisor.js` raise it. */
-const NO_METHOD = { code: "unknown_method", message: "Método desconocido." } as const;
 
 /** One `invoke` in flight on a process. Its calls are admitted while `open`, and each one is tracked until it settles. */
 type Invocation = {
@@ -377,9 +374,7 @@ export class Kernel {
     } catch (error) {
       if (error instanceof InvokeTimeout) throw failure(error);
       // An App with no `init` is done at once. A failed `init` stays pending and runs again before the next invocation.
-      const missing =
-        error instanceof GuestError && error.code === NO_METHOD.code && error.message === NO_METHOD.message;
-      if (!missing && !setup.blocked) throw failure(error);
+      if (!(error instanceof GuestMethodNotFound) && !setup.blocked) throw failure(error);
     }
     // A write of `init` that needed an approval did not apply, whatever the App did with its refusal.
     if (setup.blocked) throw new RefusedError("approval_required", REFUSALS.approval_required);

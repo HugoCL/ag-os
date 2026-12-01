@@ -168,7 +168,7 @@ The channel between the kernel and a sandbox carries frames of JSON, one per lin
 | guest to kernel | `ready` | The app is loaded. |
 | kernel to guest | `invoke` | Call a method of the app. It carries `invocation`, the id that the kernel minted for this call. |
 | guest to kernel | `call` | Use a capability. It carries the `invocation` of the `invoke` that caused it. |
-| both | `result` | The answer to an `invoke` or a `call`. The answer to a `call` has the three forms of `CallResult`. |
+| both | `result` | The answer to an `invoke` or a `call`. The answer to a `call` has the three forms of `CallResult`. An `invoke` reports `{ status: "method_not_found" }` when the guest runtime finds no callable method. App errors use `status: "error"`. |
 
 A frame that is too large, is not JSON, or has an unknown shape is a protocol violation. The kernel stops the process and writes an audit event.
 

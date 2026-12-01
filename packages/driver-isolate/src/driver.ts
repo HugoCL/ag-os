@@ -27,7 +27,7 @@ import type {
   RuntimeDriver,
   WorkspaceId,
 } from "@ag-os/protocol";
-import { bundlePath, GuestError, InvokeTimeout } from "@ag-os/protocol";
+import { bundlePath, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
 import { type SupervisorFrame, SupervisorFrameReader } from "./protocol.ts";
 
 const run = promisify(execFile);
@@ -418,7 +418,8 @@ export class WorkspaceChannel {
     if (frame.type === "invoke_result" && this.#invokes.has(frame.id)) {
       const pending = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
-      pending?.resolve(frame.result);
+      if (frame.result.status === "method_not_found") pending?.reject(new GuestMethodNotFound());
+      else pending?.resolve(frame.result);
       return;
     }
     if (frame.type === "call") {
