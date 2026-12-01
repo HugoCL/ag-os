@@ -808,7 +808,7 @@ test("the Shell withholds a view when its App is published during the invocation
   const g = await setup(t, { checklist: true, shellApp: true });
   const cookie = await g.signIn(OWNER);
   const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
-  assert.deepEqual(JSON.parse((await view()).body), { title: "Lista", items: [] });
+  assert.deepEqual(JSON.parse((await view()).body), { title: "Lista", items: [], capacity: 20 });
   assert.ok(g.shellAppId);
   const release = holdInvocation(t, "view");
   const reading = view();
