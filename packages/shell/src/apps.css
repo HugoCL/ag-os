@@ -15,7 +15,7 @@
   padding: 0;
   list-style: none;
 }
-.app-view > * {
+.app-view > :not(.ag-sr) {
   width: 100%;
 }
 .app-view > .ag-btn {
