@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import { GuestError } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { appGatewayConfig } from "./app-gateway.ts";
@@ -24,7 +25,18 @@ type Api = StoreApi & ProcessApi & IdentityApi;
 const NOTES = "https://notes.apps.test";
 const OTHER = "https://other.apps.test";
 const OWNER = "owner@example.test";
-const runs = { spawned: 0, invoked: 0 };
+const runs: {
+  spawned: number;
+  invoked: number;
+  /** Makes `list` and `view` try a write first, and records how each attempt ended. */
+  tryWriteWhenReading: boolean;
+  attempts: string[];
+  /** Holds a `add` in flight until it is released. */
+  hold: Promise<void> | undefined;
+  holding: number;
+  /** The binding that the fake App calls: `NOTES` for the notes App, `ITEMS` for a checklist. */
+  binding: string;
+} = { spawned: 0, invoked: 0, tryWriteWhenReading: false, attempts: [], hold: undefined, holding: 0, binding: "NOTES" };
 
 const driver: RuntimeDriver = {
   runtime: "container",
@@ -34,7 +46,7 @@ const driver: RuntimeDriver = {
     // Like the guest shim, the fake guest calls under the invocation that it is running.
     const current = new AsyncLocalStorage<string>();
     const kv = async (method: string, args: JsonValue[]) => {
-      const result = await calls.call(current.getStore() as string, "NOTES", method, args);
+      const result = await calls.call(current.getStore() as string, runs.binding, method, args);
       if (result.status !== "done") throw new Error("kv");
       return result.value;
     };
@@ -42,7 +54,17 @@ const driver: RuntimeDriver = {
       exited: promise,
       invoke: (invocation, method, args) =>
         current.run(invocation, async () => {
+          // An App without `init`, as the guest shim answers.
+          if (method === "init") throw new GuestError("unknown_method", "Método desconocido.");
           runs.invoked++;
+          if (runs.tryWriteWhenReading && (method === "view" || method === "list")) {
+            const attempt = await calls.call(invocation, runs.binding, "put", ["probe", 1]);
+            runs.attempts.push(attempt.status === "error" ? attempt.code : attempt.status);
+          }
+          if (method === "add" && runs.hold) {
+            runs.holding++;
+            await runs.hold;
+          }
           if (method === "view") return { title: "Lista", items: [] };
           const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
           if (method === "list") return notes;
@@ -69,7 +91,12 @@ const cookieOf = (reply: Reply, name: string) =>
 
 async function setup(
   t: TestContext,
-  { alternate, checklist = false }: { alternate?: string; checklist?: boolean } = {},
+  {
+    alternate,
+    checklist = false,
+    shellApp = false,
+    env: more = {},
+  }: { alternate?: string; checklist?: boolean; shellApp?: boolean; env?: NodeJS.ProcessEnv } = {},
 ) {
   const issuer = await startIssuer();
   const dir = mkdtempSync(join(homedir(), ".agos-gateway-test-"));
@@ -86,6 +113,7 @@ async function setup(
     AGOS_ALLOWED_ORIGINS: control,
     AGOS_APP_GATEWAY_PORT: String(appPort),
     AGOS_APP_SESSION_TTL_SECONDS: "600",
+    ...more,
   };
   const start = (routes?: string, app?: string) =>
     startOrganization({
@@ -218,6 +246,7 @@ async function setup(
     ids.push(created.id);
   }
   await server.close();
+  let shellAppId: AppId | undefined;
   if (checklist) {
     const store = new Store(join(dir, "control.sqlite"));
     try {
@@ -240,6 +269,19 @@ async function setup(
       const confirmed = store.appDrafts.confirm(owner, draft.draftId);
       assert.ok(typeof confirmed === "object");
       ids.unshift(confirmed.appId);
+      if (shellApp) {
+        // A checklist that is not published, so that the Shell routes serve it.
+        const second = store.appDrafts.create(owner, chat.id, {
+          version: 1,
+          kind: "checklist",
+          title: "Mi lista",
+          items: ["Tarea"],
+        });
+        assert.ok(second);
+        const created = store.appDrafts.confirm(owner, second.draftId);
+        assert.ok(typeof created === "object");
+        shellAppId = created.appId;
+      }
     } finally {
       await store.close();
     }
@@ -255,6 +297,7 @@ async function setup(
     send,
     control,
     appId: ids[0],
+    shellAppId,
     workspace: place.id,
     db: join(dir, "control.sqlite"),
     advance: (ms: number) => {
@@ -527,4 +570,99 @@ test("the App Gateway opens an App for its owner and refuses everything else bef
       assert.ok(secret && !text.includes(secret));
     }
   });
+});
+
+test("the App Gateway runs list and view as read-only invocations for the owner, and its POST writes", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  runs.attempts = [];
+  runs.tryWriteWhenReading = true;
+  t.after(() => {
+    runs.tryWriteWhenReading = false;
+  });
+  assert.equal((await g.app(NOTES, "/.agos/api/list", owner.cookie)).status, 200);
+  assert.deepEqual(runs.attempts, ["read_only_caller"], "the owner's list could not write");
+  // Control: the same App writes in an owner POST operation.
+  const write = await g.app(NOTES, "/.agos/api/add", owner.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "hola" },
+  });
+  assert.equal(write.status, 200);
+  assert.deepEqual(JSON.parse(write.body), ["hola"]);
+  assert.deepEqual(runs.attempts, ["read_only_caller"], "the POST did not try a read-only write");
+});
+
+test("the App Gateway answers busy with its own text when the App has too many waiting", async (t) => {
+  const g = await setup(t, { env: { AGOS_MAX_APP_INVOKE_QUEUE: "1" } });
+  const owner = await g.open(NOTES, OWNER);
+  const release = Promise.withResolvers<void>();
+  runs.hold = release.promise;
+  runs.holding = 0;
+  t.after(() => {
+    runs.hold = undefined;
+    release.resolve();
+  });
+  const writing = g.app(NOTES, "/.agos/api/add", owner.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "lenta" },
+  });
+  while (runs.holding < 1) await setImmediate();
+  // The App has room for one waiting invocation. Of two reads, one waits and the other is busy.
+  const reads = [g.app(NOTES, "/.agos/api/list", owner.cookie), g.app(NOTES, "/.agos/api/list", owner.cookie)];
+  // Only the busy one answers while the writer holds the App.
+  const refused = await Promise.race(reads);
+  assert.equal(refused.status, 503);
+  assert.deepEqual(JSON.parse(refused.body), {
+    code: "busy",
+    error: "La app está ocupada. Intenta de nuevo en un momento.",
+  });
+  release.resolve();
+  assert.equal((await writing).status, 200);
+  const statuses = (await Promise.all(reads)).map((read) => read.status).sort();
+  assert.deepEqual(statuses, [200, 503], "the one that waited ran, and the process kept running");
+});
+
+test("the Shell runs its app view as a read-only invocation, and answers busy with its own text", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true, env: { AGOS_MAX_APP_INVOKE_QUEUE: "1" } });
+  runs.binding = "ITEMS";
+  t.after(() => {
+    runs.binding = "NOTES";
+    runs.tryWriteWhenReading = false;
+    runs.hold = undefined;
+  });
+  const cookie = await g.signIn(OWNER);
+  const path = `/shell/api/apps/${g.shellAppId}`;
+  const view = () => g.send(new URL(path, g.control), { cookie });
+  const post = (action: string, body: unknown) =>
+    g.send(
+      new URL(`${path}/${action}`, g.control),
+      { cookie, origin: g.control, "content-type": "application/json" },
+      "POST",
+      JSON.stringify(body),
+    );
+  runs.attempts = [];
+  runs.tryWriteWhenReading = true;
+  assert.equal((await view()).status, 200);
+  assert.deepEqual(runs.attempts, ["read_only_caller"], "the owner's view could not write");
+  runs.tryWriteWhenReading = false;
+  // Control: the owner's POST route writes on the same App.
+  assert.equal((await post("add", { text: "hola" })).status, 200);
+
+  const release = Promise.withResolvers<void>();
+  runs.hold = release.promise;
+  runs.holding = 0;
+  const writing = post("add", { text: "lenta" });
+  while (runs.holding < 1) await setImmediate();
+  const reads = [view(), view()];
+  const refused = await Promise.race(reads);
+  assert.equal(refused.status, 503);
+  assert.deepEqual(JSON.parse(refused.body), {
+    code: "busy",
+    error: "La app está ocupada. Intenta de nuevo en un momento.",
+  });
+  release.resolve();
+  assert.equal((await writing).status, 200);
+  assert.deepEqual((await Promise.all(reads)).map((read) => read.status).sort(), [200, 503]);
 });

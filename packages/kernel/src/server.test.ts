@@ -50,14 +50,14 @@ test("Shell App calls reset the idle timer, then release the workspace process s
   const second = store.createApp(owner, "Segunda", workspace.id, bundle.id, "container");
   const run = appRunner(kernel);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  await run(owner, first.id, "view", [], true);
+  await run(owner, first.id, "view", [], { expireWhenIdle: true });
   t.mock.timers.tick(30_000);
-  await run(owner, first.id, "view", [], true);
+  await run(owner, first.id, "view", [], { expireWhenIdle: true });
   t.mock.timers.tick(30_000);
-  await assert.rejects(run(owner, second.id, "view", [], true), /Límite de procesos del workspace/);
+  await assert.rejects(run(owner, second.id, "view", [], { expireWhenIdle: true }), /Límite de procesos del workspace/);
   t.mock.timers.tick(30_000);
   await setImmediate();
-  assert.deepEqual(await run(owner, second.id, "view", [], true), []);
+  assert.deepEqual(await run(owner, second.id, "view", [], { expireWhenIdle: true }), []);
 });
 
 test("does not start without the development flag", async () => {

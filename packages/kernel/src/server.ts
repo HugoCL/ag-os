@@ -5,18 +5,7 @@ import { type AddressInfo, isIPv4 } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createReply, type modelConfig } from "@ag-os/agent";
-import type {
-  AdminApi,
-  AppId,
-  Identity,
-  IdentityApi,
-  JsonValue,
-  OrgId,
-  ProcessApi,
-  ProcessId,
-  RuntimeDriver,
-  StoreApi,
-} from "@ag-os/protocol";
+import type { AdminApi, Identity, IdentityApi, OrgId, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import {
   LOCAL_AUTH_HEX,
   LOCAL_AUTH_NONCE,
@@ -289,66 +278,9 @@ function connect(socket: WebSocket, api: ControlApi) {
   });
 }
 
+/** The runner that the Shell and the App Gateway use. The process registry is the kernel's, so flows share it. */
 export function appRunner(kernel: Kernel) {
-  type RunningApp = {
-    scope: Identity;
-    id: Promise<ProcessId>;
-    active: number;
-    expire: boolean;
-    timer?: NodeJS.Timeout;
-    stopping?: Promise<void>;
-  };
-  const processes = new Map<string, RunningApp>();
-  const stop = (current: RunningApp) => current.id.then((id) => kernel.stopProcess(current.scope, id)).catch(() => {});
-  const forget = (key: string, current: RunningApp) => {
-    if (processes.get(key) === current) processes.delete(key);
-    clearTimeout(current.timer);
-  };
-  return async function run(
-    identity: Identity,
-    appId: AppId,
-    method: string,
-    args: JsonValue[],
-    expireWhenIdle = false,
-  ): Promise<JsonValue> {
-    const key = `${identity.orgId}:${appId}`;
-    let current = processes.get(key);
-    if (current?.stopping) {
-      await current.stopping;
-      return run(identity, appId, method, args, expireWhenIdle);
-    }
-    if (current && current.scope.id !== identity.id) {
-      forget(key, current);
-      void stop(current);
-      current = undefined;
-    }
-    if (!current) {
-      current = {
-        scope: identity,
-        id: kernel.startApp(identity, appId).then((process) => process.id),
-        active: 0,
-        expire: false,
-      };
-      processes.set(key, current);
-    }
-    const running = current;
-    clearTimeout(running.timer);
-    running.expire ||= expireWhenIdle;
-    running.active++;
-    try {
-      return await kernel.invoke(identity, await running.id, method, args);
-    } catch (error) {
-      forget(key, running);
-      void stop(running);
-      throw error;
-    } finally {
-      if (--running.active === 0 && running.expire && processes.get(key) === running) {
-        running.timer = setTimeout(() => {
-          running.stopping = stop(running).then(() => forget(key, running));
-        }, 60_000).unref();
-      }
-    }
-  };
+  return kernel.runApp.bind(kernel);
 }
 
 export async function startOrganization(
@@ -406,8 +338,8 @@ export async function startOrganization(
         access: store.appAccess,
         config: options.apps,
         controlOrigin,
-        run: ({ identity, publication }, method, args, expireWhenIdle) =>
-          run(identity, publication.appId, method, args, expireWhenIdle),
+        run: ({ identity, publication }, method, args, options) =>
+          run(identity, publication.appId, method, args, options),
       });
     const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
     store.appAccess.trustIssuer(org, oidc.issuer);

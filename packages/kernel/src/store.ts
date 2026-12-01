@@ -52,6 +52,7 @@ import {
   verifyRequirements,
 } from "./data-requirements.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
+import { AppGates, type GateWait } from "./limits.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
 import { RecipientGrants } from "./recipient-grants.ts";
@@ -88,7 +89,7 @@ export type AccessDecision =
  * What an invocation tells `dispatch` besides its actor. `readOnly` is true for a view, whoever asks. `access` is the
  * decision of the route, asked again before each write call of a person, so access that lapsed mid-invocation stops it.
  */
-export type CallContext = { readOnly?: boolean; access?: () => AccessDecision };
+export type CallContext = { readOnly?: boolean; access?: (() => AccessDecision) | undefined };
 
 /** An invocation is read-only when its actor is a reader, or when the route asks for a read-only one. */
 export function isReadOnly(actor: InvocationActor, readOnly = false): boolean {
@@ -185,6 +186,9 @@ function diskFreeAt(path: string): () => number {
   };
 }
 
+/** The key of the writer gate of an App. The gate belongs to the App and not to a process. */
+export const gateKey = (org: OrgId, app: AppId) => `${org}:${app}`;
+
 export class Store {
   #db: DatabaseSync;
   #limits: HostLimits;
@@ -194,6 +198,8 @@ export class Store {
   #policy: Policy;
   #audit: Audit;
   #agentProfiles: readonly AgentProfile[];
+  /** Admits the invocations of each App, and the application of its approved actions. */
+  readonly gates = new AppGates();
   readonly identity: IdentityStore;
   readonly chats: ChatStore;
   readonly chatShares: ChatShares;
@@ -849,6 +855,17 @@ export class Store {
     });
   }
 
+  /** Whether `init` has still to run for this Bundle of the App. */
+  initPending(org: OrgId, appId: AppId, bundleId: BundleId): boolean {
+    const row = this.#db.prepare("SELECT init_bundle FROM app WHERE org_id = ? AND id = ?").get(org, appId);
+    return row?.init_bundle !== bundleId;
+  }
+
+  /** Records that `init` is done for this Bundle: it succeeded, or the App has none. */
+  recordInit(org: OrgId, appId: AppId, bundleId: BundleId): void {
+    this.#db.prepare("UPDATE app SET init_bundle = ? WHERE org_id = ? AND id = ?").run(bundleId, org, appId);
+  }
+
   endProcess(scope: Scope, processId: ProcessId, reason: string): void {
     const { org, actor } = scopeOf(scope);
     transaction(this.#db, () => {
@@ -1051,7 +1068,30 @@ export class Store {
     return this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
   }
 
+  /** What an invocation of an org may wait for: the org's bounds, and the time that an invoke may run. */
+  gateWait(org: OrgId, actor: string, startMs: number): GateWait {
+    return {
+      actor,
+      queue: this.#policy.limit(org, "appInvokeQueue"),
+      perActor: this.#policy.limit(org, "appInvokeQueuePerActor"),
+      startMs,
+    };
+  }
+
+  /** Applies an approved action as a writer of its App, so it never runs beside an invocation. */
   async #applyAction(org: OrgId, action: Action): Promise<Action> {
+    const grant = this.#db
+      .prepare("SELECT app_id FROM capability_grant WHERE org_id = ? AND id = ?")
+      .get(org, action.grantId);
+    const release = grant ? await this.gates.acquire(gateKey(org, grant.app_id as AppId), "write") : undefined;
+    try {
+      return await this.#applyUnderGate(org, action);
+    } finally {
+      release?.();
+    }
+  }
+
+  async #applyUnderGate(org: OrgId, action: Action): Promise<Action> {
     const effect = this.#durable(() => {
       const row = this.#db
         .prepare(`SELECT g.app_id, g.resource_id, g.binding, g.methods, r.type, a.process_id, a.actor

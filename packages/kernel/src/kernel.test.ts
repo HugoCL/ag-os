@@ -18,8 +18,10 @@ import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 type Spawned = {
   spec: ProcessSpec;
   calls: GuestCalls;
-  /** The invocation id of every `invoke` the process got, in order. */
+  /** The invocation id of every `invoke` the process got, in order, except the ones of `init`. */
   invocations: string[];
+  /** The invocation id of every `init` the process got. An App with no `init` answers like the shim does. */
+  inits: string[];
   /** Invocations of the method `hold`, which stay in flight until released or until the process is stopped. */
   held: { invocation: string; release(): void; fail(): void }[];
   /** The answers to the calls that `result-then-call` and `call-then-result` made in the same tick as their result. */
@@ -43,11 +45,15 @@ function fakeDriver() {
       const exited = new Promise<ExitReason>((resolve) => {
         exit = resolve;
       });
-      const guest: Spawned = { spec, calls, invocations: [], held: [], sameTick: [], stops: 0, exit };
+      const guest: Spawned = { spec, calls, invocations: [], inits: [], held: [], sameTick: [], stops: 0, exit };
       spawned.push(guest);
       return {
         exited,
         invoke: async (invocation, method, args, ended) => {
+          if (method === "init") {
+            guest.inits.push(invocation);
+            throw new GuestError("unknown_method", "Método desconocido.");
+          }
           guest.invocations.push(invocation);
           if (method === "timeout") throw new GuestError("timeout", "La app no respondió a tiempo.");
           if (method === "result-then-call") {
@@ -86,10 +92,16 @@ function fakeDriver() {
 }
 
 /** Starts an invocation that stays in flight, and returns its id and a way to end it. */
-async function hold(kernel: Kernel, scope: Parameters<Kernel["invoke"]>[0], guest: Spawned, actor?: InvocationActor) {
+async function hold(
+  kernel: Kernel,
+  scope: Parameters<Kernel["invoke"]>[0],
+  guest: Spawned,
+  actor?: InvocationActor,
+  readOnly = false,
+) {
   const processId = guest.spec.processId;
   const before = guest.held.length;
-  const ended = kernel.invoke(scope, processId, "hold", [], actor);
+  const ended = kernel.invoke(scope, processId, "hold", [], { actor, readOnly });
   while (guest.held.length === before) await new Promise((resolve) => setImmediate(resolve));
   const live = guest.held[before] as Spawned["held"][number];
   return { invocation: live.invocation, ended, release: live.release };
@@ -392,7 +404,8 @@ test("two concurrent invocations of one process are each attributed to their own
   const guest = await kernel.startApp(org, app("Una").id);
   const ana = person("user-ana");
   const luz = person("user-luz", "reader");
-  const first = await hold(kernel, org, spawned[0] as Spawned, ana);
+  // Only read-only invocations of one App overlap. The owner's is a view.
+  const first = await hold(kernel, org, spawned[0] as Spawned, ana, true);
   const second = await hold(kernel, org, spawned[0] as Spawned, luz);
   assert.notEqual(first.invocation, second.invocation);
   // The later invocation calls first, and the earlier one calls last. Each call keeps the actor of its own id.

@@ -192,9 +192,10 @@ test("concurrent SQLite approvals start one effect", async (t) => {
   const { store, org, id, count } = await fixture(t, "sqlite");
   t.after(() => store.close());
   const verdicts = await Promise.all([store.decideAction(org, id, "approve"), store.decideAction(org, id, "approve")]);
+  // The first approval waits for the gate of the App before it applies, so the second one sees `approved`.
   assert.deepEqual(
     verdicts.map(({ state }) => state),
-    ["applied", "applying"],
+    ["applied", "approved"],
   );
   assert.equal(count(), 1);
   assert.equal((await store.decideAction(org, id, "approve")).state, "applied");

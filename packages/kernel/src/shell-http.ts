@@ -6,6 +6,7 @@ import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply
 import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
+import { AppBusyError } from "./kernel.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
@@ -445,10 +446,14 @@ export function createShell(
           }
         }
         try {
-          const result = await run(user, app.id, method, args, true);
+          // Rendering is read-only for every actor, the owner included. Writes go only through the POST routes.
+          const result = await run(user, app.id, method, args, { expireWhenIdle: true, readOnly: method === "view" });
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
           return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
-        } catch {
+        } catch (error) {
+          if (error instanceof AppBusyError) {
+            return sendJson(response, 503, { code: "busy", error: error.message });
+          }
           return sendJson(response, 502, { error: "La app no pudo responder." });
         }
       }

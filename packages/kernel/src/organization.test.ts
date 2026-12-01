@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { agentProfiles, modelConfig } from "@ag-os/agent";
 import type { IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import { GuestError } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
 import { AppDrafts } from "./app-drafts.ts";
@@ -59,6 +60,8 @@ const driver: RuntimeDriver = {
       exited: promise,
       invoke: (invocation, method, args) =>
         current.run(invocation, async () => {
+          // None of these Apps has an `init`, and the guest shim answers a missing method with this error.
+          if (method === "init") throw new GuestError("unknown_method", "Método desconocido.");
           if (method === "bindings") return spec.bindings.length;
           if (checklist) {
             const invoke = checklist[method];

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type {
+  AppId,
+  BundleId,
   GuestCalls,
+  Identity,
   JsonValue,
+  OrgId,
   ProcessHandle,
   ProcessId,
   ProcessInfo,
@@ -11,26 +15,87 @@ import type {
 } from "@ag-os/protocol";
 import { GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
-import { CallLimiter } from "./limits.ts";
-import { actorOf, type InvocationActor, type Store } from "./store.ts";
+import { CallLimiter, GateBusy, type GateRelease } from "./limits.ts";
+import { type AccessDecision, actorOf, gateKey, type InvocationActor, isReadOnly, type Store } from "./store.ts";
 
 export type KernelOptions = {
   limits?: Partial<ProcessLimits>;
   clock?: () => number;
 };
 
+/** What the kernel binds to an `invoke` besides the process and the method. */
+export type InvocationContext = {
+  /** Who caused it. The default is the person who holds the scope, as the owner. */
+  actor?: InvocationActor | undefined;
+  /** True for a view. No write goes through, whoever asks. An invocation of a reader is read-only whatever this says. */
+  readOnly?: boolean | undefined;
+  /** The decision of the route. The kernel asks it when a queued invocation starts, and `dispatch` before each write. */
+  access?: (() => AccessDecision) | undefined;
+};
+
+export const BUSY_MESSAGE = "La app está ocupada. Intenta de nuevo en un momento.";
+
+/** The App has too many invocations waiting, or this one waited as long as an invoke may run. */
+export class AppBusyError extends StoreInputError {
+  constructor() {
+    super(BUSY_MESSAGE);
+  }
+}
+
+/** The decision of the route denied a person whose invocation waited. It carries the answer that the route gives. */
+export class AccessDeniedError extends StoreInputError {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** The App did not answer within the invoke limit. The driver has ended the process. */
+export class InvokeTimeoutError extends StoreInputError {}
+
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
 
+/** The error of a guest that has no method of that name. `shim.ts` and `supervisor.js` raise it. */
+const NO_METHOD = { code: "unknown_method", message: "Método desconocido." } as const;
+
 /** One `invoke` in flight on a process. Its calls are admitted while `open`, and each one is tracked until it settles. */
-type Invocation = { actor: InvocationActor; open: boolean; accepted: Set<Promise<unknown>> };
+type Invocation = {
+  actor: InvocationActor;
+  readOnly: boolean;
+  access: (() => AccessDecision) | undefined;
+  open: boolean;
+  accepted: Set<Promise<unknown>>;
+};
 
 type Running = {
   scope: Scope;
   info: ProcessInfo;
   handle: ProcessHandle;
+  /** The Bundle that this process runs. `init` runs once for each. */
+  bundle: BundleId;
+  /** The limits of this process, after the kernel's own. The wait for the writer gate ends at `invokeMs`. */
+  limits: ProcessLimits;
   /** The invocations in flight on this process, by the id that the kernel minted. Another process has its own map. */
   invocations: Map<string, Invocation>;
+};
+
+/** The process of an App that the Shell, the App Gateway, and flows share. One for each org and App. */
+type AppProcess = {
+  scope: Identity;
+  id: Promise<ProcessId>;
+  active: number;
+  expire: boolean;
+  timer?: NodeJS.Timeout;
+  stopping?: Promise<void>;
+};
+
+export type RunOptions = {
+  /** Stop the process after a minute with no invocation, as the Shell and the App Gateway do. */
+  expireWhenIdle?: boolean;
+  /** Run a view: no write goes through, the owner's included. */
+  readOnly?: boolean;
 };
 
 const NO_INVOCATION = {
@@ -38,6 +103,30 @@ const NO_INVOCATION = {
   code: "no_invocation",
   message: "La llamada no pertenece a una invocación en curso.",
 } as const;
+
+/** The key of the per-actor bound of the writer gate: a user id for a person, a flow id for a flow. */
+function waiterOf(actor: InvocationActor): string {
+  switch (actor.kind) {
+    case "person":
+      return `user:${actor.userId}`;
+    case "flow":
+      return `flow:${actor.flowId}`;
+    case "lifecycle":
+      return "kernel";
+  }
+}
+
+/** What the caller of an invocation sees of a failure: the message of the App, and no more. */
+function failure(error: unknown): StoreInputError {
+  const message = error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.";
+  return error instanceof GuestError && error.code === "timeout"
+    ? new InvokeTimeoutError(message)
+    : new StoreInputError(message);
+}
+
+/** `init` runs on behalf of the owner or of a flow, never of a recipient. */
+const mayRunInit = (actor: InvocationActor) =>
+  actor.kind === "flow" || (actor.kind === "person" && actor.level === "owner");
 
 /** Starts, invokes, and stops processes. Drivers carry the calls; every capability call goes to Store.dispatch. */
 export class Kernel {
@@ -47,6 +136,7 @@ export class Kernel {
   #clock: (() => number) | undefined;
   #started = new Map<Runtime, RuntimeDriver>();
   #running = new Map<ProcessId, Running>();
+  #apps = new Map<string, AppProcess>();
 
   constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>, options: KernelOptions = {}) {
     this.#store = store;
@@ -109,7 +199,10 @@ export class Kernel {
       }
       try {
         await Promise.resolve();
-        return await this.#store.dispatch(org, process.id, binding, method, args, live.actor);
+        return await this.#store.dispatch(org, process.id, binding, method, args, live.actor, {
+          readOnly: live.readOnly,
+          access: live.access,
+        });
       } finally {
         slot.release();
       }
@@ -145,7 +238,14 @@ export class Kernel {
       throw new StoreInputError("La app no pudo iniciar.");
     }
     const started = handle;
-    this.#running.set(process.id, { scope, info: process, handle: started, invocations });
+    this.#running.set(process.id, {
+      scope,
+      info: process,
+      handle: started,
+      bundle: bundle.id,
+      limits,
+      invocations,
+    });
     void started.exited.then((reason) => {
       if (this.#running.get(process.id)?.handle !== started) return;
       this.#running.delete(process.id);
@@ -165,36 +265,92 @@ export class Kernel {
   }
 
   /**
-   * Runs one method of an App. The kernel mints the id of the invocation and binds the actor to it. The actor is the
-   * person who holds `scope` unless the caller names another, as a flow step will.
+   * Runs one method of an App. The kernel mints the id of the invocation and binds its context to it. The actor is the
+   * person who holds `scope` unless the context names another, as a flow step will.
+   *
+   * The invocation takes the gate of the App, not of the process. A read-only invocation runs beside the others that
+   * are read-only. One that may write runs alone, and holds the gate until the calls it accepted have settled.
    */
   async invoke(
     scope: Scope,
     processId: unknown,
     method: unknown,
     args: unknown,
-    actor?: InvocationActor,
+    context: InvocationContext = {},
   ): Promise<JsonValue> {
     const running = this.#find(scope, processId);
     const parsed = parseJsonValue(args);
     if (typeof method !== "string" || !parsed.ok || !Array.isArray(parsed.value)) {
       throw new StoreInputError("Argumentos no válidos.");
     }
+    const { org } = scopeOf(scope);
+    const actor = context.actor ?? actorOf(running.scope);
+    let readOnly = isReadOnly(actor, context.readOnly);
+    const wait = this.#store.gateWait(org, waiterOf(actor), running.limits.invokeMs);
+    let release: GateRelease;
+    try {
+      release = await this.#store.gates.acquire(gateKey(org, running.info.appId), readOnly ? "read" : "write", wait);
+    } catch (error) {
+      throw error instanceof GateBusy ? new AppBusyError() : error;
+    }
+    try {
+      // The process may have ended while the invocation waited.
+      if (this.#running.get(running.info.id) !== running) throw new StoreInputError("Proceso no disponible.");
+      const decision = context.access?.();
+      if (decision?.status === "denied") throw new AccessDeniedError(decision.code, decision.message);
+      readOnly ||= decision?.level === "reader";
+      if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
+      return await this.#guest(running, { actor, readOnly, access: context.access }, method, parsed.value);
+    } finally {
+      release();
+    }
+  }
+
+  /** Runs `init` before the first write-capable invocation of the owner or of a flow on a Bundle that it has not run for. */
+  async #init(running: Running, org: OrgId, app: AppId): Promise<void> {
+    if (!this.#store.initPending(org, app, running.bundle)) return;
+    try {
+      await this.#call(running, { actor: { kind: "lifecycle" }, readOnly: false, access: undefined }, "init", []);
+    } catch (error) {
+      // An App with no `init` is done at once. A failed `init` stays pending and runs again before the next invocation.
+      if (!(error instanceof GuestError && error.code === NO_METHOD.code && error.message === NO_METHOD.message)) {
+        throw failure(error);
+      }
+    }
+    this.#store.recordInit(org, app, running.bundle);
+  }
+
+  /** One invocation on a process that the caller already admitted. It does not take the gate. */
+  async #guest(
+    running: Running,
+    context: Pick<Invocation, "actor" | "readOnly" | "access">,
+    method: string,
+    args: JsonValue[],
+  ): Promise<JsonValue> {
+    try {
+      return await this.#call(running, context, method, args);
+    } catch (error) {
+      throw failure(error);
+    }
+  }
+
+  async #call(
+    running: Running,
+    context: Pick<Invocation, "actor" | "readOnly" | "access">,
+    method: string,
+    args: JsonValue[],
+  ): Promise<JsonValue> {
     const invocation = randomUUID();
-    const live: Invocation = { actor: actor ?? actorOf(running.scope), open: true, accepted: new Set() };
+    const live: Invocation = { ...context, open: true, accepted: new Set() };
     running.invocations.set(invocation, live);
     try {
       const result = parseJsonValue(
-        await running.handle.invoke(invocation, method, parsed.value, () => {
+        await running.handle.invoke(invocation, method, args, () => {
           live.open = false;
         }),
       );
       if (!result.ok) throw new GuestError("invalid_result", "La app devolvió un valor no válido.");
       return result.value;
-    } catch (error) {
-      throw new StoreInputError(
-        error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.",
-      );
     } finally {
       // A result or a timeout ends the invocation. A later call that names it is a violation. The driver has already
       // closed admission through `ended`, in the tick of the result frame; closing here covers a driver that fails
@@ -202,6 +358,69 @@ export class Kernel {
       live.open = false;
       await Promise.allSettled([...live.accepted]);
       running.invocations.delete(invocation);
+    }
+  }
+
+  /**
+   * Runs a method of an App in the process that the org keeps for it, and starts one when there is none. The Shell, the
+   * App Gateway, and flows share these processes. An error of the App, `busy`, and a refusal leave the process
+   * running. It ends when it exits, when an invocation times out, on a violation, or after a minute with no use when
+   * the caller asks for it.
+   */
+  async runApp(
+    identity: Identity,
+    appId: AppId,
+    method: string,
+    args: JsonValue[],
+    options: RunOptions = {},
+  ): Promise<JsonValue> {
+    const key = `${identity.orgId}:${appId}`;
+    const stop = (current: AppProcess) => current.id.then((id) => this.stopProcess(current.scope, id)).catch(() => {});
+    const forget = (current: AppProcess) => {
+      if (this.#apps.get(key) === current) this.#apps.delete(key);
+      clearTimeout(current.timer);
+    };
+    let current = this.#apps.get(key);
+    if (current?.stopping) {
+      await current.stopping;
+      return this.runApp(identity, appId, method, args, options);
+    }
+    if (current && current.scope.id !== identity.id) {
+      forget(current);
+      void stop(current);
+      current = undefined;
+    }
+    if (!current) {
+      current = {
+        scope: identity,
+        id: this.startApp(identity, appId).then((process) => process.id),
+        active: 0,
+        expire: false,
+      };
+      this.#apps.set(key, current);
+    }
+    const running = current;
+    clearTimeout(running.timer);
+    running.expire ||= options.expireWhenIdle === true;
+    running.active++;
+    let id: ProcessId | undefined;
+    try {
+      id = await running.id;
+      return await this.invoke(identity, id, method, args, { readOnly: options.readOnly === true });
+    } catch (error) {
+      // A start that failed, or a process that ended, is forgotten so that the next call starts another.
+      if (id === undefined || !this.#running.has(id)) forget(running);
+      else if (error instanceof InvokeTimeoutError) {
+        forget(running);
+        void stop(running);
+      }
+      throw error;
+    } finally {
+      if (--running.active === 0 && running.expire && this.#apps.get(key) === running) {
+        running.timer = setTimeout(() => {
+          running.stopping = stop(running).then(() => forget(running));
+        }, 60_000).unref();
+      }
     }
   }
 

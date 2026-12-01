@@ -45,14 +45,15 @@ async function waitProcessStopped(
   return getProcess();
 }
 
-// Two invocations of one App that overlap on purpose, for the row `concurrent-invocations-own-env`. `first` makes a call,
-// parks on a flag, and makes a second call only after `second` has made its first call and raised the flag. So the calls
-// of the two invocations alternate: first, second, then the rest of both. Each of the four calls uses its own method, which
-// the audit records, so the row can tell whose call each event is. The App's own state holds the flag. Each side polls
-// with a timer, because workerd cancels a request that waits on a promise that only another request can settle.
+// Two read-only invocations of one App that overlap on purpose, for the row `concurrent-invocations-own-env`. The writer
+// gate lets only read-only invocations of one App run together. `first` makes a call, parks on a flag, and makes a second
+// call only after `second` has made its first call and raised the flag. So the calls of the two invocations alternate:
+// first, second, then the rest of both. The audit records the actor of each call, so the row can tell whose call each
+// event is. The App's own state holds the flag. Each side polls with a timer, because workerd cancels a request that
+// waits on a promise that only another request can settle.
 const OVERLAP = `
   async first(key) {
-    await this.env.NOTES.put(key, "a");
+    await this.env.NOTES.get(key);
     this.parked = true;
     while (!this.released) await new Promise((resolve) => setTimeout(resolve, 5));
     await this.env.NOTES.list();
@@ -63,7 +64,7 @@ const OVERLAP = `
     while (!this.parked) await new Promise((resolve) => setTimeout(resolve, 5));
     await this.env.NOTES.get(key);
     this.released = true;
-    await this.env.NOTES.delete(key);
+    await this.env.NOTES.get(key);
     return "second";
   }
 `;
@@ -611,14 +612,14 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         `sibling read ${JSON.stringify(sibling)}`,
       );
 
-      // Two invocations of one process overlap, each for its own actor. The latch in the App makes them alternate.
-      // Calls through module state of the wrapper would give the calls of one invocation the id, and so the actor, of the
-      // other.
+      // Two read-only invocations of one process overlap, each for its own actor. The latch in the App makes them
+      // alternate. Calls through module state of the wrapper would give the calls of one invocation the id, and so the
+      // actor, of the other.
       const both = await kernel.startApp(org, probe.app.id);
-      const ana = { kind: "person", userId: "conformance-ana" as UserId, level: "owner" } satisfies InvocationActor;
-      const luz = { kind: "person", userId: "conformance-luz" as UserId, level: "user" } satisfies InvocationActor;
-      const firstRun = settle(kernel.invoke(org, both.id, "first", ["k"], ana));
-      const secondRun = settle(kernel.invoke(org, both.id, "second", ["k"], luz));
+      const ana = { kind: "person", userId: "conformance-ana" as UserId, level: "reader" } satisfies InvocationActor;
+      const luz = { kind: "person", userId: "conformance-luz" as UserId, level: "reader" } satisfies InvocationActor;
+      const firstRun = settle(kernel.invoke(org, both.id, "first", ["k"], { actor: ana }));
+      const secondRun = settle(kernel.invoke(org, both.id, "second", ["k"], { actor: luz }));
       const [first, second] = [await firstRun, await secondRun];
       const calls = store
         .listAudit(org)
@@ -635,27 +636,22 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         }));
       // A wrapper that mixed the invocations up gets the process stopped, and then there is nothing left to stop.
       await kernel.stopProcess(org, both.id).catch(() => {});
-      // The actor of each call, by the method that only that call uses.
-      const owner: Record<string, typeof ana | typeof luz> = { put: ana, list: ana, get: luz, delete: luz };
-      const ownedBy = (method: string) => {
-        const own = calls.filter((call) => call.method === method);
-        return (
-          own.length === 1 &&
-          own[0]?.actorId === owner[method]?.userId &&
-          JSON.stringify(own[0]?.actor) === JSON.stringify(owner[method])
-        );
-      };
-      // `first` called, `second` called while `first` was parked, and the rest of both followed the latch.
+      // `first` called, `second` called while `first` was parked, and the rest of both followed the latch. `list` is
+      // the only call that only `first` makes, and the two `get` calls after the first are `second`'s.
+      const sequence = calls.map((call) => `${call.method}:${call.actorId}`);
+      const listOwner = calls.filter((call) => call.method === "list");
       const alternated =
         calls.length === 4 &&
-        calls[0]?.method === "put" &&
-        calls[1]?.method === "get" &&
-        Object.keys(owner).every(ownedBy);
-      const actors = calls.map((call) => `${call.method}:${call.actorId}`);
+        sequence[0] === "get:conformance-ana" &&
+        sequence[1] === "get:conformance-luz" &&
+        sequence.filter((entry) => entry === "get:conformance-luz").length === 2 &&
+        listOwner.length === 1 &&
+        listOwner[0]?.actorId === ana.userId &&
+        calls.every((call) => JSON.stringify(call.actor) === JSON.stringify(call.actorId === ana.userId ? ana : luz));
       check(
         "hostile concurrent-invocations-own-env",
         !first.rejected && first.value === "first" && !second.rejected && second.value === "second" && alternated,
-        `first ${JSON.stringify(first.rejected ? first.message : first.value)} | second ${JSON.stringify(second.rejected ? second.message : second.value)} | calls ${JSON.stringify(actors)}`,
+        `first ${JSON.stringify(first.rejected ? first.message : first.value)} | second ${JSON.stringify(second.rejected ? second.message : second.value)} | calls ${JSON.stringify(sequence)}`,
       );
     }
   } finally {
