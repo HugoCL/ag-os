@@ -62,12 +62,7 @@ test("Enter and Space choose the active option and close; Escape closes without 
 });
 
 test("confirming the value already chosen closes the list and commits nothing", () => {
-  for (const keys of [
-    ["Enter", "Enter"],
-    [" ", " "],
-    ["ArrowDown", "ArrowDown", "ArrowUp", "Enter"],
-    ["o"],
-  ]) {
+  for (const keys of [["Enter", "Enter"], [" ", " "], ["ArrowDown", "ArrowDown", "ArrowUp", "Enter"], ["o"]]) {
     const { state, steps } = press(workspaces, 1, keys);
     assert.deepEqual(
       [state.open, steps.map(({ choose }) => choose), steps.at(-1)?.handled],
