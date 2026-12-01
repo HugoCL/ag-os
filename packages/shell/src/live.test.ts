@@ -550,7 +550,15 @@ test("a load the person starts during a wait, and that fails, keeps the change p
   );
   await f.fire();
   assert.equal(f.pending.length, 3);
+  // A load that the wait ran and that fails waits again, with no new stale.
+  await f.settle(false);
+  assert.deepEqual(
+    f.timers.map((timer) => timer.ms),
+    [4_000],
+  );
+  await f.fire();
   await f.settle(true);
+  assert.equal(f.pending.length, 4);
   assert.equal(f.timers.length, 0, "a load that works settles it");
 });
 
