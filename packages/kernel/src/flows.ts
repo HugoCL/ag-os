@@ -560,6 +560,23 @@ export class Flows {
     ).map((row) => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
   }
 
+  /** The owner's flows in one workspace, newest change first. A read: it changes nothing. */
+  list(scope: Scope, workspaceId: unknown): FlowInfo[] {
+    const owned = this.#workspace(scope, workspaceId);
+    return this.#db
+      .prepare("SELECT id FROM flow WHERE org_id = ? AND workspace_id = ? ORDER BY updated_at DESC, id")
+      .all(owned.org, owned.workspaceId)
+      .map((row) => this.#info(owned.org, row.id as string));
+  }
+
+  /** One saved version of an owned flow, the latest by default, and that latest version's number. A read. */
+  spec(scope: Scope, flowId: unknown, version?: unknown): { version: number; latest: number; spec: FlowSpec } {
+    const flow = this.#ownedFlow(scope, flowId);
+    const latest = this.#nextVersion(flow.orgId, flow.id) - 1;
+    const selected = this.#version(flow, version ?? latest);
+    return { version: selected.version, latest, spec: JSON.parse(selected.spec) as FlowSpec };
+  }
+
   show(scope: Scope, runId: unknown): FlowRunView {
     const run = this.#ownedRun(scope, runId);
     return this.#view(run);
