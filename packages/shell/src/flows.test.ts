@@ -34,3 +34,17 @@ test("the canvas flags a step whose field holds an invalid draft", () => {
   // Control: the same canvas without the draft flags nothing.
   assert.doesNotMatch(draw(canvas), /data-invalid/);
 });
+
+test("a locked canvas takes no edits while a proposal's request is in flight", () => {
+  const spec = emptySpec();
+  const canvas = addNode({ spec, positions: layout(spec) }, "delay", "inicio").canvas;
+  const draw = (locked: boolean) =>
+    renderToStaticMarkup(
+      createElement(FlowCanvas, { canvas, apps: [], errors: new Map(), onChange: () => {}, locked }),
+    );
+  const locked = draw(true);
+  assert.match(locked, /class="flow-canvas-view"[^>]*inert=""/);
+  assert.match(locked, /aria-busy="true"/);
+  // Control: an unlocked canvas takes edits.
+  assert.doesNotMatch(draw(false), /inert|aria-busy/);
+});

@@ -1,7 +1,17 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import { type Detail, type RunDetail, request } from "./flow-api.ts";
-import { afterSave, exclusive, parseRunInput, runTarget, unsaved } from "./flow-editing.ts";
+import {
+  afterSave,
+  exclusive,
+  leaveDone,
+  PROPOSED_NAME,
+  parseRunInput,
+  proposalEdited,
+  proposalToConfirm,
+  runTarget,
+  unsaved,
+} from "./flow-editing.ts";
 import {
   addNode,
   blame,
@@ -560,25 +570,30 @@ const proposalLayout = (proposalId: string) => `proposal-${proposalId}`;
 
 /**
  * A flow that the agent proposed in a chat. The owner changes it on the canvas and confirms it, which creates the flow
- * disabled, or discards it. Nothing here saves a version or runs anything before the confirm.
+ * disabled, or discards it. Nothing here saves a version or runs anything before the confirm. `onUnsavedChange` lets
+ * the Shell ask before it navigates away from edits; Confirmar and Descartar leave without asking.
  */
 export function FlowProposalEditor({
   proposalId,
   onConfirmed,
   onBack,
+  onUnsavedChange,
 }: {
   proposalId: string;
   onConfirmed: (flowId: string, replace?: boolean) => void;
   onBack: (chatId: string | undefined) => void;
+  onUnsavedChange?: (unsaved: boolean) => void;
 }) {
   const [proposal, setProposal] = useState<Proposal | "failed" | "missing">();
   const [apps, setApps] = useState<FlowApp[]>([]);
   const [canvas, setCanvas] = useState<Canvas>();
-  const [name, setName] = useState("Flujo propuesto");
+  const [name, setName] = useState(PROPOSED_NAME);
   const [nameError, setNameError] = useState<string>();
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [flowError, setFlowError] = useState<string>();
   const [busy, setBusy] = useState<"confirm" | "cancel">();
+  // Confirmar and Descartar share one flag, so a second click in the same frame sends nothing.
+  const pending = useRef(false);
   const confirmed = useRef(onConfirmed);
   confirmed.current = onConfirmed;
 
@@ -614,16 +629,20 @@ export function FlowProposalEditor({
     if (canvas) saveLayout(proposalLayout(proposalId), canvas.positions);
   }, [proposalId, canvas]);
 
+  const proposed = useMemo(() => (typeof proposal === "object" ? JSON.stringify(proposal.spec) : ""), [proposal]);
   const edited =
     typeof proposal === "object" &&
+    proposal.state === "proposed" &&
     canvas !== undefined &&
-    JSON.stringify(canvas.spec) !== JSON.stringify(proposal.spec);
+    proposalEdited(canvas, proposed, name);
   useEffect(() => {
+    onUnsavedChange?.(edited);
     if (!edited) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [edited]);
+  }, [edited, onUnsavedChange]);
+  useEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 
   if (proposal === "missing" || proposal === "failed") {
     return (
@@ -652,7 +671,12 @@ export function FlowProposalEditor({
     );
   }
 
+  const invalid = invalidDrafts(canvas);
+  const mark = (unsaved: boolean) => onUnsavedChange?.(unsaved);
+
   function change(next: Canvas, touched?: string) {
+    // The canvas is locked while Confirmar or Descartar is in flight: the request already carries the spec.
+    if (pending.current) return;
     setCanvas(next);
     if (touched && errors.has(touched)) {
       const rest = new Map(errors);
@@ -661,42 +685,43 @@ export function FlowProposalEditor({
     }
   }
 
-  async function confirm() {
-    if (!canvas) return;
-    if (!name.trim()) {
-      setNameError("Escribe un nombre para el flujo.");
-      return;
-    }
-    setBusy("confirm");
-    setFlowError(undefined);
-    const result = await request<Detail>(`/shell/api/flow-proposals/${proposalId}/confirm`, "POST", {
-      name: name.trim(),
-      spec: canvas.spec,
+  const confirm = () =>
+    exclusive(pending, async () => {
+      if (!canvas) return;
+      const sending = proposalToConfirm(name, canvas);
+      if ("blocked" in sending) {
+        if (sending.blocked === "name") setNameError("Escribe un nombre para el flujo.");
+        return;
+      }
+      setBusy("confirm");
+      setFlowError(undefined);
+      const result = await request<Detail>(`/shell/api/flow-proposals/${proposalId}/confirm`, "POST", sending);
+      setBusy(undefined);
+      if (result.ok) {
+        const flowId = result.data.flow.id;
+        saveLayout(flowId, canvas.positions);
+        leaveDone(mark, () => onConfirmed(flowId, true));
+        return;
+      }
+      const message = result.error ?? "No se pudo confirmar el flujo.";
+      if (message === "Nombre no válido.") {
+        setNameError(message);
+        return;
+      }
+      const nodes = blame(sending.spec, message, new Set(apps.map(({ id }) => id)));
+      setErrors(new Map(nodes.map((id) => [id, message])));
+      setFlowError(nodes.length ? "El flujo no se creó. Revisa los pasos marcados." : message);
     });
-    setBusy(undefined);
-    if (result.ok) {
-      saveLayout(result.data.flow.id, canvas.positions);
-      onConfirmed(result.data.flow.id, true);
-      return;
-    }
-    const message = result.error ?? "No se pudo confirmar el flujo.";
-    if (message === "Nombre no válido.") {
-      setNameError(message);
-      return;
-    }
-    const nodes = blame(canvas.spec, message, new Set(apps.map(({ id }) => id)));
-    setErrors(new Map(nodes.map((id) => [id, message])));
-    setFlowError(nodes.length ? "El flujo no se creó. Revisa los pasos marcados." : message);
-  }
 
-  async function discard() {
-    setBusy("cancel");
-    setFlowError(undefined);
-    const result = await request<Proposal>(`/shell/api/flow-proposals/${proposalId}/cancel`, "POST");
-    setBusy(undefined);
-    if (result.ok) onBack(chatId);
-    else setFlowError(result.error ?? "No se pudo descartar la propuesta.");
-  }
+  const discard = () =>
+    exclusive(pending, async () => {
+      setBusy("cancel");
+      setFlowError(undefined);
+      const result = await request<Proposal>(`/shell/api/flow-proposals/${proposalId}/cancel`, "POST");
+      setBusy(undefined);
+      if (result.ok) leaveDone(mark, () => onBack(chatId));
+      else setFlowError(result.error ?? "No se pudo descartar la propuesta.");
+    });
 
   return (
     <section className="flows flow-editor" aria-labelledby="proposal-heading">
@@ -726,12 +751,17 @@ export function FlowProposalEditor({
           <Button
             variant="ghost"
             loading={busy === "cancel"}
-            disabled={busy === "confirm"}
+            disabled={busy !== undefined}
             onClick={() => void discard()}
           >
             Descartar
           </Button>
-          <Button loading={busy === "confirm"} disabled={busy === "cancel"} onClick={() => void confirm()}>
+          <Button
+            loading={busy === "confirm"}
+            disabled={busy !== undefined || invalid.size > 0}
+            title={invalid.size ? "Corrige o descarta los valores no válidos para confirmar." : undefined}
+            onClick={() => void confirm()}
+          >
             Confirmar flujo
           </Button>
         </div>
@@ -747,11 +777,30 @@ export function FlowProposalEditor({
         </Alert>
       ) : null}
       {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
+      {invalid.size ? (
+        <Alert
+          tone="warning"
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy !== undefined}
+              onClick={() => change(discardDrafts(canvas))}
+            >
+              Descartar valores
+            </Button>
+          }
+        >
+          {invalid.size === 1
+            ? "Un paso tiene un valor no válido. Corrígelo o descártalo para confirmar."
+            : `${invalid.size} pasos tienen valores no válidos. Corrígelos o descártalos para confirmar.`}
+        </Alert>
+      ) : null}
       <form
         className="flow-proposal-name"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!busy) void confirm();
+          void confirm();
         }}
       >
         <Field label="Nombre del flujo" error={nameError}>
@@ -760,6 +809,7 @@ export function FlowProposalEditor({
             name="nombre"
             maxLength={256}
             autoComplete="off"
+            disabled={busy !== undefined}
             onChange={(event) => {
               setName(event.target.value);
               setNameError(undefined);
@@ -767,7 +817,7 @@ export function FlowProposalEditor({
           />
         </Field>
       </form>
-      <FlowCanvas canvas={canvas} apps={apps} errors={errors} onChange={change} />
+      <FlowCanvas canvas={canvas} apps={apps} errors={errors} onChange={change} locked={busy !== undefined} />
     </section>
   );
 }
@@ -784,17 +834,22 @@ const edgePath = (from: Point, to: Point) => {
 
 const ERROR_HEIGHT = 44;
 
-/** The SVG canvas. Each node is a focusable control: arrows move it, Enter opens its settings. */
+/**
+ * The SVG canvas. Each node is a focusable control: arrows move it, Enter opens its settings. A `locked` canvas is
+ * inert, so it takes no edits while a request that carries its spec is in flight.
+ */
 export function FlowCanvas({
   canvas,
   apps,
   errors,
   onChange,
+  locked = false,
 }: {
   canvas: Canvas;
   apps: FlowApp[];
   errors: ReadonlyMap<string, string>;
   onChange: (next: Canvas, touched?: string) => void;
+  locked?: boolean;
 }) {
   const [selected, setSelected] = useState<string>();
   // The sheet keeps its state through a rename, so it is keyed by each opening and not by the node's id.
@@ -873,7 +928,7 @@ export function FlowCanvas({
   const editingNode = canvas.spec.nodes.find((node) => node.id === editing?.id);
 
   return (
-    <div className="flow-canvas-view">
+    <div className="flow-canvas-view" inert={locked || undefined} aria-busy={locked || undefined}>
       <div className="flow-toolbar" role="toolbar" aria-label="Añadir un paso">
         {stepKinds.map((kind) => (
           <Button key={kind} variant="outline" size="sm" icon={kinds[kind].icon} onClick={() => add(kind)}>

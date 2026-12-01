@@ -683,7 +683,10 @@ function Shell() {
     return () => appsRequest.current?.abort();
   }, [session, loadApps]);
 
+  // The address the panel shows. A proposal's lives in its query, which the destination does not keep.
+  const shownAt = useRef(window.location.pathname + window.location.search);
   const showLocation = useCallback(() => {
+    shownAt.current = window.location.pathname + window.location.search;
     navigation.current += 1;
     viewRef.current = viewHere(navigation.current);
     setView(viewRef.current);
@@ -701,9 +704,9 @@ function Shell() {
 
   useEffect(() => {
     const popped = () => {
-      // The URL already changed: staying puts the flow's URL back, which fires no popstate.
+      // The URL already changed: staying puts the shown address back, which fires no popstate.
       if (!mayLeave(unsavedFlow.current, (message) => window.confirm(message))) {
-        window.history.pushState(null, "", destinationPath(viewRef.current.destination));
+        window.history.pushState(null, "", shownAt.current);
         return;
       }
       showLocation();
@@ -919,6 +922,7 @@ function Shell() {
                 proposalId={proposalId}
                 onConfirmed={(id, replace) => go(`${flowsPath}/${id}`, replace)}
                 onBack={(chatId) => go(chatId ? `/shell/chats/${chatId}` : flowsPath)}
+                onUnsavedChange={markUnsavedFlow}
               />
             ) : destination.kind === "flows" ? (
               <FlowList
