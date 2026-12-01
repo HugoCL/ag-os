@@ -121,7 +121,13 @@ export function Composition({
               : "—";
       return (
         <Card title={block.title}>
-          <strong className="composition-stat">{value}</strong>
+          {sales.length && block.metric === "revenue" ? (
+            <div className="composition-stat">
+              {integers.format(revenue)} <small>USD</small>
+            </div>
+          ) : (
+            <strong className="composition-stat">{value}</strong>
+          )}
         </Card>
       );
     }
