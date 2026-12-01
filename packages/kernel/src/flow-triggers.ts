@@ -55,9 +55,8 @@ export class FlowTriggers {
 
   /** Sets the cursor of a version that was just enabled. A change trigger starts at the audit head. */
   reset(flow: { orgId: OrgId; id: string }, version: number, trigger: AutomaticTrigger, now: number): void {
-    // An enabled version starts fresh, so no turn held for this flow can fire.
-    const prefix = `${flow.orgId}\0${flow.id}\0`;
-    for (const key of [...this.#held.keys()]) if (key.startsWith(prefix)) this.#held.delete(key);
+    // A turn held before this reset stays in the map but cannot fire: the cursor below is at or past it, and the next
+    // scan that moves the cursor drops it. Clearing it here would lose it if the enable rolls back.
     let cursor = this.#audit.head(flow.orgId);
     if (trigger.kind === "trigger.schedule") {
       const last = this.#db

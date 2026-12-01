@@ -3344,3 +3344,41 @@ test("a held schedule turn survives a replay whose cursor write rolls back", asy
   assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
   assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
 });
+
+test("an enable that rolls back keeps the turn the floor held", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const { store, org, workspace, db } = fixture(t, () => now);
+  const spec = triggered({ kind: "trigger.schedule", cron: "* * * * *" });
+  const flow = store.flows.create(org, workspace.id, "Minutos", spec);
+  await store.flows.enable(org, flow.id);
+  const scheduled = () =>
+    db
+      .prepare("SELECT scheduled_at FROM flow_run WHERE flow_id = ? ORDER BY scheduled_at")
+      .all(flow.id)
+      .map((row) => (row.scheduled_at as number) - start);
+  // The 00:01 turn runs late, so the floor holds the 00:02 turn.
+  now = start + 60_000 + 59_002;
+  await store.flows.pump();
+  now = start + 2 * 60_000 + 59_001;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  // Enabling a second version fails at its trigger cursor and rolls back. Version 1 stays enabled.
+  store.flows.update(org, flow.id, spec);
+  let refuse = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuse && sql.startsWith("INSERT INTO flow_trigger")) {
+      refuse = false;
+      throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+    }
+    return prepare.call(this, sql);
+  });
+  await assert.rejects(store.flows.enable(org, flow.id));
+  assert.equal(refuse, false, "the enable met the refused write");
+  // The held 00:02 turn of version 1 still fires with its own time.
+  now = start + 3 * 60_000 + 2;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+});
