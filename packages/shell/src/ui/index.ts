@@ -54,6 +54,9 @@ export { PromptInput, type PromptInputProps } from "./prompt-input";
 export { CodeBlock, type CodeBlockProps, Response, type ResponseProps } from "./response";
 export { Select, type SelectOption, type SelectProps } from "./select";
 export {
+  AppCard,
+  type AppCardProps,
+  type AppVisibility,
   Rail,
   type RailItem,
   type RailKind,

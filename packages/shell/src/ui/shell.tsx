@@ -1,7 +1,8 @@
 import { type MouseEvent, type ReactNode, useEffect, useId, useRef, useSyncExternalStore } from "react";
+import { Badge, type Tone } from "./badge";
 import { Button } from "./button";
 import { Kbd } from "./feedback";
-import { Icon } from "./icon";
+import { Icon, type IconName } from "./icon";
 import { isPlainClick } from "./plain-click.ts";
 import {
   markCurrent,
@@ -16,6 +17,71 @@ import {
 import { cx, useControllable } from "./state.ts";
 
 export type { RailItem, RailKind };
+
+const visibilities = {
+  private: { label: "Privada", icon: "lock", tone: "neutral" },
+  shared: { label: "Compartida", icon: "users", tone: "primary" },
+  blueprint: { label: "Blueprint", icon: "blocks", tone: "primary" },
+} as const satisfies Record<string, { label: string; icon: IconName; tone: Tone }>;
+
+export type AppVisibility = keyof typeof visibilities;
+
+export type AppCardProps = {
+  name: string;
+  description?: ReactNode;
+  visibility?: AppVisibility;
+  /** The app holds rows copied from an approved source and cannot be shared. */
+  sourced?: boolean;
+  updated?: string;
+  href?: string;
+  actions?: ReactNode;
+  className?: string;
+};
+
+/** One App in a list: its name, who can see it, and whether it holds data from an approved source. */
+export function AppCard({
+  name,
+  description,
+  visibility = "private",
+  sourced = false,
+  updated,
+  href,
+  actions,
+  className,
+}: AppCardProps) {
+  const shown = visibilities[visibility];
+  return (
+    <article className={cx("ag-app", className)}>
+      <span className="ag-app-mark" aria-hidden="true">
+        {name.trim().charAt(0).toUpperCase()}
+      </span>
+      <div className="ag-app-main">
+        <h2 className="ag-card-title">
+          {href ? (
+            <a href={href} className="ag-app-link">
+              {name}
+            </a>
+          ) : (
+            <span className="ag-app-link">{name}</span>
+          )}
+        </h2>
+        {description ? <p className="ag-hint">{description}</p> : null}
+        <div className="ag-app-meta">
+          <Badge tone={shown.tone} icon={shown.icon}>
+            {shown.label}
+          </Badge>
+          {sourced ? (
+            <Badge tone="warning" icon="database">
+              Con datos de fuentes
+            </Badge>
+          ) : null}
+          {updated ? <span className="ag-hint">{updated}</span> : null}
+        </div>
+      </div>
+      {actions ? <div className="ag-app-actions">{actions}</div> : null}
+    </article>
+  );
+}
 
 export type RailProps = {
   workspace?: string;
