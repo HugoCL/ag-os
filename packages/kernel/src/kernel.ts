@@ -92,6 +92,17 @@ export class InvokeTimeoutError extends StoreInputError {}
 /** The process exited during an invocation. The class is the driver's, as with `InvokeTimeoutError`. */
 export class DriverInterruptedError extends StoreInputError {}
 
+/**
+ * The process left the registry before this invocation called the App. Nothing this call does can have applied, so the
+ * caller may start another process. An interruption after the call was admitted is `DriverInterruptedError`.
+ */
+export class ProcessGoneError extends StoreInputError {
+  constructor() {
+    super("Proceso no disponible.");
+    this.name = "ProcessGoneError";
+  }
+}
+
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
 
@@ -150,6 +161,15 @@ export type RunOptions = {
   onCall?: InvocationContext["onCall"];
 };
 
+/** Bookkeeping for one `runApp` attempt. Not part of what the Shell and the gateway pass. */
+type Admission = {
+  /** This attempt already replaced a process that exited before the App was called. */
+  reResolved?: boolean;
+  /** When the workspace is full, stop one idle cached process and try once. A flow step asks for this. */
+  reclaimIdle?: boolean;
+  reclaimed?: boolean;
+};
+
 const NO_INVOCATION = {
   status: "error",
   code: "no_invocation",
@@ -184,6 +204,9 @@ function failure(error: unknown): StoreInputError {
   if (error instanceof DriverInterrupted) return new DriverInterruptedError(message);
   return new StoreInputError(message);
 }
+
+const isWorkspaceLimit = (error: unknown) =>
+  error instanceof StoreInputError && error.message === "Límite de procesos del workspace alcanzado.";
 
 const silent = (error: unknown) =>
   error instanceof StoreInputError &&
@@ -356,7 +379,13 @@ export class Kernel {
     args: unknown,
     context: InvocationContext = {},
   ): Promise<JsonValue> {
-    const running = this.#find(scope, processId);
+    let running: Running;
+    try {
+      running = this.#find(scope, processId);
+    } catch (error) {
+      if (error instanceof StoreInputError && error.message === "Proceso no disponible.") throw new ProcessGoneError();
+      throw error;
+    }
     const parsed = parseJsonValue(args);
     if (typeof method !== "string" || !parsed.ok || !Array.isArray(parsed.value)) {
       throw new StoreInputError("Argumentos no válidos.");
@@ -390,8 +419,8 @@ export class Kernel {
       throw error instanceof GateBusy ? new AppBusyError() : error;
     }
     try {
-      // The process may have ended while the invocation waited.
-      if (this.#running.get(running.info.id) !== running) throw new StoreInputError("Proceso no disponible.");
+      // The process may have ended while the invocation waited. The App has not been called, so nothing applied.
+      if (this.#running.get(running.info.id) !== running) throw new ProcessGoneError();
       const decision = access?.();
       if (lapsed) throw lapsed;
       this.#requireSqlReconciled(org, running.info.appId);
@@ -503,6 +532,40 @@ export class Kernel {
   }
 
   /**
+   * Stops one cached process in this App's workspace that has no invocation in flight and nothing draining, so a start
+   * that hit the workspace limit can try again. A process that is still working is left alone.
+   */
+  async #reclaimIdle(scope: Scope, appId: AppId): Promise<boolean> {
+    const { org } = scopeOf(scope);
+    const apps = this.#store.listApps(scope);
+    const wanted = apps.find((item) => item.id === appId);
+    if (!wanted) return false;
+    for (const [key, cached] of this.#apps) {
+      if (!key.startsWith(`${org}:`) || cached.active !== 0 || cached.stopping) continue;
+      const cachedAppId = key.slice(org.length + 1) as AppId;
+      const info = apps.find((item) => item.id === cachedAppId);
+      if (info?.workspaceId !== wanted.workspaceId) continue;
+      let processId: ProcessId;
+      try {
+        processId = await cached.id;
+      } catch {
+        continue;
+      }
+      const running = this.#running.get(processId);
+      if (!running) continue;
+      const draining = [...running.invocations.values()].some(
+        (invocation) => invocation.open || invocation.accepted.size > 0,
+      );
+      if (running.invocations.size > 0 || draining) continue;
+      clearTimeout(cached.timer);
+      if (this.#apps.get(key) === cached) this.#apps.delete(key);
+      await this.stopProcess(cached.scope, processId).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Runs a method of an App in the process that the org keeps for it, and starts one when there is none. The Shell, the
    * App Gateway, and flows share these processes. An error of the App, `busy`, and a refusal leave the process
    * running. It ends when it exits, when an invocation times out, on a violation, or after a minute with no use when
@@ -514,6 +577,7 @@ export class Kernel {
     method: string,
     args: JsonValue[],
     options: RunOptions = {},
+    admission: Admission = {},
   ): Promise<JsonValue> {
     const { org } = scopeOf(scope);
     const key = `${org}:${appId}`;
@@ -525,7 +589,7 @@ export class Kernel {
     let current = this.#apps.get(key);
     if (current?.stopping) {
       await current.stopping;
-      return this.runApp(scope, appId, method, args, options);
+      return this.runApp(scope, appId, method, args, options, admission);
     }
     if (current && scopeOf(current.scope).actor !== scopeOf(scope).actor) {
       forget(current);
@@ -563,6 +627,17 @@ export class Kernel {
         forget(running);
         void stop(running);
       }
+      // The id was stale before the App ran. Start the process the org keeps now, once.
+      if (error instanceof ProcessGoneError && !admission.reResolved) {
+        forget(running);
+        return this.runApp(scope, appId, method, args, options, { ...admission, reResolved: true });
+      }
+      if (isWorkspaceLimit(error) && admission.reclaimIdle && !admission.reclaimed) {
+        forget(running);
+        if (await this.#reclaimIdle(scope, appId)) {
+          return this.runApp(scope, appId, method, args, options, { ...admission, reclaimed: true });
+        }
+      }
       throw error;
     } finally {
       if (--running.active === 0 && running.expire && this.#apps.get(key) === running) {
@@ -589,18 +664,25 @@ export class Kernel {
     let invocationId = "";
     let unknownWrite = false;
     try {
-      const value = await this.runApp(scope, appId, method, args, {
-        actor,
-        // A process that only flows use goes idle like a Shell one, so finished flows free their slots.
-        expireWhenIdle: true,
-        onInvocation: (id) => {
-          invocationId = id;
-          onInvocation?.(id);
+      const value = await this.runApp(
+        scope,
+        appId,
+        method,
+        args,
+        {
+          actor,
+          // A process that only flows use goes idle like a Shell one, so finished flows free their slots.
+          expireWhenIdle: true,
+          onInvocation: (id) => {
+            invocationId = id;
+            onInvocation?.(id);
+          },
+          onCall: (record) => {
+            if (isUnknownOutcome(record)) unknownWrite = true;
+          },
         },
-        onCall: (record) => {
-          if (isUnknownOutcome(record)) unknownWrite = true;
-        },
-      });
+        { reclaimIdle: true },
+      );
       return { status: "done", value, unknownWrite, invocationId };
     } catch (error) {
       if (error instanceof AppBusyError) return { status: "busy" };

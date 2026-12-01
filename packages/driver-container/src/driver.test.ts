@@ -194,7 +194,11 @@ test("stopping a container rejects an in-flight invoke with DriverInterrupted, a
     });
     setInterval(() => {}, 1000);`);
   await handle.start("main.js", []);
-  assert.equal(await handle.invoke("inv-ok", "quick", [], () => {}), "listo", "control: an invoke that finished is returned");
+  assert.equal(
+    await handle.invoke("inv-ok", "quick", [], () => {}),
+    "listo",
+    "control: an invoke that finished is returned",
+  );
   const pending = handle.invoke("inv-hang", "hang", [], () => {});
   const rejected = assert.rejects(pending, (error) => error instanceof DriverInterrupted);
   await handle.stop();

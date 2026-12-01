@@ -141,6 +141,8 @@ export class Flows {
   #run: FlowRunner | undefined;
   /** Runs whose current step is in flight. A run has at most one. */
   #busy = new Set<string>();
+  /** A save that failed after the App answered. The waiter of that run receives it; the step stays `started`. */
+  #failures = new Map<string, Error>();
   #waiters = new Map<string, Array<() => void>>();
   #timer: NodeJS.Timeout | undefined;
 
@@ -164,11 +166,23 @@ export class Flows {
   recover() {
     const rows = this.#db
       .prepare(
-        `SELECT org_id AS orgId, id, run_id AS runId, effect_marker AS effectMarker, restart_retried AS restartRetried
-         FROM flow_step WHERE state = 'started' ORDER BY position`,
+        `SELECT s.org_id AS orgId, s.id, s.run_id AS runId, s.effect_marker AS effectMarker,
+                s.restart_retried AS restartRetried, r.state AS runState, r.workspace_id AS workspaceId
+         FROM flow_step s
+         JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id
+         WHERE s.state = 'started' ORDER BY s.position`,
       )
-      .all() as { orgId: string; id: string; runId: string; effectMarker: number; restartRetried: number }[];
+      .all() as {
+      orgId: string;
+      id: string;
+      runId: string;
+      effectMarker: number;
+      restartRetried: number;
+      runState: string;
+      workspaceId: string;
+    }[];
     if (rows.length === 0) return;
+    const freed = new Set<string>();
     transaction(this.#db, () => {
       for (const row of rows) {
         const to = afterRestart(row.effectMarker === 1, row.restartRetried === 1);
@@ -186,6 +200,11 @@ export class Flows {
              AND state NOT IN ('done', 'failed')`,
           )
           .run(this.#now(), row.orgId, row.runId);
+        if (row.runState === "active") freed.add(`${row.orgId}\0${row.workspaceId}`);
+      }
+      for (const key of freed) {
+        const split = key.indexOf("\0");
+        this.#resume(key.slice(0, split), key.slice(split + 1));
       }
     });
   }
@@ -432,6 +451,11 @@ export class Flows {
   async #untilSettled(runId: string): Promise<void> {
     for (;;) {
       this.#launch();
+      const failure = this.#failures.get(runId);
+      if (failure) {
+        this.#failures.delete(runId);
+        throw failure;
+      }
       if (this.#settled(runId)) return;
       await new Promise<void>((resolve) => {
         const cancel = this.#listen(runId, resolve);
@@ -494,11 +518,19 @@ export class Flows {
         }
         this.#busy.add(job.runId);
         started.push(job.runId);
-        void this.#execute(job).finally(() => {
-          this.#busy.delete(job.runId);
-          this.#launch();
-          this.#wake(job.runId);
-        });
+        void this.#execute(job)
+          .catch((error: unknown) => {
+            // The step stays `started`. Launching it again would repeat a write the save could not record.
+            this.#failures.set(
+              job.runId,
+              error instanceof StoreInputError ? error : new StoreInputError("No se pudo guardar el paso."),
+            );
+          })
+          .finally(() => {
+            this.#busy.delete(job.runId);
+            this.#launch();
+            this.#wake(job.runId);
+          });
       }
       if (!paused) break;
     }

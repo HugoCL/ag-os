@@ -1088,3 +1088,311 @@ test("an App that only a flow started goes idle and frees its workspace process 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(await kernel.runApp(org, second.id, "view", []), "ok", "the idle flow App released its slot");
 });
+
+test("a settlement the database rejects fails the waiter, leaves the step started, and lets another flow finish", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const poison = new Set<string>();
+  store.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    const invocationId = `inv-${method}`;
+    onInvocation(invocationId);
+    const row = db.prepare("SELECT id FROM flow_step WHERE invocation_id = ?").get(invocationId) as
+      | { id: string }
+      | undefined;
+    if (method === "put" && row) {
+      poison.add(row.id);
+      db.prepare("UPDATE flow_step SET effect_marker = 1 WHERE id = ?").run(row.id);
+    }
+    return done({ method }, invocationId);
+  });
+  const spec = (method: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId: local.id, method, arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  const failing = store.flows.create(org, workspace.id, "Falla", spec("put"));
+  const other = store.flows.create(org, workspace.id, "Sigue", spec("look"));
+  await store.flows.enable(org, failing.id);
+  await store.flows.enable(org, other.id);
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (!sql.includes("UPDATE flow_step SET state = ?, error = ?, output = ?")) return statement;
+    const run = statement.run;
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      const stepId = args[4];
+      if (typeof stepId === "string" && poison.has(stepId)) throw new Error("sqlite refuses");
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const stuck = store.flows.run(org, failing.id, null);
+  const moving = store.flows.run(org, other.id, null);
+  await assert.rejects(stuck, /No se pudo guardar el paso/);
+  assert.equal((await moving).state, "done");
+  assert.deepEqual(unhandled, []);
+  const step = db
+    .prepare(
+      `SELECT s.state, s.effect_marker AS marker FROM flow_step s
+       JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id
+       WHERE r.flow_id = ? AND s.node_id = 'write'`,
+    )
+    .get(failing.id) as { state: string; marker: number };
+  assert.equal(step.state, "started");
+  assert.equal(step.marker, 1);
+  poison.clear();
+  const again = await store.flows.run(org, failing.id, null);
+  assert.equal(again.state, "done", "control: the same flow finishes when the save works");
+});
+
+test("a second run starts a new process when the shared one exits while it waits", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  let holding = false;
+  let releaseHold: () => void = () => {};
+  const hold = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+  let puts = 0;
+  let spawns = 0;
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn(_spec, guest) {
+        const generation = ++spawns;
+        let exit: (reason: ExitReason) => void = () => {};
+        const exited = new Promise<ExitReason>((resolve) => {
+          exit = resolve;
+        });
+        return {
+          exited,
+          stop: async () => exit("stopped"),
+          invoke: async (invocation, method, args) => {
+            if (method === "init") throw new GuestMethodNotFound();
+            if (generation === 1) {
+              puts += 1;
+              await guest.call(invocation, "NOTES", "put", args);
+              holding = true;
+              await hold;
+              exit("exited");
+              await new Promise((resolve) => setImmediate(resolve));
+              throw new DriverInterrupted();
+            }
+            return "ok";
+          },
+        };
+      },
+      shutdown: async () => {},
+    }),
+  });
+  try {
+    store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+      kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+    );
+    const flow = store.flows.create(org, workspace.id, "Compartida", {
+      version: 1,
+      nodes: [
+        { id: "start", kind: "trigger.manual" },
+        {
+          id: "write",
+          kind: "app.invoke",
+          appId: local.id,
+          method: "put",
+          arguments: [{ constant: "k" }, { constant: "hola" }],
+        },
+      ],
+      edges: [{ from: "start", to: "write" }],
+    });
+    await store.flows.enable(org, flow.id);
+    const first = store.flows.run(org, flow.id, null);
+    const second = store.flows.run(org, flow.id, null);
+    while (!holding) await new Promise((resolve) => setImmediate(resolve));
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve));
+    releaseHold();
+    const runs = await Promise.all([first, second]);
+    const interrupted = runs.find((run) => run.steps.find((step) => step.nodeId === "write")?.state === "unknown");
+    const continued = runs.find((run) => run.state === "done");
+    assert.ok(interrupted, "control: an interruption after the write stays unknown");
+    assert.equal(puts, 1, "control: the admitted write is not run again");
+    assert.ok(continued, "the run that was waiting starts on a new process");
+    assert.equal(spawns, 2);
+    const marker = db
+      .prepare("SELECT effect_marker AS marker FROM flow_step WHERE run_id = ? AND node_id = 'write'")
+      .get(interrupted.id)?.marker;
+    assert.equal(marker, 1);
+  } finally {
+    await kernel.shutdown();
+  }
+});
+
+test("recovery activates a paused run when blocked runs free their slots, and leaves it paused when they do not", async (t) => {
+  const { store, db, org, workspace, otherWorkspace, app } = fixture(t);
+  const local = app("Notas");
+  const elsewhere = app("Otra", otherWorkspace.id);
+  const specFor = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  const flow = store.flows.create(org, workspace.id, "Llena", specFor(local.id));
+  const parked = store.flows.create(org, workspace.id, "Espera", specFor(local.id));
+  const controlFlow = store.flows.create(org, otherWorkspace.id, "Control", specFor(elsewhere.id));
+  const controlParked = store.flows.create(org, otherWorkspace.id, "Quieta", specFor(elsewhere.id));
+  for (const item of [flow, parked, controlFlow, controlParked]) await store.flows.enable(org, item.id);
+  const finish = async (flowId: string, count: number) => {
+    const ids: string[] = [];
+    for (let index = 0; index < count; index++) ids.push((await store.flows.run(org, flowId, null)).id);
+    return ids;
+  };
+  const full = await finish(flow.id, 10);
+  const waiting = (await store.flows.run(org, parked.id, null)).id;
+  const controlFull = await finish(controlFlow.id, 10);
+  const controlWaiting = (await store.flows.run(org, controlParked.id, null)).id;
+  const rewind = (ids: string[], marker: number) => {
+    for (const id of ids) {
+      db.prepare("UPDATE flow_run SET state = 'active' WHERE id = ?").run(id);
+      db.prepare(
+        "UPDATE flow_step SET state = 'started', effect_marker = ?, restart_retried = 0 WHERE run_id = ? AND node_id = 'write'",
+      ).run(marker, id);
+    }
+  };
+  rewind(full, 1);
+  rewind(controlFull, 0);
+  for (const id of [waiting, controlWaiting]) {
+    db.prepare("UPDATE flow_run SET state = 'paused' WHERE id = ?").run(id);
+    db.prepare("UPDATE flow_step SET state = 'ready' WHERE run_id = ? AND node_id = 'write'").run(id);
+  }
+  const calls: string[] = [];
+  store.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    onInvocation("de-nuevo");
+    calls.push(method);
+    return done(null, "de-nuevo");
+  });
+  store.flows.recover();
+  assert.equal(store.flows.show(org, waiting).state, "active");
+  assert.equal(store.flows.show(org, controlWaiting).state, "paused");
+  await store.flows.pump();
+  assert.equal(store.flows.show(org, waiting).state, "done");
+  assert.ok(calls.includes("put"));
+});
+
+test("a flow reclaims an idle process so the next App starts within one workspace slot", async (t) => {
+  const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn() {
+      const { promise, resolve } = Promise.withResolvers<ExitReason>();
+      return {
+        exited: promise,
+        stop: async () => resolve("stopped"),
+        invoke: async (_invocation, method) => {
+          if (method === "init") throw new GuestMethodNotFound();
+          return "ok";
+        },
+      };
+    },
+    async shutdown() {},
+  };
+  const kernel = new Kernel(store, { container: () => driver });
+  t.after(async () => {
+    await kernel.shutdown();
+    await store.close();
+  });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const first = store.createApp(org, "Primera", workspace.id, bundle.id, "container");
+  const second = store.createApp(org, "Segunda", workspace.id, bundle.id, "container");
+  const flow = store.flows.create(org, workspace.id, "Sigue", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "a", kind: "app.invoke", appId: first.id, method: "view", arguments: [] },
+      { id: "b", kind: "app.invoke", appId: second.id, method: "view", arguments: [] },
+    ],
+    edges: [
+      { from: "start", to: "a" },
+      { from: "a", to: "b" },
+    ],
+  });
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.equal(run.state, "done");
+  assert.equal(run.steps.find((step) => step.nodeId === "b")?.output, "ok");
+});
+
+test("a busy process is not reclaimed when another flow needs the only slot", async (t) => {
+  const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
+  let release: () => void = () => {};
+  let held = false;
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn() {
+      const { promise, resolve } = Promise.withResolvers<ExitReason>();
+      return {
+        exited: promise,
+        stop: async () => resolve("stopped"),
+        invoke: async (_invocation, method) => {
+          if (method === "init") throw new GuestMethodNotFound();
+          if (method === "hold") {
+            held = true;
+            await new Promise<void>((resolveHold) => {
+              release = resolveHold;
+            });
+          }
+          return "ok";
+        },
+      };
+    },
+    async shutdown() {},
+  };
+  const kernel = new Kernel(store, { container: () => driver });
+  t.after(async () => {
+    release();
+    await kernel.shutdown();
+    await store.close();
+  });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const first = store.createApp(org, "Primera", workspace.id, bundle.id, "container");
+  const second = store.createApp(org, "Segunda", workspace.id, bundle.id, "container");
+  const spec = (appId: string, method: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "step", kind: "app.invoke", appId, method, arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "step" }],
+  });
+  const busy = store.flows.create(org, workspace.id, "Ocupa", spec(first.id, "hold"));
+  const next = store.flows.create(org, workspace.id, "Otro", spec(second.id, "view"));
+  await store.flows.enable(org, busy.id);
+  await store.flows.enable(org, next.id);
+  const pending = store.flows.run(org, busy.id, null);
+  while (!held) await new Promise((resolve) => setImmediate(resolve));
+  const blocked = await store.flows.run(org, next.id, null);
+  const step = blocked.steps.find((item) => item.nodeId === "step");
+  assert.equal(step?.state, "failed");
+  assert.match(step?.error ?? "", /Límite de procesos del workspace/);
+  release();
+  assert.equal((await pending).state, "done");
+});
