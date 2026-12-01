@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
-import { Artifact, Badge, Button, UiSurface, type UiSurfaceProps } from "./ui";
+import { Artifact, Badge, Button, UiSurface } from "./ui";
 import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
@@ -26,10 +26,6 @@ const refusals = new Map([
   ["source_restricted", "Este chat usó fuentes externas; no se puede crear la app."],
   ["source_unavailable", "La selección de la fuente ya no está disponible."],
 ]);
-
-function checklist(items: string[]): UiSurfaceProps["surface"] {
-  return { version: 1, blocks: [{ kind: "checklist", title: "Tareas", items }] };
-}
 
 function post(path: string, body: Record<string, unknown> = {}) {
   return fetch(path, {
@@ -130,7 +126,9 @@ export function AppDraftPanel({
             ? "Este chat usó fuentes externas; no se puede crear la app."
             : "Revisa la lista antes de crear la app."}
       </p>
-      {!(draft.sourced && blocked) && <UiSurface surface={checklist(draft.spec.items)} />}
+      {!(draft.sourced && blocked) && (
+        <UiSurface checklist={{ title: "Tareas", items: draft.spec.items.map((text) => ({ text })) }} />
+      )}
     </Artifact>
   );
 }
@@ -255,12 +253,9 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         <>
           {view.items.length === 0 && <p className="muted">Todavía no hay tareas.</p>}
           <UiSurface
-            surface={checklist(view.items.map((item) => item.text))}
-            checklist={{
-              checked: view.items.map((item) => item.done),
-              onToggle: (index, done) => void mutate("toggle", { index, done }),
-              disabled: pending,
-            }}
+            checklist={{ title: "Tareas", items: view.items }}
+            onToggle={(index, done) => void mutate("toggle", { index, done })}
+            disabled={pending}
           />
           {view.items.length < limit ? (
             <form

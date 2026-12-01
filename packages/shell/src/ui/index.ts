@@ -63,9 +63,12 @@ export {
 } from "./shell";
 export { useCopy } from "./state.ts";
 export {
+  type AppChecklist,
+  appChecklistLimit,
   ChecklistBlock,
   type ChecklistBlockProps,
-  type ChecklistState,
+  type ModelSurface,
+  parseModelSurface,
   SummaryBlock,
   type SummaryBlockProps,
   type UiBlock,
