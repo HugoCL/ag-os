@@ -25,7 +25,7 @@ import type {
   ProcessSpec,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { bundlePath, encodeFrame, FrameReader, GuestError } from "@ag-os/protocol";
+import { bundlePath, encodeFrame, FrameReader, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
 
 const run = promisify(execFile);
 const ROOT = new URL("../../../", import.meta.url);
@@ -280,6 +280,7 @@ export class ContainerProcess implements ProcessHandle {
       const invoke = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
       if (frame.result.status === "done") invoke?.resolve(frame.result.value);
+      else if (frame.result.status === "method_not_found") invoke?.reject(new GuestMethodNotFound());
       else invoke?.reject(new GuestError(frame.result.code, frame.result.message));
       return;
     }
@@ -317,7 +318,7 @@ export class ContainerProcess implements ProcessHandle {
       const timer = setTimeout(() => {
         this.#invokes.delete(id);
         ended();
-        reject(new GuestError("timeout", "La app no respondió a tiempo."));
+        reject(new InvokeTimeout());
         void this.#kill("timeout");
       }, this.#invokeMs);
       this.#invokes.set(id, {

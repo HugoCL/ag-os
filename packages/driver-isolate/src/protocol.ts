@@ -1,12 +1,12 @@
-import type { CallResult, JsonValue } from "@ag-os/protocol";
-import { MAX_FRAME_BYTES, ProtocolViolation, parseJsonValue } from "@ag-os/protocol";
+import type { CallResult, JsonValue, MethodNotFound } from "@ag-os/protocol";
+import { isMethodNotFound, MAX_FRAME_BYTES, ProtocolViolation, parseJsonValue } from "@ag-os/protocol";
 
 export type SupervisorFrame =
   | { type: "ready" }
   | { type: "exited"; code: number | null; signal: string | null }
   | { type: "pong"; id: number; ok: boolean }
   | { type: "load_result"; id: number; result: CallResult }
-  | { type: "invoke_result"; id: number; result: CallResult }
+  | { type: "invoke_result"; id: number; result: CallResult | MethodNotFound }
   | { type: "invoke_cancelled"; id: number }
   | {
       type: "call";
@@ -76,7 +76,11 @@ export function decodeSupervisorFrame(line: string, maxBytes = MAX_FRAME_BYTES):
         return hasExactly(frame, ["type", "id", "ok"]) && isId(frame.id) && typeof frame.ok === "boolean";
       case "load_result":
       case "invoke_result":
-        return hasExactly(frame, ["type", "id", "result"]) && isId(frame.id) && callResult(frame.result) !== undefined;
+        return (
+          hasExactly(frame, ["type", "id", "result"]) &&
+          isId(frame.id) &&
+          (callResult(frame.result) !== undefined || (frame.type === "invoke_result" && isMethodNotFound(frame.result)))
+        );
       case "invoke_cancelled":
         return hasExactly(frame, ["type", "id"]) && isId(frame.id);
       case "call":

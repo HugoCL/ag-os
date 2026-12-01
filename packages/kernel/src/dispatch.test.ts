@@ -8,7 +8,7 @@ import type { CallResult, JsonValue, OrgId, ProcessId, UserId } from "../../prot
 import { sha256 } from "../../protocol/src/index.ts";
 import { migrate } from "./migrations.ts";
 import { KV_LIST_PAGE_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
-import { type InvocationActor, LOCAL_OWNER, Store, type StoreOptions } from "./store.ts";
+import { type AccessDecision, type InvocationActor, LOCAL_OWNER, Store, type StoreOptions } from "./store.ts";
 
 function fixture(t: { after(fn: () => void): void }, options?: StoreOptions) {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));
@@ -430,5 +430,112 @@ test("upgrading gives each stored action the owner of its workspace as its actor
       ["a1", { kind: "person", userId: "owner", level: "owner" }],
       ["a2", LOCAL_OWNER],
     ],
+  );
+});
+
+function kvApp(
+  store: Store,
+  org: OrgId,
+  workspaceId: Parameters<Store["createResource"]>[1],
+  app: { id: string },
+  approval: "auto" | "manual" = "auto",
+) {
+  const resource = store.createResource(org, workspaceId, "kv");
+  store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"], approval);
+  return store.startProcess(org, app.id).process;
+}
+
+const refusals = (store: Store, org: OrgId, code: string) =>
+  store
+    .listAudit(org)
+    .filter((event) => event.kind === "capability.call" && (event.detail as { code?: string }).code === code);
+
+test("a write during a reader's invocation is refused with read_only_caller, and the same write by the owner succeeds", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const process = kvApp(store, org, workspace.id, app());
+  const luz = person("user-luz", "reader");
+  assert.deepEqual(
+    pick(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], luz)),
+    error("read_only_caller"),
+  );
+  assert.deepEqual(
+    pick(await store.dispatch(org, process.id, "NOTES", "delete", ["a"], luz)),
+    error("read_only_caller"),
+  );
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"], luz), { status: "done", value: null });
+  const [refused] = refusals(store, org, "read_only_caller");
+  assert.equal(refused?.actorId, "user-luz", "the refusal has an audit event that names the reader");
+  assert.equal(refusals(store, org, "read_only_caller").length, 2);
+  // Control: the same write in an owner POST operation, which is not read-only.
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], person("user-ana")), {
+    status: "done",
+    value: null,
+  });
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"]), { status: "done", value: 1 });
+});
+
+test("a reader's write on a grant with manual approval is refused and proposes no action", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const process = kvApp(store, org, workspace.id, app(), "manual");
+  const luz = person("user-luz", "reader");
+  assert.deepEqual(
+    pick(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], luz)),
+    error("read_only_caller"),
+  );
+  assert.deepEqual(store.listActions(org), [], "a read-only call never proposes an action");
+  assert.equal(store.listAudit(org).filter((event) => event.kind === "action.transition").length, 0);
+  // Control: the owner's write on the same grant proposes an action.
+  const pending = await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], person("user-ana"));
+  assert.equal(pending.status, "pending");
+  assert.equal(store.listActions(org).length, 1);
+});
+
+test("a write in the owner's view is refused, because rendering is read-only for every actor", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const process = kvApp(store, org, workspace.id, app());
+  const ana = person("user-ana");
+  assert.deepEqual(
+    pick(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], ana, { readOnly: true })),
+    error("read_only_caller"),
+  );
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"], ana, { readOnly: true }), {
+    status: "done",
+    value: null,
+  });
+  // Control: the same owner and the same write, outside a view.
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], ana), {
+    status: "done",
+    value: null,
+  });
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"], ana, { readOnly: true }), {
+    status: "done",
+    value: 1,
+  });
+});
+
+test("a person who lapsed gets the denial of the route's decision before a write, and a person who did not writes", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const process = kvApp(store, org, workspace.id, app());
+  const luz = person("user-luz", "user");
+  const denial = { status: "denied", code: "access_revoked", message: "Ya no tienes acceso." } as const;
+  let decision: AccessDecision = { status: "allowed", level: "user" };
+  const access = () => decision;
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], luz, { access }), {
+    status: "done",
+    value: null,
+  });
+  decision = denial;
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "put", ["a", 2], luz, { access }), {
+    status: "error",
+    code: "access_revoked",
+    message: "Ya no tienes acceso.",
+  });
+  assert.deepEqual(await store.dispatch(org, process.id, "NOTES", "get", ["a"]), { status: "done", value: 1 });
+  assert.equal(refusals(store, org, "access_revoked").length, 1, "the denial has an audit event");
+  // A level that fell to reader makes the next write read-only.
+  decision = { status: "allowed", level: "reader" };
+  assert.deepEqual(
+    pick(await store.dispatch(org, process.id, "NOTES", "put", ["a", 3], luz, { access })),
+    error("read_only_caller"),
   );
 });

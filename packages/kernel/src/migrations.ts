@@ -554,6 +554,10 @@ export const migrations = [
       WHERE g.org_id = action.org_id AND g.id = action.grant_id
     );
   `,
+  `
+    -- The Bundle that \`init\` last finished for, or NULL when it has not run. It runs again for a new Bundle.
+    ALTER TABLE app ADD COLUMN init_bundle TEXT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

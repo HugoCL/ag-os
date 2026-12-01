@@ -52,6 +52,7 @@ import {
   verifyRequirements,
 } from "./data-requirements.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
+import { AppGates, type GateWait } from "./limits.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
 import { RecipientGrants } from "./recipient-grants.ts";
@@ -77,6 +78,22 @@ export const LOCAL_OWNER: InvocationActor = Object.freeze({
 /** The actor of an invocation that a person starts today. Only the owner of a workspace starts a process. */
 export function actorOf(scope: Scope): InvocationActor {
   return typeof scope === "string" ? LOCAL_OWNER : { kind: "person", userId: scope.id, level: "owner" };
+}
+
+/** What the decision of a route says about a person now. A denial carries the code and text that the route answers with. */
+export type AccessDecision =
+  | { status: "allowed"; level: PersonLevel }
+  | { status: "denied"; code: string; message: string };
+
+/**
+ * What an invocation tells `dispatch` besides its actor. `readOnly` is true for a view, whoever asks. `access` is the
+ * decision of the route, asked again before each write call of a person, so access that lapsed mid-invocation stops it.
+ */
+export type CallContext = { readOnly?: boolean; access?: (() => AccessDecision) | undefined };
+
+/** An invocation is read-only when its actor is a reader, or when the route asks for a read-only one. */
+export function isReadOnly(actor: InvocationActor, readOnly = false): boolean {
+  return readOnly || (actor.kind === "person" && actor.level === "reader");
 }
 
 function actorId(actor: InvocationActor): NonNullable<AuditEvent["actorId"]> {
@@ -120,7 +137,7 @@ function isUnknownOutcome(code: string, callId?: string): boolean {
 }
 
 /** The refusals that a guest can see. Each one is a code and a short message. */
-const REFUSALS = {
+export const REFUSALS = {
   unknown_process: "Proceso desconocido.",
   process_stopped: "El proceso está detenido.",
   no_grant: "No hay una grant para ese binding.",
@@ -131,6 +148,8 @@ const REFUSALS = {
   invalid_arguments: "Argumentos no válidos.",
   action_limit: "La grant alcanzó el límite de acciones pendientes.",
   disk_full: "Espacio libre insuficiente en el volumen de datos.",
+  read_only_caller: "La invocación es de solo lectura.",
+  approval_required: "La configuración de la app necesita una grant sin aprobación manual.",
   internal: "Error interno del kernel.",
 } as const;
 
@@ -168,6 +187,9 @@ function diskFreeAt(path: string): () => number {
   };
 }
 
+/** The key of the writer gate of an App. The gate belongs to the App and not to a process. */
+export const gateKey = (org: OrgId, app: AppId) => `${org}:${app}`;
+
 export class Store {
   #db: DatabaseSync;
   #limits: HostLimits;
@@ -177,6 +199,8 @@ export class Store {
   #policy: Policy;
   #audit: Audit;
   #agentProfiles: readonly AgentProfile[];
+  /** Admits the invocations of each App, and the application of its approved actions. */
+  readonly gates = new AppGates();
   readonly identity: IdentityStore;
   readonly chats: ChatStore;
   readonly chatShares: ChatShares;
@@ -832,6 +856,17 @@ export class Store {
     });
   }
 
+  /** Whether `init` has still to run for this Bundle of the App. */
+  initPending(org: OrgId, appId: AppId, bundleId: BundleId): boolean {
+    const row = this.#db.prepare("SELECT init_bundle FROM app WHERE org_id = ? AND id = ?").get(org, appId);
+    return row?.init_bundle !== bundleId;
+  }
+
+  /** Records that `init` is done for this Bundle: it succeeded, or the App has none. */
+  recordInit(org: OrgId, appId: AppId, bundleId: BundleId): void {
+    this.#db.prepare("UPDATE app SET init_bundle = ? WHERE org_id = ? AND id = ?").run(bundleId, org, appId);
+  }
+
   endProcess(scope: Scope, processId: ProcessId, reason: string): void {
     const { org, actor } = scopeOf(scope);
     transaction(this.#db, () => {
@@ -877,6 +912,7 @@ export class Store {
     method: string,
     args: unknown,
     actor: InvocationActor = LOCAL_OWNER,
+    context: CallContext = {},
   ): Promise<CallResult> {
     try {
       const call = this.#resolveCall(org, processId, binding, method, args);
@@ -884,6 +920,19 @@ export class Store {
         return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call, { actor }));
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
+      if (implementation.write) {
+        // Before the approval branch, so that a call of a read-only invocation never proposes an action.
+        const refused = this.#refuseWrite(actor, context);
+        if (refused) {
+          return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, refused, { actor }));
+        }
+      }
+      if (implementation.write && approval === "manual" && actor.kind === "lifecycle") {
+        // Nobody is there to approve the write of `init`, and a pending action would let `init` finish with no schema.
+        return transaction(this.#db, () =>
+          this.#recordCall(org, processId, binding, method, refuse("approval_required"), { actor }),
+        );
+      }
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {
           if (!parseJsonValue([{ args: parsed }]).ok) {
@@ -918,6 +967,15 @@ export class Store {
     } catch {
       return refuse("internal");
     }
+  }
+
+  /** The refusal of a write call, or nothing. A person's access is asked again, so that a lapse stops the next write. */
+  #refuseWrite(actor: InvocationActor, { readOnly, access }: CallContext): CallResult | undefined {
+    if (isReadOnly(actor, readOnly)) return refuse("read_only_caller");
+    if (actor.kind !== "person" || !access) return undefined;
+    const decision = access();
+    if (decision.status === "denied") return { status: "error", code: decision.code, message: decision.message };
+    return decision.level === "reader" ? refuse("read_only_caller") : undefined;
   }
 
   /** Audits a call that the kernel refused before `dispatch`. With no actor, the event names none. */
@@ -1017,7 +1075,30 @@ export class Store {
     return this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
   }
 
+  /** What an invocation of an org may wait for: the org's bounds, and the time that an invoke may run. */
+  gateWait(org: OrgId, actor: string, startMs: number): () => GateWait {
+    return () => ({
+      actor,
+      queue: this.#policy.limit(org, "appInvokeQueue"),
+      perActor: this.#policy.limit(org, "appInvokeQueuePerActor"),
+      startMs,
+    });
+  }
+
+  /** Applies an approved action as a writer of its App, so it never runs beside an invocation. */
   async #applyAction(org: OrgId, action: Action): Promise<Action> {
+    const grant = this.#db
+      .prepare("SELECT app_id FROM capability_grant WHERE org_id = ? AND id = ?")
+      .get(org, action.grantId);
+    const release = grant ? await this.gates.acquire(gateKey(org, grant.app_id as AppId), "write") : undefined;
+    try {
+      return await this.#applyUnderGate(org, action);
+    } finally {
+      release?.();
+    }
+  }
+
+  async #applyUnderGate(org: OrgId, action: Action): Promise<Action> {
     const effect = this.#durable(() => {
       const row = this.#db
         .prepare(`SELECT g.app_id, g.resource_id, g.binding, g.methods, r.type, a.process_id, a.actor

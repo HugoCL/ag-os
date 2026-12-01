@@ -97,10 +97,12 @@ Before the kernel moves an action to `applying`, it checks again that the grant 
 2. `dispatch` loads the process and the live grant for the binding. A missing grant, a revoked grant, or a stopped process ends the call.
 3. It checks the method against the resource type and against the method list of the grant.
 4. It parses the arguments with the schema of the method.
-5. If the method is a write and the grant asks for approval, it stores an action in state `proposed` and returns the pending form of the result. The resource is not called.
-6. Otherwise it calls the resource and parses the value with the schema of the method.
-7. In one transaction it writes the observation, for a read, and the audit event. A write to something outside the control database is bracketed as rule 6 says.
-8. It returns one of three forms, which are a value, a pending action, or an error. An error has a code and a short message with no host path and no stack.
+5. If the method is a write and the call names a read-only invocation, it refuses the call with `read_only_caller` and writes an audit event. This comes before the approval branch, so a read-only call never proposes an action. A method is a write when its `ResourceMethod` carries `write`, in every resource type.
+6. If the method is a write and the invocation is a person's, it asks the decision of the route again. A person whose access lapsed gets the denial of that decision, and a level that fell to reader makes the call read-only.
+7. If the method is a write and the grant asks for approval, it stores an action in state `proposed` and returns the pending form of the result. The resource is not called.
+8. Otherwise it calls the resource and parses the value with the schema of the method.
+9. In one transaction it writes the observation, for a read, and the audit event. A write to something outside the control database is bracketed as rule 8 says.
+10. It returns one of three forms, which are a value, a pending action, or an error. An error has a code and a short message with no host path and no stack.
 
 ```ts
 // packages/protocol
@@ -166,7 +168,7 @@ The channel between the kernel and a sandbox carries frames of JSON, one per lin
 | guest to kernel | `ready` | The app is loaded. |
 | kernel to guest | `invoke` | Call a method of the app. It carries `invocation`, the id that the kernel minted for this call. |
 | guest to kernel | `call` | Use a capability. It carries the `invocation` of the `invoke` that caused it. |
-| both | `result` | The answer to an `invoke` or a `call`. The answer to a `call` has the three forms of `CallResult`. |
+| both | `result` | The answer to an `invoke` or a `call`. The answer to a `call` has the three forms of `CallResult`. An `invoke` reports `{ status: "method_not_found" }` when the guest runtime finds no callable method. App errors use `status: "error"`. |
 
 A frame that is too large, is not JSON, or has an unknown shape is a protocol violation. The kernel stops the process and writes an audit event.
 
@@ -177,6 +179,18 @@ The spike ran Cap'n Web on the channel of its container driver and it worked. It
 ## The app contract
 
 An app in JavaScript or TypeScript is a bundle whose entry file has a default export that is a class. The guest shim builds one instance with `new App(env)`. `env` has one property per binding, and its keys are exactly the binding names. `env[name][method](...args)` returns a promise. The promise resolves with the value when the call is done, resolves with `{ pending: actionId }` when the write waits for a person, and rejects with an error that carries the code. The shim keeps the invocation id of each `invoke` in an `AsyncLocalStorage` and stamps it on every `call` that the method makes, so App code never needs to name it. The wrapper of the isolate driver does the same with the `AsyncLocalStorage` of `nodejs_compat`. A call that App code makes outside an invocation, such as from a timer after the method returned, rejects with the code `no_invocation` and never leaves the guest. The App keeps running. The kernel invokes a method of the instance by name with JSON arguments and gets a JSON value back. The guest app in `spikes/runtime/harness/app` follows this contract.
+
+### Read-only views, `init`, and one writer at a time
+
+An invocation is read-only when its actor is a `reader`, and a view is read-only for every actor, the owner included. The Shell `view` route and the App Gateway `view` and `list` routes run read-only invocations. `dispatch` refuses every write of a read-only invocation with `read_only_caller`, so an app that writes in its `view` gets that error on the write. Writes go only through explicit operations, which are the POST routes, `agos app invoke`, and flow steps.
+
+An app can define `init()`. The kernel calls it with no arguments, under the lifecycle actor, once for each bundle of the app, so that the app can create its schema. It records the bundle in `app.init_bundle` when `init` returns, or when the app has no `init` method. `init` runs under the writer gate before the first invocation of the owner or of a flow that may write, on a process that runs a bundle with no record. It never runs when an app is created, before a read-only invocation, cold or warm, or on a `user` recipient's behalf. `init` is reserved: only the kernel runs it, and a call that names `init` is refused with `reserved_method`. A failed `init` stays pending, fails the invocation that asked for it with the message of the app, and runs again before the next invocation of the owner or of a flow. `init` must be idempotent, because a crash between its SQL commit and the record makes it run again. A write of `init` on a grant with manual approval is refused with `approval_required` and proposes no action, because nobody can approve it. `init` then fails, stays pending, and fails the invocation that asked for it, so an app whose setup writes needs a grant without manual approval. The writes of `init` refresh live views and never start a flow.
+
+A `view` must therefore tolerate a missing schema and render empty. `init` runs only before a write-capable invocation of the owner or of a flow, so the first view of a fresh `sqlite` app renders before its schema exists.
+
+The gate belongs to the org and the app, and not to a process, so two processes of one app share it. Read-only invocations of one app run together. An invocation that may write starts only when no other invocation of the app is in flight, and nothing else starts until it ends. Invocations start in arrival order, so a reader that arrives behind a waiting writer waits behind it. An invocation holds the gate until the calls that the kernel accepted for it have settled, and not only until its `result`. Each route passes its own access decision, which is the Shell session, the App Gateway session, or the RPC credential. The kernel asks it when a queued invocation starts and before each write call, and a person whose access lapsed gets the denial of that route. The decision also gives the level that `init` and the read-only rule use. Applying an approved action takes the gate as a writer. It waits in the same queue, outside the bounds below, and never fails with `busy`.
+
+At most 32 invocations wait for one app, and at most 4 of them come from one user or one flow. The next one fails with `busy`, and so does one that has not started within the 30 seconds of an invoke. An admin can lower the two bounds for an org with `appInvokeQueue` and `appInvokeQueuePerActor`, and the time with `invokeMs`. `busy`, `read_only_caller`, and an error from the app never stop the process. The process stops when it exits, when it is idle, when the driver's own timer ends an invocation, or on a protocol violation. An error that an app raises with the code `timeout` does not count. A `read_only_caller` refusal that an app lets propagate reaches the Shell and the App Gateway as 403 with its code and text. The Shell and the App Gateway answer `busy` with 503 and the text "La app está ocupada. Intenta de nuevo en un momento.".
 
 An app in another language speaks the guest protocol directly. That is not built or tested yet.
 
@@ -214,6 +228,8 @@ The kernel sets these for every process, and a guest cannot raise them. They are
 | Time of one `invoke` | 30 seconds |
 | Standard error kept for one process | 1 MiB |
 | Size of one bundle file, and of one bundle | 1 MiB and 8 MiB |
+| Invocations that wait for one app | 32 |
+| Invocations of one user, or of one flow, that wait for one app | 4 |
 | Running processes in one workspace | 20 |
 | Stored bundle bytes in one workspace | 200 MiB |
 | Size of one app database, with its log and temporary files | 100 MiB |

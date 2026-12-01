@@ -127,6 +127,8 @@ Use `pnpm agos --help` for the admin, observations, and audit commands. Limits a
 | `stderrBytes` | `AGOS_MAX_PROCESS_STDERR_BYTES` | 1 MiB |
 | `workspaceProcesses` | `AGOS_MAX_WORKSPACE_PROCESSES` | 20 |
 | `workspaceBundleBytes` | `AGOS_MAX_WORKSPACE_BUNDLE_BYTES` | 200 MiB |
+| `appInvokeQueue` | `AGOS_MAX_APP_INVOKE_QUEUE` | 32 invocations waiting for one App |
+| `appInvokeQueuePerActor` | `AGOS_MAX_APP_INVOKE_QUEUE_PER_ACTOR` | 4 of them from one person or flow |
 
 Process memory has a 6 MiB minimum imposed by Docker.
 

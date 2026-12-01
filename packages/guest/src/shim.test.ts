@@ -186,3 +186,20 @@ test("a thenable that makes a capability call runs inside the invocation", async
   guest.answer(call, "t");
   assert.deepEqual(await guest.outcome(id), { status: "done", value: "t" });
 });
+
+test("the shim distinguishes an absent method from an App error", async (t) => {
+  const guest = await shim(
+    t,
+    `
+    export default class App {
+      init() { throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" }); }
+    }
+  `,
+  );
+  assert.deepEqual(await guest.outcome(guest.invoke("inv-present", "init")), {
+    status: "error",
+    code: "unknown_method",
+    message: "Método desconocido.",
+  });
+  assert.deepEqual(await guest.outcome(guest.invoke("inv-missing", "missing")), { status: "method_not_found" });
+});

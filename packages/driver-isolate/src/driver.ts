@@ -27,7 +27,7 @@ import type {
   RuntimeDriver,
   WorkspaceId,
 } from "@ag-os/protocol";
-import { bundlePath, GuestError } from "@ag-os/protocol";
+import { bundlePath, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
 import { type SupervisorFrame, SupervisorFrameReader } from "./protocol.ts";
 
 const run = promisify(execFile);
@@ -418,7 +418,8 @@ export class WorkspaceChannel {
     if (frame.type === "invoke_result" && this.#invokes.has(frame.id)) {
       const pending = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
-      pending?.resolve(frame.result);
+      if (frame.result.status === "method_not_found") pending?.reject(new GuestMethodNotFound());
+      else pending?.resolve(frame.result);
       return;
     }
     if (frame.type === "call") {
@@ -525,7 +526,7 @@ export class WorkspaceChannel {
       const timer = setTimeout(() => {
         this.#invokes.delete(id);
         ended();
-        reject(new GuestError("timeout", "La app no respondió a tiempo."));
+        reject(new InvokeTimeout());
       }, invokeMs);
       this.#invokes.set(id, {
         processId,
@@ -756,7 +757,7 @@ class WorkspaceBox {
         } catch (error) {
           // A process that stopped meanwhile has no invoke left to time out: its stop settled them and a restart now
           // would only interrupt the siblings.
-          if (error instanceof GuestError && error.code === "timeout" && entry.alive) {
+          if (error instanceof InvokeTimeout && entry.alive) {
             // workerd cannot cancel a single dynamic worker; restart the workspace container to end a busy loop.
             // Pass "stopped" so sibling processes with in-flight calls are not terminated by the restart.
             entry.terminate("timeout");

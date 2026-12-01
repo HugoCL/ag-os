@@ -6,8 +6,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
+import type { UserId } from "../../protocol/src/index.ts";
 import { SqlPool } from "./sqlite.ts";
-import { LOCAL_OWNER, Store } from "./store.ts";
+import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
 const create = "CREATE TABLE notes (text TEXT NOT NULL)";
 const insert = "INSERT INTO notes VALUES ('durable')";
@@ -193,4 +194,27 @@ test("killing the kernel after SQL commits leaves an unmatched durable start", {
   } finally {
     await restarted.close();
   }
+});
+
+test("an exec during a read-only invocation is refused before the SQL worker, and the owner's exec runs", async (t) => {
+  const { store, org, process } = fixture(t);
+  t.after(() => store.close());
+  const luz: InvocationActor = { kind: "person", userId: "user-luz" as UserId, level: "reader" };
+  const view = { readOnly: true };
+  for (const [actor, context] of [
+    [luz, {}],
+    [LOCAL_OWNER, view],
+  ] as const) {
+    const refused = await store.dispatch(org, process.id, "DB", "exec", [create], actor, context);
+    assert.equal(refused.status === "error" && refused.code, "read_only_caller");
+  }
+  const events = () => store.listAudit(org).map((event) => event.kind);
+  assert.ok(!events().includes("capability.effect.start"), "a refused exec never starts an effect");
+  assert.deepEqual(await store.dispatch(org, process.id, "DB", "query", ["SELECT name FROM sqlite_schema"], luz), {
+    status: "done",
+    value: [],
+  });
+  // Control: the same statement from the owner, outside a view.
+  assert.deepEqual(await store.dispatch(org, process.id, "DB", "exec", [create]), { status: "done", value: null });
+  assert.ok(events().includes("capability.effect.start"));
 });
