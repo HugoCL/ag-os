@@ -479,6 +479,52 @@ test("a composition form saves one row with its text and select fields", async (
   assert.deepEqual(view.state, { incidents: [{ values: ["Caída", "API", "Alto"] }] });
 });
 
+test("a composition moves only the addressed board row to a configured status and persists the change", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("ops-owner@example.test");
+  const call = (path: string, body?: object) =>
+    app.request(`/shell/api/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const { chat } = (await (await call("chats", {})).json()) as { chat: { id: string } };
+  await (
+    await call(`chats/${chat.id}/messages`, {
+      prompt: "Crea un tablero de triaje con campos",
+      requestId: "ops-board",
+    })
+  ).text();
+  const { drafts } = (await (await call(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  assert.ok(drafts[0]);
+  const { appId } = (await (await call(`drafts/${drafts[0].id}/confirm`, {})).json()) as { appId: string };
+  const route = `compositions/${appId}`;
+  const collection = "incidents";
+  const values = ["Caída", "API", "Alto", "Nuevo"];
+  for (let i = 0; i < 2; i++) assert.equal((await call(`${route}/add`, { collection, values })).status, 200);
+  const read = async () =>
+    ((await (await call(route)).json()) as { state: { incidents: { id: string; values: string[] }[] } }).state
+      .incidents;
+  const [first, second] = await read();
+  assert.ok(first?.id && second?.id);
+  assert.notEqual(first.id, second.id);
+  const move = { collection, id: second.id, status: "Resuelto" };
+  for (const invalid of [
+    { ...move, collection: "otra" },
+    { ...move, id: "0" },
+    { ...move, status: "Archivado" },
+    { ...move, index: 0 },
+  ]) {
+    assert.equal((await call(`${route}/setStatus`, invalid)).status, 400);
+  }
+  assert.equal((await call(`${route}/setStatus`, move)).status, 200);
+  assert.deepEqual(await read(), [first, { id: second.id, values: ["Caída", "API", "Alto", "Resuelto"] }]);
+});
+
 test("a sales dashboard refreshes only while its owner can read the bound source", async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);

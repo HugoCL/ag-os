@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   type AgentProfile,
+  boardStatusField,
   compositionBlocks,
   type createReply,
   defaultAgentProfileId,
@@ -589,7 +590,9 @@ export function createShell(
         return sendJson(response, 200, { apps: [...compositions.apps(user), ...appDrafts.apps(user)] });
       }
 
-      const compositionMatch = path.match(/^\/shell\/api\/compositions\/([A-Za-z0-9-]+)(?:\/(refresh|add|toggle))?$/);
+      const compositionMatch = path.match(
+        /^\/shell\/api\/compositions\/([A-Za-z0-9-]+)(?:\/(refresh|add|toggle|setStatus))?$/,
+      );
       if (compositionMatch?.[1]) {
         const [, appId, action] = compositionMatch;
         if (request.method !== (action ? "POST" : "GET")) return response.writeHead(405).end();
@@ -625,6 +628,27 @@ export function createShell(
               if (!next || !compositions.replace(user, opened.id, next)) {
                 return sendJson(response, 502, { error: "No se pudo actualizar la fuente." });
               }
+            } else if (action === "setStatus") {
+              const { collection, id, status } = body;
+              if (
+                Object.keys(body).length !== 3 ||
+                typeof collection !== "string" ||
+                typeof id !== "string" ||
+                !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
+                typeof status !== "string"
+              )
+                return response.writeHead(400).end();
+              const blocks = compositionBlocks(opened.spec);
+              const board = blocks.find((block) => block.kind === "board" && block.collection === collection);
+              const form = blocks.find((block) => block.kind === "form" && block.collection === collection);
+              if (
+                board?.kind !== "board" ||
+                form?.kind !== "form" ||
+                !("fields" in form) ||
+                !boardStatusField(form.fields, board.statusField)?.options.includes(status)
+              )
+                return response.writeHead(400).end();
+              await run(user, opened.id, action, [collection, id, status], { expireWhenIdle: true, access });
             } else {
               const { collection, text, index, done } = body;
               const enabled = compositionBlocks(opened.spec).find(

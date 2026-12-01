@@ -258,7 +258,7 @@ export function RunningApp({
     return () => controller.abort();
   }, [id, path, onLoad]);
 
-  async function act(action: "add" | "toggle" | "refresh", body: Record<string, unknown> = {}) {
+  async function act(action: "add" | "toggle" | "setStatus" | "refresh", body: Record<string, unknown> = {}) {
     if (pending) return false;
     setPending(true);
     setError("");

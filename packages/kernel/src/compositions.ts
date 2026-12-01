@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  boardStatusField,
   type CompositionSpec,
   compositionBlocks,
   compositionSpecSchema,
@@ -20,14 +21,25 @@ const compositionTemplate = readFileSync(new URL(compositionEntry, import.meta.u
 
 export function compileComposition(spec: CompositionSpec) {
   const blocks = compositionBlocks(spec);
+  const records = blocks.filter((block) => block.kind === "form" && "fields" in block);
+  const boards = blocks.filter((block) => block.kind === "board");
   const fields = {
     add: blocks.flatMap((block) => (block.kind === "form" && "label" in block ? [block.collection] : [])),
     rows: Object.fromEntries(
-      blocks.flatMap((block) =>
-        block.kind === "form" && "fields" in block
-          ? [[block.collection, block.fields.map((field) => (field.kind === "select" ? field.options : null))]]
-          : [],
-      ),
+      records.map((block) => [
+        block.collection,
+        block.fields.map((field) => (field.kind === "select" ? field.options : null)),
+      ]),
+    ),
+    identified: blocks.flatMap((block) =>
+      block.kind === "detail" || block.kind === "board" ? [block.collection] : [],
+    ),
+    boards: Object.fromEntries(
+      boards.flatMap((board) => {
+        const form = records.find((form) => form.collection === board.collection);
+        const status = form && boardStatusField(form.fields, board.statusField);
+        return status ? [[board.collection, status]] : [];
+      }),
     ),
     toggle: blocks.flatMap((block) => (block.kind === "checklist" ? [block.collection] : [])),
   };

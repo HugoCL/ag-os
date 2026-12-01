@@ -67,6 +67,55 @@ test("a form draft previews read-only fields and matching table headers", () => 
   assert.doesNotMatch(markup, /<input|role="combobox"/);
 });
 
+test("a master table offers row selection and a board sorts records into their configured stages", () => {
+  const binding = { binding: "state", collection: "requests" } as const;
+  const spec: CompositionSpec = {
+    version: 2,
+    title: "Solicitudes",
+    sections: [
+      {
+        columns: [
+          {
+            blocks: [
+              {
+                ...binding,
+                kind: "form",
+                title: "Nueva solicitud",
+                fields: [
+                  { kind: "text", label: "Solicitud" },
+                  { kind: "text", label: "Descripción" },
+                  { kind: "select", label: "Estado", options: ["Nueva", "Resuelta"] },
+                ],
+              },
+              { ...binding, kind: "table", title: "Cola" },
+              { ...binding, kind: "detail", title: "Detalle" },
+              { ...binding, kind: "board", title: "Triaje", statusField: "Estado" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const markup = renderToStaticMarkup(
+    createElement(Composition, {
+      spec,
+      state: {
+        requests: [
+          { id: "one", values: ["Acceso", "Necesita permisos", "Resuelta"] },
+          { id: "two", values: ["Portátil", "Equipo averiado", "Nueva"] },
+        ],
+      },
+      act: async () => true,
+    }),
+  );
+  const table = markup.match(/<table.*?<\/table>/)?.[0] ?? "";
+  assert.match(table, /<button[^>]*aria-pressed="false"[^>]*>Acceso<\/button>/);
+  assert.doesNotMatch(table, /Necesita permisos/);
+  assert.match(markup, /Selecciona un registro de la tabla para ver sus detalles/);
+  assert.match(markup, /aria-label="Nueva"><h3>Nueva<\/h3>.*?Portátil.*?Equipo averiado.*?Mover a/);
+  assert.match(markup, /aria-label="Resuelta"><h3>Resuelta<\/h3>.*?Acceso.*?Necesita permisos.*?Mover a/);
+});
+
 test("sales filters derive options from the snapshot and share the result between table and stats", () => {
   const rows = [
     { month: "2026-01", region: "Norte", revenue: 100, target: 80, orders: 1 },

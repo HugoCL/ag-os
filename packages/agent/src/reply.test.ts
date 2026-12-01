@@ -156,7 +156,7 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
 
 type Tools = { displayUi: boolean; appDraft: boolean; flowDraft?: boolean };
 type ModelRequest = {
-  tools?: { function: { name: string; parameters: unknown } }[];
+  tools?: { function: { name: string; description?: string; parameters: unknown } }[];
   messages: { role: string; content: unknown }[];
 };
 
@@ -243,6 +243,9 @@ test("the model is instructed to propose drafts for general app requests and int
   const [call] = await turn(model, { displayUi: true, appDraft: true }, undefined);
   assert.ok(toolNames(call).includes("proposeApp"));
   assert.match(systemPrompt(call), /pide una app.*seguimiento de solicitudes.*llama a proposeApp/);
+  const proposal = call?.tools?.find((tool) => tool.function.name === "proposeApp")?.function;
+  assert.match(proposal?.description ?? "", /cola de solicitudes.*table y detail.*kanban de triaje.*statusField/);
+  assert.match(JSON.stringify(proposal?.parameters), /"detail".*"board"/);
 });
 
 test("only sourced app proposals advertise and accept sales filters", async (t) => {

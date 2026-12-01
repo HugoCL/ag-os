@@ -58,6 +58,8 @@ const localBlocks = [
   }),
   z.union([form.extend({ label: text(60) }), form.extend({ fields: formFields })]),
   z.strictObject({ kind: z.literal("list"), title: text(80), binding: state, collection }),
+  z.strictObject({ kind: z.literal("detail"), title: text(80), binding: state, collection }),
+  z.strictObject({ kind: z.literal("board"), title: text(80), binding: state, collection, statusField: text(60) }),
 ] as const;
 
 const appBlockSchema = z.union([
@@ -129,7 +131,30 @@ const compositionSchema = <Block extends z.ZodType<z.infer<typeof appBlockSchema
               forms.filter((other) => other.collection === form.collection).length === 1),
         )
       );
-    });
+    })
+    .refine(
+      (spec) => {
+        const blocks = compositionBlocks(spec);
+        const boards = blocks.filter((block) => block.kind === "board");
+        const tables = new Set(
+          blocks.flatMap((block) => (block.kind === "table" && block.binding === "state" ? [block.collection] : [])),
+        );
+        return (
+          new Set(boards.map((board) => board.collection)).size === boards.length &&
+          blocks.every((block) => {
+            if (block.kind !== "detail" && block.kind !== "board") return true;
+            const form = blocks.find((form) => form.kind === "form" && form.collection === block.collection);
+            if (form?.kind !== "form" || !("fields" in form)) return false;
+            if (block.kind === "detail") return tables.has(block.collection);
+            return (boardStatusField(form.fields, block.statusField)?.options.length ?? 0) >= 2;
+          })
+        );
+      },
+      {
+        message:
+          "Vincula detail con una tabla y un formulario con fields; vincula un solo board por colección con un campo select de al menos dos opciones.",
+      },
+    );
 
 export const compositionSpecSchema = compositionSchema(appBlockSchema);
 export const localCompositionSpecSchema = compositionSchema(z.union(localBlocks));
@@ -156,7 +181,13 @@ export type ChecklistSpec = z.infer<typeof checklistSpecSchema>;
 export type CompositionSpec = z.infer<typeof compositionSpecSchema>;
 export type AppBlock = z.infer<typeof appBlockSchema>;
 export type SalesSnapshot = z.infer<typeof salesSnapshotSchema>;
-export type AppState = Record<string, ({ text: string; done: boolean } | { values: string[] })[]>;
+export type AppState = Record<string, ({ text: string; done: boolean } | { id?: string; values: string[] })[]>;
+
+export function boardStatusField(fields: z.infer<typeof formFields>, label: string) {
+  const index = fields.findIndex((field) => field.label === label);
+  const field = fields[index];
+  if (field?.kind === "select") return { index, options: field.options };
+}
 
 export function parseFormValues(fields: z.infer<typeof formFields>, input: unknown) {
   const result = z.array(text(120)).length(fields.length).safeParse(input);

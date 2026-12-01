@@ -2,14 +2,16 @@ import { type CSSProperties, type ReactNode, useState } from "react";
 import {
   type AppBlock,
   type AppState,
+  boardStatusField,
   type CompositionSpec,
   compositionBlocks,
   type SalesSnapshot,
 } from "../../agent/src/app-spec";
+import { identified, RecordBoard, RecordDetail } from "./composition-records";
 import { Badge, Button, Card, Field, Input, Select, UiSurface } from "./ui";
 
 export type CompositionView = { spec: CompositionSpec; snapshot?: SalesSnapshot | null; state?: AppState };
-type Action = (action: "add" | "toggle", body: Record<string, unknown>) => Promise<boolean>;
+type Action = (action: "add" | "toggle" | "setStatus", body: Record<string, unknown>) => Promise<boolean>;
 type FilterField = Extract<AppBlock, { kind: "filters" }>["fields"][number];
 type SalesSelection = Partial<Record<FilterField, string>>;
 type SalesRows = SalesSnapshot["rows"];
@@ -153,6 +155,7 @@ export function Composition({
   pending = false,
 }: CompositionView & { act?: Action; pending?: boolean }) {
   const blocks = compositionBlocks(spec);
+  const [selectedRows, setSelectedRows] = useState<Record<string, string>>({});
   const [selection, setSelection] = useState<SalesSelection>({});
   const { rows: sales, filters } = salesView(
     snapshot?.rows ?? [],
@@ -259,6 +262,23 @@ export function Composition({
     const columns = form?.kind === "form" && "fields" in form ? form.fields : undefined;
     const rows =
       state?.[collection] ?? (seed?.kind === "checklist" ? seed.items.map((text) => ({ text, done: false })) : []);
+    if (block.kind === "detail") {
+      const row = rows.filter(identified).find((row) => row.id === selectedRows[collection]);
+      return <RecordDetail title={block.title} labels={columns?.map((field) => field.label) ?? []} row={row} />;
+    }
+    if (block.kind === "board") {
+      const status = columns && boardStatusField(columns, block.statusField);
+      return columns && status ? (
+        <RecordBoard
+          title={block.title}
+          labels={columns.map((field) => field.label)}
+          rows={rows.filter(identified)}
+          status={status}
+          pending={pending}
+          move={act && ((id, status) => void act("setStatus", { collection, id, status }))}
+        />
+      ) : null;
+    }
     if (block.kind === "checklist")
       return (
         <UiSurface
@@ -269,6 +289,9 @@ export function Composition({
           disabled={pending}
         />
       );
+    const master =
+      block.kind === "table" && blocks.some((item) => item.kind === "detail" && item.collection === collection);
+    const tableColumns = master ? columns?.slice(0, 1) : columns;
     return (
       <Card title={block.title}>
         {!rows.length && !(block.kind === "table" && columns) ? (
@@ -278,8 +301,8 @@ export function Composition({
             <table aria-label={block.title}>
               <thead>
                 <tr>
-                  {columns ? (
-                    columns.map(({ label }) => (
+                  {tableColumns ? (
+                    tableColumns.map(({ label }) => (
                       <th key={label} scope="col">
                         {label}
                       </th>
@@ -294,10 +317,24 @@ export function Composition({
               </thead>
               <tbody>
                 {rows.map((row, index) => (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: Rows are append-only and may repeat.
-                  <tr key={index}>
+                  <tr key={identified(row) ? row.id : index}>
                     {"values" in row ? (
-                      columns?.map(({ label }, at) => <td key={label}>{row.values[at]}</td>)
+                      tableColumns?.map(({ label }, at) => (
+                        <td key={label}>
+                          {master && identified(row) ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-pressed={selectedRows[collection] === row.id}
+                              onClick={() => setSelectedRows((current) => ({ ...current, [collection]: row.id }))}
+                            >
+                              {row.values[at]}
+                            </Button>
+                          ) : (
+                            row.values[at]
+                          )}
+                        </td>
+                      ))
                     ) : (
                       <>
                         <td>{row.text}</td>
