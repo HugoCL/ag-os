@@ -79,6 +79,22 @@ export function actorOf(scope: Scope): InvocationActor {
   return typeof scope === "string" ? LOCAL_OWNER : { kind: "person", userId: scope.id, level: "owner" };
 }
 
+/** What the decision of a route says about a person now. A denial carries the code and text that the route answers with. */
+export type AccessDecision =
+  | { status: "allowed"; level: PersonLevel }
+  | { status: "denied"; code: string; message: string };
+
+/**
+ * What an invocation tells `dispatch` besides its actor. `readOnly` is true for a view, whoever asks. `access` is the
+ * decision of the route, asked again before each write call of a person, so access that lapsed mid-invocation stops it.
+ */
+export type CallContext = { readOnly?: boolean; access?: () => AccessDecision };
+
+/** An invocation is read-only when its actor is a reader, or when the route asks for a read-only one. */
+export function isReadOnly(actor: InvocationActor, readOnly = false): boolean {
+  return readOnly || (actor.kind === "person" && actor.level === "reader");
+}
+
 function actorId(actor: InvocationActor): NonNullable<AuditEvent["actorId"]> {
   switch (actor.kind) {
     case "person":
@@ -131,6 +147,7 @@ const REFUSALS = {
   invalid_arguments: "Argumentos no válidos.",
   action_limit: "La grant alcanzó el límite de acciones pendientes.",
   disk_full: "Espacio libre insuficiente en el volumen de datos.",
+  read_only_caller: "La invocación es de solo lectura.",
   internal: "Error interno del kernel.",
 } as const;
 
@@ -877,6 +894,7 @@ export class Store {
     method: string,
     args: unknown,
     actor: InvocationActor = LOCAL_OWNER,
+    context: CallContext = {},
   ): Promise<CallResult> {
     try {
       const call = this.#resolveCall(org, processId, binding, method, args);
@@ -884,6 +902,13 @@ export class Store {
         return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call, { actor }));
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
+      if (implementation.write) {
+        // Before the approval branch, so that a call of a read-only invocation never proposes an action.
+        const refused = this.#refuseWrite(actor, context);
+        if (refused) {
+          return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, refused, { actor }));
+        }
+      }
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {
           if (!parseJsonValue([{ args: parsed }]).ok) {
@@ -918,6 +943,15 @@ export class Store {
     } catch {
       return refuse("internal");
     }
+  }
+
+  /** The refusal of a write call, or nothing. A person's access is asked again, so that a lapse stops the next write. */
+  #refuseWrite(actor: InvocationActor, { readOnly, access }: CallContext): CallResult | undefined {
+    if (isReadOnly(actor, readOnly)) return refuse("read_only_caller");
+    if (actor.kind !== "person" || !access) return undefined;
+    const decision = access();
+    if (decision.status === "denied") return { status: "error", code: decision.code, message: decision.message };
+    return decision.level === "reader" ? refuse("read_only_caller") : undefined;
   }
 
   /** Audits a call that the kernel refused before `dispatch`. With no actor, the event names none. */
