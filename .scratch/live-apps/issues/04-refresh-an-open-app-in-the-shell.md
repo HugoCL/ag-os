@@ -4,7 +4,7 @@
 
 **Blocked by:** [02](./02-let-one-writer-at-a-time-change-an-app.md), [03](./03-record-what-each-call-read-and-changed.md)
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/63
 
