@@ -95,7 +95,7 @@ function FlowProposals({ proposals, onOpen }: { proposals: FlowProposalSummary[]
         const path =
           proposal.state === "confirmed" && proposal.flowId
             ? `/shell/flows/${proposal.flowId}`
-            : `/shell/flows?propuesta=${proposal.id}`;
+            : `/shell/flows?proposal=${proposal.id}`;
         const steps = `${proposal.steps} ${proposal.steps === 1 ? "paso" : "pasos"}`;
         return (
           <li key={proposal.id}>
@@ -103,13 +103,18 @@ function FlowProposals({ proposals, onOpen }: { proposals: FlowProposalSummary[]
               title={proposal.state === "confirmed" ? "Flujo confirmado" : "Propuesta de flujo"}
               description={`${proposalTrigger[proposal.trigger] ?? "Flujo"} · ${steps}`}
               action={
-                <Button
-                  size="sm"
-                  variant={proposal.state === "confirmed" ? "outline" : "default"}
-                  onClick={() => onOpen(path)}
+                // A link, so a modified click opens the canvas in a new tab; a plain click stays in the Shell.
+                <a
+                  className={`ag-btn ag-btn-md ag-btn-${proposal.state === "confirmed" ? "outline" : "default"}`}
+                  href={path}
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    onOpen(path);
+                  }}
                 >
                   {proposal.state === "confirmed" ? "Abrir flujo" : "Revisar flujo"}
-                </Button>
+                </a>
               }
             />
           </li>
@@ -127,9 +132,9 @@ const flowsPath = destinationPath({ kind: "flows" });
 const FlowList = lazy(() => import("./flows").then((module) => ({ default: module.FlowList })));
 const FlowEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowEditor })));
 const FlowProposalEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowProposalEditor })));
-/** A proposal opens on the canvas at `/shell/flows?propuesta=<id>`. */
+/** A proposal opens on the canvas at `/shell/flows?proposal=<id>`. */
 const proposalOf = (search: string) => {
-  const id = new URLSearchParams(search).get("propuesta");
+  const id = new URLSearchParams(search).get("proposal");
   return id && /^[0-9a-f-]{36}$/u.test(id) ? id : undefined;
 };
 const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });

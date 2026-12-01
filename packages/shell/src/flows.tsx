@@ -451,7 +451,7 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           cuando la actives.
         </Alert>
       ) : null}
-      {detail.sourced && !flow.enabled ? (
+      {detail.sourced && (!flow.enabled || staleVersion) ? (
         <Alert tone="warning">
           Este flujo viene de un chat que leyó fuentes externas. Al activarlo, las apps que llama heredan esas fuentes
           para siempre.
@@ -490,7 +490,7 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   );
 }
 
-const proposalLayout = (proposalId: string) => `propuesta-${proposalId}`;
+const proposalLayout = (proposalId: string) => `proposal-${proposalId}`;
 
 /**
  * A flow that the agent proposed in a chat. The owner changes it on the canvas and confirms it, which creates the flow
@@ -609,7 +609,7 @@ export function FlowProposalEditor({
     setBusy(undefined);
     if (result.ok) {
       saveLayout(result.data.flow.id, canvas.positions);
-      onConfirmed(result.data.flow.id);
+      onConfirmed(result.data.flow.id, true);
       return;
     }
     const message = result.error ?? "No se pudo confirmar el flujo.";
@@ -690,6 +690,7 @@ export function FlowProposalEditor({
         <Field label="Nombre del flujo" error={nameError}>
           <Input
             value={name}
+            name="nombre"
             maxLength={256}
             autoComplete="off"
             onChange={(event) => {
