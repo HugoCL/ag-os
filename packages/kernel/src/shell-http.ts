@@ -596,9 +596,7 @@ export function createShell(
         if (!opened) return sendJson(response, 404, { error: APP_UNAVAILABLE });
         const denied = () => sendJson(response, 403, { error: SOURCES_DENIED });
         if (opened === "source_unavailable") return denied();
-        const sessionActive = () => oidc.sessionActive(session);
-        const authorized = () =>
-          sessionActive() && (!opened.binding || sources.canReadSales(user, opened.workspaceId, opened.binding));
+        const authorized = () => oidc.sessionActive(session) && opened.authorized();
         const access = (): AccessDecision =>
           authorized()
             ? { status: "allowed", level: "owner" }
@@ -615,7 +613,7 @@ export function createShell(
                 user,
                 opened.workspaceId,
                 opened.binding,
-                sessionActive,
+                authorized,
                 AbortSignal.timeout(5_000),
               );
               if (!authorized()) return denied();

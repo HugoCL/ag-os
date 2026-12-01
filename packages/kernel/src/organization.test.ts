@@ -448,7 +448,7 @@ test("a sales dashboard refreshes only while its owner can read the bound source
   const { endpoint, caFile } = await inventoryMcp(t, dir, () => {
     calls++;
     return {
-      content: [{ type: "text", text: "Ventas mensuales por región." }],
+      content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }],
       structuredContent: { rows: [{ month: "2026-01", region: "Norte", revenue, target: 15000, orders: 30 }] },
     };
   });
@@ -470,7 +470,15 @@ test("a sales dashboard refreshes only while its owner can read the bound source
     format: "sales-v1",
     grants: [{ orgId: user.orgId, workspaceId: chat.workspaceId, userId: user.id }],
   };
-  writeFileSync(policyFile, JSON.stringify([sales]));
+  const previousSource = { ...sales, id: "previous-inventory", format: undefined };
+  writeFileSync(policyFile, JSON.stringify([sales, previousSource]));
+  const earlier = await call(`chats/${chat.id}/messages`, {
+    prompt: "¿Cuántas cajas hay?",
+    sourceIds: [previousSource.id],
+    requestId: "earlier-source",
+  });
+  assert.match(await earlier.text(), /"references":\[\{"id":"[^"]+","label":"Inventario"/);
+  calls = 0;
   const stream = await call(`chats/${chat.id}/messages`, {
     prompt: "Crea un dashboard de ventas",
     sourceIds: [sales.id],
@@ -489,12 +497,17 @@ test("a sales dashboard refreshes only while its owner can read the bound source
   assert.equal((await call(`${view}/refresh`, {}, stranger)).status, 404);
   assert.match(await (await call(`${view}/refresh`, {})).text(), /24680/);
   assert.equal(calls, 2);
-  writeFileSync(policyFile, "[]");
+  writeFileSync(policyFile, JSON.stringify([sales]));
   for (const response of [await call(view), await call(`${view}/refresh`, {})]) {
     assert.equal(response.status, 403);
     assert.doesNotMatch(await response.text(), /12345|24680/);
   }
-  assert.equal(calls, 2, "revocation prevents any MCP refresh");
+  assert.equal(calls, 2, "revoking an earlier source prevents any MCP refresh");
+  writeFileSync(policyFile, JSON.stringify([previousSource]));
+  const denied = await call(`${view}/refresh`, {});
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(await denied.text(), /12345|24680/);
+  assert.equal(calls, 2, "revoking the directly bound source also prevents refresh");
 });
 
 test("a sourced chat share opens only while the recipient can read every source the chat read", async (t) => {

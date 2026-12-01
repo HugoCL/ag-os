@@ -754,6 +754,10 @@ export const migrations = [
     ) STRICT;
     CREATE INDEX composed_app_chat ON composed_app(org_id, chat_id, owner_id);
   `,
+  `
+    ALTER TABLE composed_app ADD COLUMN context_requirements TEXT
+      CHECK (json_valid(context_requirements) AND json_type(context_requirements) = 'array');
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

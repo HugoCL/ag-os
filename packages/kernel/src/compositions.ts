@@ -11,7 +11,7 @@ import {
 } from "@ag-os/agent";
 import type { AppId, Identity, OrgId, ResourceId, UserId, WorkspaceId } from "@ag-os/protocol";
 import { type PolicySnapshot, resolveSales, type SalesBinding } from "./chat-sources.ts";
-import { recordRequirements } from "./data-requirements.ts";
+import { parseRequirements, recordRequirements, requirementsOf, verifyRequirements } from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
 import { kv } from "./resources.ts";
 
@@ -36,10 +36,12 @@ export function compileComposition(spec: CompositionSpec) {
 
 type Row = {
   id: string;
+  chat_id: string;
   owner_id: UserId;
   workspace_id: WorkspaceId;
   spec: string;
   binding: string | null;
+  context_requirements: string | null;
   snapshot: string | null;
   app_id: AppId | null;
   resource_id: ResourceId | null;
@@ -76,7 +78,24 @@ export class Compositions {
       !!this.db
         .prepare("SELECT 1 FROM workspace WHERE org_id = ? AND id = ? AND owner_id = ?")
         .get(user.orgId, row.workspace_id, user.id) &&
-      (!row.binding || !!resolveSales(this.policy(), user, row.workspace_id, JSON.parse(row.binding) as SalesBinding))
+      this.#sourcesAllowed(user, row)
+    );
+  }
+
+  #requirements(orgId: OrgId, row: Row) {
+    return row.context_requirements === null
+      ? requirementsOf(this.db, orgId, { kind: "chat", id: row.chat_id })
+      : parseRequirements(row.context_requirements);
+  }
+
+  #sourcesAllowed(user: Pick<Identity, "orgId" | "id">, row: Row) {
+    if (!row.binding) return true;
+    const policy = this.policy();
+    const requirements = this.#requirements(user.orgId, row);
+    return (
+      !!requirements &&
+      verifyRequirements({ user, workspaceIds: [row.workspace_id] }, requirements, policy) &&
+      !!resolveSales(policy, user, row.workspace_id, JSON.parse(row.binding) as SalesBinding)
     );
   }
 
@@ -90,13 +109,21 @@ export class Compositions {
       snapshot: SalesSnapshot;
     },
   ) {
-    if (usesSales(spec) !== !!source || (source && !resolveSales(this.policy(), user, workspace, source.binding)))
-      return;
+    const requirements = requirementsOf(this.db, user.orgId, { kind: "chat", id: chatId });
+    if (usesSales(spec) !== !!source) return;
+    if (source) {
+      const policy = this.policy();
+      if (
+        !resolveSales(policy, user, workspace, source.binding) ||
+        !verifyRequirements({ user, workspaceIds: [workspace] }, requirements, policy)
+      )
+        return;
+    } else if (requirements.length) return;
     const id = randomUUID();
     const inserted = this.db
       .prepare(`
-      INSERT INTO composed_app (org_id, id, chat_id, workspace_id, owner_id, spec, binding, snapshot)
-      SELECT c.org_id, ?, c.id, c.workspace_id, c.owner_id, ?, ?, ?
+      INSERT INTO composed_app (org_id, id, chat_id, workspace_id, owner_id, spec, binding, snapshot, context_requirements)
+      SELECT c.org_id, ?, c.id, c.workspace_id, c.owner_id, ?, ?, ?, ?
       FROM chat c JOIN workspace w ON w.org_id = c.org_id AND w.id = c.workspace_id AND w.owner_id = c.owner_id
       WHERE c.org_id = ? AND c.id = ? AND c.workspace_id = ? AND c.owner_id = ?
     `)
@@ -105,6 +132,7 @@ export class Compositions {
         JSON.stringify(compositionSpecSchema.parse(spec)),
         source ? JSON.stringify(source.binding) : null,
         source ? JSON.stringify(salesSnapshotSchema.parse(source.snapshot)) : null,
+        JSON.stringify(requirements),
         user.orgId,
         chatId,
         workspace,
@@ -138,12 +166,14 @@ export class Compositions {
         "SELECT * FROM composed_app WHERE org_id = ? AND owner_id = ? AND app_id IS NOT NULL ORDER BY rowid DESC",
       )
       .all(user.orgId, user.id) as Row[];
-    return rows.map((row) => ({
-      id: row.app_id,
-      name: compositionSpecSchema.parse(JSON.parse(row.spec)).title,
-      ...(row.binding ? { private: true as const } : {}),
-      kind: "composition" as const,
-    }));
+    return rows
+      .filter((row) => this.#allowed(user, row))
+      .map((row) => ({
+        id: row.app_id,
+        name: compositionSpecSchema.parse(JSON.parse(row.spec)).title,
+        ...(row.binding ? { private: true as const } : {}),
+        kind: "composition" as const,
+      }));
   }
 
   decide(user: Identity, id: string, confirm: boolean) {
@@ -169,7 +199,10 @@ export class Compositions {
       kv.methods.put.run(this.db, { org: user.orgId, id: stateId }, ["state", state]);
       if (resourceId && row.binding && row.snapshot) {
         const binding = JSON.parse(row.binding) as SalesBinding;
-        recordRequirements(this.db, user.orgId, { kind: "app", id: appId }, [binding]);
+        recordRequirements(this.db, user.orgId, { kind: "app", id: appId }, [
+          ...(this.#requirements(user.orgId, row) ?? []),
+          binding,
+        ]);
         recordRequirements(this.db, user.orgId, { kind: "resource", id: resourceId }, [binding]);
         kv.methods.put.run(this.db, { org: user.orgId, id: resourceId }, ["snapshot", JSON.parse(row.snapshot)]);
       }
@@ -192,6 +225,7 @@ export class Compositions {
       workspaceId: row.workspace_id,
       binding: row.binding ? (JSON.parse(row.binding) as SalesBinding) : null,
       spec: compositionSpecSchema.parse(JSON.parse(row.spec)),
+      authorized: () => this.#allowed(user, row),
     };
   }
 
