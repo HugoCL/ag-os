@@ -189,6 +189,8 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   const [view, setShownView] = useState<Checklist>();
   const [updates, setUpdates] = useState(0);
   const latest = useRef<string>(undefined);
+  /** The last title on screen. The App keeps its name after it closes. */
+  const title = useRef<string>(undefined);
   const [access, setAccess] = useState<AppAccess>();
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
@@ -203,6 +205,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   const path = `/shell/api/apps/${id}`;
   const setView = useCallback((next: Checklist | undefined) => {
     latest.current = next && JSON.stringify(next);
+    if (next) title.current = next.title;
     setShownView(next);
   }, []);
   const limit = view?.private ? 100 : 20;
@@ -307,7 +310,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       <section className="app-view" aria-labelledby="app-heading">
         <a href="/shell/apps">Volver a tus apps</a>
         <h1 id="app-heading" ref={heading} tabIndex={-1}>
-          App
+          {title.current ?? "App"}
         </h1>
         <p role="alert">Ya no tienes acceso a esta app.</p>
       </section>
