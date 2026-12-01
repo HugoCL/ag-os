@@ -18,6 +18,14 @@ import {
 import { ATTEMPT_TTL, finishOidc, oidcAttempts, oidcClient, readCookie, startOidc } from "./oidc.ts";
 import type { AccessDecision } from "./store.ts";
 
+/** A content-hashed module URL may be cached for a year. The names served today are not hashed. */
+const HASHED_MODULE = /\.[0-9a-f]{8,}\.js$/;
+
+/** How a browser may cache a trusted bootstrap module. The bytes contain no App data. */
+export function bootstrapCacheControl(pathname: string): string {
+  return HASHED_MODULE.test(pathname) ? "public, max-age=31536000, immutable" : "no-cache";
+}
+
 const HANDOFF_TTL_MS = 60_000;
 const LOGIN_TTL = 300;
 const MAX_BODY = 4096;
@@ -428,6 +436,15 @@ export function createAppGateway(options: {
       return response.writeHead(200, { "content-type": "text/css; charset=utf-8" }).end(RENDERER_CSS);
     }
 
+    // The renderer and the live client are static and hold no App data. They load without an App session, so a
+    // session that ends after the HTML arrives can still show that access was lost. Their URLs are not content-hashed.
+    if (request.method === "GET" && (url.pathname === "/.agos/renderer.js" || url.pathname === "/.agos/live.js")) {
+      response.setHeader("Cache-Control", bootstrapCacheControl(url.pathname));
+      const script =
+        url.pathname === "/.agos/live.js" ? LIVE_JS : access.isChecklist(publication) ? CHECKLIST_JS : RENDERER_JS;
+      return response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(script);
+    }
+
     const value = readCookie(request, sessionName);
     if (request.method === "POST" && url.pathname === "/.agos/logout") {
       if (value) {
@@ -461,7 +478,12 @@ export function createAppGateway(options: {
     };
     // A stream and its live views work only for this App session, on this App Gateway, at this App origin. Only a
     // live route and a load that names a live view need it.
-    const binding = (): LiveBinding => ({ session: sha256(session), surface: "gateway", origin });
+    const binding = (): LiveBinding => ({
+      session: sha256(session),
+      surface: "gateway",
+      origin,
+      app: publication.appId,
+    });
     if (url.pathname === LIVE_PATH || url.pathname.startsWith(`${LIVE_PATH}/`)) {
       return serveLive(request, response, url, grant, session, binding(), decide);
     }
@@ -471,14 +493,6 @@ export function createAppGateway(options: {
       return response
         .writeHead(200, { "content-type": "text/html; charset=utf-8" })
         .end(checklist ? CHECKLIST : RENDERER);
-    }
-    if (request.method === "GET" && url.pathname === "/.agos/renderer.js") {
-      return response
-        .writeHead(200, { "content-type": "text/javascript; charset=utf-8" })
-        .end(checklist ? CHECKLIST_JS : RENDERER_JS);
-    }
-    if (request.method === "GET" && url.pathname === "/.agos/live.js") {
-      return response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(LIVE_JS);
     }
     const operations: typeof OPERATIONS = checklist ? CHECKLIST_OPERATIONS : OPERATIONS;
     const operation = operations[url.pathname];

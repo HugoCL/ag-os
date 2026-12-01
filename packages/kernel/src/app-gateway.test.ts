@@ -11,11 +11,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
-import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
+import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi, UserId } from "@ag-os/protocol";
 import { GuestError, GuestMethodNotFound } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
-import { appGatewayConfig } from "./app-gateway.ts";
+import { appGatewayConfig, bootstrapCacheControl } from "./app-gateway.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
@@ -463,6 +463,7 @@ async function setup(
     shellAppId,
     workspace: place.id,
     db: join(dir, "control.sqlite"),
+    store: server.store,
     advance: (ms: number) => {
       now += ms;
     },
@@ -1217,34 +1218,43 @@ test("an App session that reaches its deadline ends its live view at that moment
   assert.ok(await tab.stream.waitClosed());
 });
 
-test("a former owner gets no stale: the next push ends the live view instead, and the same owner still allowed gets one", async (t) => {
-  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: NEVER, windowMs: 400 } });
+test("an ownership change ends the former owner's stream before a write, and the new owner's stream still refreshes", async (t) => {
+  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: NEVER, windowMs: 50 } });
   const owner = await g.open(NOTES, OWNER);
-  assert.ok(await g.signIn("heir@example.test"));
+  const heirControl = await g.signIn("heir@example.test");
+  assert.ok(heirControl);
   const tab = await liveTab(g, owner);
-  assert.equal((await g.app(NOTES, `/.agos/api/list?live=${tab.live}`, owner.cookie)).status, 200);
-  // The control: the owner, still allowed, gets stale.
-  assert.equal((await addNote(g, owner, "uno")).status, 200);
-  assert.equal((await tab.stream.next("stale")).data.live, tab.live);
-  assert.equal((await addNote(g, owner, "dos")).status, 200);
-  const db = new DatabaseSync(g.db);
-  db.prepare("UPDATE workspace SET owner_id = (SELECT id FROM user WHERE email = ?) WHERE id = ?").run(
-    "heir@example.test",
-    g.workspace,
-  );
-  db.close();
+  const idOf = (email: string) => {
+    const db = new DatabaseSync(g.db, { readOnly: true });
+    try {
+      return (db.prepare("SELECT id FROM user WHERE email = ?").get(email) as { id: UserId }).id;
+    } finally {
+      db.close();
+    }
+  };
+  const org = g.store.localOrg();
+  // The control: a person who is not in the org, and giving the workspace back to its owner, end nothing.
+  assert.throws(() => g.store.giveWorkspace(org, g.workspace, "nobody" as UserId), /Usuario no disponible/);
+  g.store.giveWorkspace(org, g.workspace, idOf(OWNER));
+  assert.equal(tab.stream.closed, false);
+  g.store.giveWorkspace(org, g.workspace, idOf("heir@example.test"));
   assert.deepEqual((await tab.stream.next("ended")).data, { live: tab.live, reason: "access_lost" });
-  assert.deepEqual(
-    tab.stream.frames.filter((frame) => frame.event === "stale"),
-    [tab.stream.frames.find((frame) => frame.event === "stale")],
-  );
-  tab.stream.close();
+  assert.ok(await tab.stream.waitClosed(), "the stream closes when the ownership change commits");
+  const heir = await g.open(NOTES, "heir@example.test", heirControl);
+  const heirTab = await liveTab(g, heir);
+  const before = tab.stream.frames.length;
+  assert.equal((await addNote(g, heir, "suya")).status, 200);
+  assert.equal((await heirTab.stream.next("stale")).data.live, heirTab.live);
+  assert.deepEqual(await tab.stream.since("ended", 200), []);
+  assert.equal(tab.stream.frames.length, before, "the former owner hears nothing about the write");
+  heirTab.stream.close();
 });
 
 test("the recheck ends the live view of a former owner with no write, and leaves an owner's alone", async (t) => {
   const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: 100 } });
   const owner = await g.open(NOTES, OWNER);
-  assert.ok(await g.signIn("heir@example.test"));
+  const heirControl = await g.signIn("heir@example.test");
+  assert.ok(heirControl);
   const tab = await liveTab(g, owner);
   assert.deepEqual(await tab.stream.since("ended", 350), [], "the owner keeps the view through rechecks");
   const db = new DatabaseSync(g.db);
@@ -1254,7 +1264,13 @@ test("the recheck ends the live view of a former owner with no write, and leaves
   );
   db.close();
   assert.deepEqual((await tab.stream.next("ended")).data, { live: tab.live, reason: "access_lost" });
-  tab.stream.close();
+  assert.ok(await tab.stream.waitClosed(), "the recheck closes the stream, not only the view");
+  const heir = await g.open(NOTES, "heir@example.test", heirControl);
+  const kept = await liveTab(g, heir);
+  assert.deepEqual(await kept.stream.since("ended", 250), []);
+  assert.equal(kept.stream.closed, false);
+  assert.equal((await g.app(NOTES, "/.agos/api/list", heir.cookie)).status, 200);
+  kept.stream.close();
 });
 
 test("a tab closes its live view on the App origin, and another App session cannot", async (t) => {
@@ -1297,6 +1313,145 @@ test("the App Gateway serves the live client to the trusted renderer and the che
   assert.equal(client.headers["content-type"], "text/javascript; charset=utf-8");
   assert.equal(client.body, readFileSync(new URL("./gateway-live.js", import.meta.url), "utf8"));
 });
+
+test("a session that ends after the HTML arrives still loads the renderer, and the page shows the loss of access", async (t) => {
+  const g = await setup(t, { live: { sweepMs: NEVER, recheckMs: NEVER } });
+  const owner = await g.open(NOTES, OWNER);
+  const html = await g.app(NOTES, "/", owner.cookie);
+  assert.equal(html.status, 200);
+  assert.match(html.body, /src="\/\.agos\/renderer\.js"/);
+  g.advance(601_000);
+  const renderer = await g.app(NOTES, "/.agos/renderer.js", owner.cookie);
+  const client = await g.app(NOTES, "/.agos/live.js");
+  assert.equal(renderer.status, 200, "the renderer loads after the session ends");
+  assert.equal(client.status, 200, "the live client loads with no session");
+  assert.equal(renderer.headers["cache-control"], "no-cache");
+  assert.equal(client.headers["cache-control"], "no-cache");
+  assert.equal(bootstrapCacheControl("/.agos/renderer.a1b2c3d4.js"), "public, max-age=31536000, immutable");
+  assert.equal(bootstrapCacheControl("/.agos/live.js"), "no-cache");
+  const list = await g.app(NOTES, "/.agos/api/list", owner.cookie);
+  const bare = await g.app(NOTES, "/.agos/api/list");
+  const stream = await g.app(NOTES, "/.agos/live", owner.cookie);
+  assert.equal(list.status, 401, "a data route stays protected");
+  assert.equal(bare.status, 401);
+  assert.equal(stream.status, 401);
+  assert.equal(list.headers["cache-control"], "no-store");
+  assert.equal(bare.headers["cache-control"], "no-store");
+  const page = fakeAppPage();
+  const realFetch = globalThis.fetch;
+  const realSetTimeout = globalThis.setTimeout;
+  const globals = globalThis as typeof globalThis & {
+    document: ReturnType<typeof fakeAppPage>["document"] | undefined;
+  };
+  const previousDocument = globals.document;
+  globals.document = page.document;
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input), NOTES);
+    const reply = await g.app(
+      NOTES,
+      `${url.pathname}${url.search}`,
+      owner.cookie,
+      init?.method ? { method: init.method } : {},
+    );
+    return new Response(reply.body, { status: reply.status });
+  }) as typeof fetch;
+  globalThis.setTimeout = ((run, ms, ...args) => {
+    const handle = realSetTimeout(run, ms as number, ...args);
+    handle.unref?.();
+    return handle;
+  }) as typeof setTimeout;
+  try {
+    const liveUrl = `data:text/javascript;charset=utf-8,${encodeURIComponent(`// ${randomUUID()}\n${client.body}`)}`;
+    const source = renderer.body.replace('from "/.agos/live.js"', `from ${JSON.stringify(liveUrl)}`);
+    await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(source)}`);
+    for (
+      const end = Date.now() + 2_000;
+      Date.now() < end && !page.text().includes("Ya no tienes acceso a esta app.");
+    ) {
+      await sleep(10);
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+    globals.document = previousDocument;
+  }
+  assert.match(page.text(), /Ya no tienes acceso a esta app\./);
+});
+
+/** The nodes the trusted renderer touches while it shows that the person lost the App. */
+function fakeAppPage() {
+  type Node = {
+    textContent: string;
+    children: Node[];
+    parentElement: Node | null;
+    setAttribute(): void;
+    append(...nodes: Node[]): void;
+    after(node: Node): void;
+    remove(): void;
+    addEventListener(): void;
+    querySelector(): null;
+    querySelectorAll(): never[];
+    focus(): void;
+    contains(): boolean;
+    replaceChildren(): void;
+  };
+  const make = (): Node => {
+    const node: Node = {
+      textContent: "",
+      children: [],
+      parentElement: null,
+      setAttribute() {},
+      append(...nodes) {
+        for (const child of nodes) {
+          child.parentElement = node;
+          node.children.push(child);
+        }
+      },
+      after(child) {
+        const parent = node.parentElement;
+        if (!parent) throw new Error("no parent");
+        child.parentElement = parent;
+        parent.children.splice(parent.children.indexOf(node) + 1, 0, child);
+      },
+      remove() {
+        const parent = node.parentElement;
+        if (!parent) return;
+        parent.children = parent.children.filter((child) => child !== node);
+      },
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      focus() {},
+      contains: () => false,
+      replaceChildren() {},
+    };
+    return node;
+  };
+  const heading = make();
+  const header = make();
+  header.append(heading);
+  const form = make();
+  const status = make();
+  const changes = make();
+  const list = make();
+  const main = make();
+  main.append(header, form, status, changes, list);
+  const byId: Record<string, Node> = { notes: list, status, add: form, changes };
+  return {
+    document: {
+      activeElement: null,
+      querySelector: (selector: string) => (selector === "h1" ? heading : selector === "main" ? main : null),
+      getElementById: (id: string) => byId[id] ?? null,
+      createElement: () => make(),
+    },
+    text: () =>
+      [heading, header, form, status, changes, list, main]
+        .flatMap(function walk(node): string[] {
+          return [node.textContent, ...node.children.flatMap(walk)];
+        })
+        .join("\n"),
+  };
+}
 
 /** Fails unless `source` parses as a JavaScript module. */
 function assertModule(source: string) {
