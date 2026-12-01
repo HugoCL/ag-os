@@ -93,3 +93,14 @@ export class GuestError extends Error {
     delete this.stack;
   }
 }
+
+/**
+ * The driver's own timeout of an invoke: it fired, and the driver ends the process. An App cannot raise it. The error
+ * code `timeout` an App sets crosses the boundary as a plain `GuestError`, so the kernel tells the two apart by class.
+ */
+export class InvokeTimeout extends GuestError {
+  constructor() {
+    super("timeout", "La app no respondió a tiempo.");
+    this.name = "InvokeTimeout";
+  }
+}

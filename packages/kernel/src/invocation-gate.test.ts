@@ -13,7 +13,7 @@ import type {
   RuntimeDriver,
   UserId,
 } from "../../protocol/src/index.ts";
-import { GuestError } from "../../protocol/src/index.ts";
+import { GuestError, InvokeTimeout } from "../../protocol/src/index.ts";
 import { AccessDeniedError, AppBusyError, BUSY_MESSAGE, Kernel, type KernelOptions } from "./kernel.ts";
 import { type AccessDecision, type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
@@ -59,7 +59,9 @@ function fakeDriver() {
           }
           guest.methods.push(method);
           if (method === "fail") throw new GuestError("app_error", "La app falló.");
-          if (method === "timeout") throw new GuestError("timeout", "La app no respondió a tiempo.");
+          // The driver's own timeout. An App that sets the code `timeout` itself reaches the kernel as a plain error.
+          if (method === "timeout") throw new InvokeTimeout();
+          if (method === "app_timeout") throw new GuestError("timeout", "La app dijo que expiró.");
           if (method === "hold") {
             await new Promise<void>((release) => guest.held.push({ invocation, method, release }));
           }
@@ -425,7 +427,12 @@ test("an error of the App, busy and a refusal leave the process running", async 
   await holding;
   assert.equal(await run("ping"), "ping");
   assert.equal(guests.length, 1);
-  // A timeout stops the process, and the next call starts another.
+  // An error that carries the code `timeout` is the App's own: the driver replied in time, so the process stays.
+  await assert.rejects(run("app_timeout"), { message: "La app dijo que expiró." });
+  assert.equal(mine.stops, 0, "an App error with the code timeout does not stop the process");
+  assert.equal(await run("ping"), "ping");
+  assert.equal(guests.length, 1);
+  // Control: a timeout of the driver stops the process, and the next call starts another.
   await assert.rejects(run("timeout"), { message: "La app no respondió a tiempo." });
   assert.equal(mine.stops, 1);
   assert.equal(await run("ping"), "ping");

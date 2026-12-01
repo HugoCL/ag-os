@@ -11,7 +11,7 @@ import type {
   RuntimeDriver,
   UserId,
 } from "../../protocol/src/index.ts";
-import { GuestError } from "../../protocol/src/index.ts";
+import { GuestError, InvokeTimeout } from "../../protocol/src/index.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
@@ -55,7 +55,7 @@ function fakeDriver() {
             throw new GuestError("unknown_method", "Método desconocido.");
           }
           guest.invocations.push(invocation);
-          if (method === "timeout") throw new GuestError("timeout", "La app no respondió a tiempo.");
+          if (method === "timeout") throw new InvokeTimeout();
           if (method === "result-then-call") {
             ended();
             guest.sameTick.push(calls.call(invocation, "NOTES", "get", ["k"]));

@@ -49,7 +49,7 @@ export type {
   ProcessSpec,
   RuntimeDriver,
 } from "./runtime.ts";
-export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError } from "./runtime.ts";
+export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError, InvokeTimeout } from "./runtime.ts";
 export type {
   Action,
   ActionDecision,

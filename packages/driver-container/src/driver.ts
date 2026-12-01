@@ -25,7 +25,7 @@ import type {
   ProcessSpec,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { bundlePath, encodeFrame, FrameReader, GuestError } from "@ag-os/protocol";
+import { bundlePath, encodeFrame, FrameReader, GuestError, InvokeTimeout } from "@ag-os/protocol";
 
 const run = promisify(execFile);
 const ROOT = new URL("../../../", import.meta.url);
@@ -317,7 +317,7 @@ export class ContainerProcess implements ProcessHandle {
       const timer = setTimeout(() => {
         this.#invokes.delete(id);
         ended();
-        reject(new GuestError("timeout", "La app no respondió a tiempo."));
+        reject(new InvokeTimeout());
         void this.#kill("timeout");
       }, this.#invokeMs);
       this.#invokes.set(id, {

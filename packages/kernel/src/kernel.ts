@@ -13,7 +13,7 @@ import type {
   Runtime,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { GuestError, parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { GuestError, InvokeTimeout, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter, GateBusy, type GateRelease } from "./limits.ts";
 import { type AccessDecision, actorOf, gateKey, type InvocationActor, isReadOnly, type Store } from "./store.ts";
@@ -121,9 +121,8 @@ function waiterOf(actor: InvocationActor): string {
 /** What the caller of an invocation sees of a failure: the message of the App, and no more. */
 function failure(error: unknown): StoreInputError {
   const message = error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.";
-  return error instanceof GuestError && error.code === "timeout"
-    ? new InvokeTimeoutError(message)
-    : new StoreInputError(message);
+  // The class is the driver's. An App that sets the code `timeout` itself reaches here as a plain GuestError.
+  return error instanceof InvokeTimeout ? new InvokeTimeoutError(message) : new StoreInputError(message);
 }
 
 /** `init` runs on behalf of the owner or of a flow, never of a recipient. */
