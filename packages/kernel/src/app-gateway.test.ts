@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -1136,6 +1137,11 @@ test("the App stream refuses another Origin, a Sec-Fetch-Site that is not same-o
   const g = await setup(t);
   const owner = await g.open(NOTES, OWNER);
   const url = new URL("/.agos/live", NOTES);
+  // The stream has one path. Another under it opens nothing, whatever its Origin.
+  for (const headers of [{}, { origin: "https://evil.apps.test" }]) {
+    const under = await g.listen(new URL("/.agos/live/", NOTES), { cookie: owner.cookie, ...headers });
+    assert.equal(under.status, 404, JSON.stringify(headers));
+  }
   for (const headers of [
     { origin: "https://evil.apps.test" },
     { origin: OTHER },
@@ -1285,10 +1291,30 @@ test("the App Gateway serves the live client to the trusted renderer and the che
   const renderer = await g.app(NOTES, "/.agos/renderer.js", owner.cookie);
   assert.match(renderer.body, /from "\/\.agos\/live\.js"/);
   assert.match(renderer.body, /Ya no tienes acceso a esta app\./);
+  assertModule(renderer.body);
   const client = await g.app(NOTES, "/.agos/live.js", owner.cookie);
   assert.equal(client.status, 200);
   assert.equal(client.headers["content-type"], "text/javascript; charset=utf-8");
   assert.equal(client.body, readFileSync(new URL("./gateway-live.js", import.meta.url), "utf8"));
+});
+
+/** Fails unless `source` parses as a JavaScript module. */
+function assertModule(source: string) {
+  const checked = spawnSync(process.execPath, ["--check", "--input-type=module", "-"], { input: source });
+  assert.equal(checked.status, 0, String(checked.stderr));
+}
+
+test("the checklist page imports the live client and parses, as the trusted renderer does", async (t) => {
+  const g = await setup(t, { checklist: true });
+  const owner = await g.open(NOTES, OWNER);
+  const page = await g.app(NOTES, "/", owner.cookie);
+  assert.match(page.body, /<script type="module" src="\/\.agos\/renderer\.js"><\/script>/);
+  assert.match(page.body, /Lista de tareas/);
+  const script = await g.app(NOTES, "/.agos/renderer.js", owner.cookie);
+  assert.match(script.body, /from "\/\.agos\/live\.js"/);
+  assert.match(script.body, /"\/\.agos\/api\/view\?live="/);
+  assertModule(script.body);
+  assertModule(readFileSync(new URL("./gateway-live.js", import.meta.url), "utf8"));
 });
 
 test("a published sqlite App lists nothing before init, runs init on its owner's first write, and refreshes its live view", async (t) => {
@@ -1309,5 +1335,9 @@ test("a published sqlite App lists nothing before init, runs init on its owner's
   assert.deepEqual(JSON.parse(write.body), ["hola"]);
   assert.equal((await tab.stream.next("stale")).data.live, tab.live);
   assert.deepEqual(JSON.parse((await list()).body), ["hola"]);
+  // Once the table exists, the render reads it: a write to it refreshes the view, with no start and no `init`.
+  await tab.stream.since("stale", 200);
+  assert.equal((await addNote(g, owner, "otra")).status, 200);
+  assert.equal((await tab.stream.next("stale")).data.live, tab.live);
   tab.stream.close();
 });

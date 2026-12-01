@@ -110,6 +110,17 @@ let lost = false;
 let failed = false;
 let watch;
 ${render}
+/** The view on screen, as its JSON. A reload that changes nothing leaves the page alone, focus included. */
+let shown;
+const display = (view) => {
+  const text = JSON.stringify(view);
+  if (text === shown) return;
+  shown = text;
+  // A checkbox that had focus keeps it in the new list, by its place.
+  const focused = [...list.querySelectorAll("input")].indexOf(document.activeElement);
+  show(view);
+  if (focused !== -1) list.querySelectorAll("input")[focused]?.focus();
+};
 function lose() {
   if (lost) return;
   lost = true;
@@ -137,7 +148,7 @@ const loads = serialLoads(async () => {
       failed = true;
       return false;
     }
-    show(await response.json());
+    display(await response.json());
     // A load that works replaces the error of an earlier one. The result of an action stays.
     if (failed) status.textContent = "";
     failed = false;
@@ -161,7 +172,7 @@ const act = async (action, body) => {
     if (await lostAccess(response)) void loads.now();
     throw new Error(await failure(response));
   }
-  show(await response.json());
+  display(await response.json());
   void loads.now();
 };`;
 
@@ -540,8 +551,8 @@ export function createAppGateway(options: {
     const { publication, identity } = grant;
     const json = (status: number, body: JsonValue) =>
       response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-    const closing = url.pathname.slice(LIVE_PATH.length + 1);
-    if (closing) {
+    if (url.pathname !== LIVE_PATH) {
+      const closing = url.pathname.slice(LIVE_PATH.length + 1);
       if (request.method !== "DELETE" || !LIVE_VIEW_ID.test(closing)) return response.writeHead(404).end();
       return response.writeHead(live.closeView(closing, binding) ? 204 : 404).end();
     }
