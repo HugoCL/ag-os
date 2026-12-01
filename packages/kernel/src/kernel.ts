@@ -50,6 +50,8 @@ export type InvocationContext = {
   readOnly?: boolean | undefined;
   /** The decision of the route. The kernel asks it when a queued invocation starts, and `dispatch` before each write. */
   access?: (() => AccessDecision) | undefined;
+  /** Runs once the invocation holds the gate and is about to start, before the App reads anything. */
+  onStart?: (() => void) | undefined;
   /** Receives the sealed set after the accepted calls settle, including when the App method fails. */
   onReadSet?: ((reads: ChangeSet) => void) | undefined;
   /** The id the kernel minted, before the guest runs. */
@@ -154,6 +156,7 @@ export type RunOptions = {
   expireWhenIdle?: boolean;
   /** Run a view: no write goes through, the owner's included. */
   readOnly?: boolean;
+  onStart?: InvocationContext["onStart"];
   onReadSet?: InvocationContext["onReadSet"];
   /** Who caused the invocation. The Shell and the gateway omit it. A flow step sets it. */
   actor?: InvocationActor;
@@ -239,7 +242,7 @@ export class Kernel {
 
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
-    const { process, workspaceId, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
+    const { process, workspaceId, runtime, bundle, bindings, limits, changes } = this.#store.startProcess(scope, appId);
     for (const key of Object.keys(limits) as (keyof ProcessLimits)[]) {
       limits[key] = Math.min(limits[key], this.#limits[key] ?? limits[key]);
     }
@@ -348,6 +351,8 @@ export class Kernel {
       initDone: false,
       invocations,
     });
+    // Only a process that runs changes what a live view shows. A start that failed would refresh the view into another.
+    this.#store.live.written(changes);
     void started.exited.then((reason) => {
       if (this.#running.get(process.id)?.handle !== started) return;
       this.#running.delete(process.id);
@@ -430,6 +435,7 @@ export class Kernel {
       if (decision?.status === "allowed" && actor.kind === "person") actor = { ...actor, level: decision.level };
       readOnly ||= isReadOnly(actor);
       let result: JsonValue;
+      context.onStart?.();
       try {
         if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
         // Init can return after the process has exited, or after close began. The method is not admitted yet, so
@@ -591,6 +597,7 @@ export class Kernel {
         actor: options.actor,
         readOnly: options.readOnly === true,
         access: options.access,
+        onStart: options.onStart,
         onReadSet: options.onReadSet,
         onInvocation: options.onInvocation,
         onCall: options.onCall,

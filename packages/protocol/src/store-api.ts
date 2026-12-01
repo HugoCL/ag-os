@@ -61,6 +61,8 @@ export type AuditKind =
   | "blueprint_share.revoke"
   | "blueprint_share.refused"
   | "blueprint_share.install"
+  | "live_view.start"
+  | "live_view.end"
   | "flow.create"
   | "flow.update"
   | "flow.enable"
