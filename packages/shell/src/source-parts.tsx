@@ -156,7 +156,7 @@ export function SourceCitations({
     <>
       <Sources
         sources={references}
-        failures={[...new Set(failures)]}
+        failures={failures}
         onOpen={(reference) => void open(reference)}
         disabled={pending}
       />

@@ -188,7 +188,7 @@ export type SourceItem = { id: string; label: string };
 export type SourcesProps = DisclosureProps & {
   /** Approved sources, shown by label. */
   sources: SourceItem[];
-  /** Sources that could not be read, as sentences. */
+  /** Sources that could not be read, as sentences, one per source. The label counts them all; a sentence shows once. */
   failures?: string[];
   /** Makes each label a button that opens the source, in a dialog the caller owns. */
   onOpen?: ((source: SourceItem) => void) | undefined;
@@ -244,7 +244,7 @@ export function Sources({
           ))}
         </ol>
       ) : null}
-      {failures.map((failure) => (
+      {[...new Set(failures)].map((failure) => (
         <p key={failure} className="ag-error">
           <Icon name="circle-alert" size={14} />
           {failure}

@@ -196,3 +196,10 @@ test("sources show approved labels as buttons to open, and a failed source as a 
   );
   assert.equal(html(createElement(Sources, { sources: [], failures: [] })), "");
 });
+
+test("two sources that failed alike count as two, and their sentence shows once", () => {
+  const failures = ["Fuente no disponible.", "Fuente no disponible."];
+  const markup = html(createElement(Sources, { sources: [], failures }));
+  assert.match(markup, /2 fuentes sin leer/);
+  assert.equal(markup.match(/Fuente no disponible\./g)?.length, 1, markup);
+});
