@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { AuditCheckpoint, AuditEvent, AuditKind, JsonValue, OrgId } from "@ag-os/protocol";
 import { StoreInputError, sha256 } from "@ag-os/protocol";
+import type { ChangeSet } from "./change-sets.ts";
 
 const fields = `org_id AS orgId, sequence, at, kind, subject_id AS subjectId, actor_id AS actorId,
   detail, previous_hash AS previousHash, hash`;
@@ -47,6 +48,29 @@ export class Audit {
       .prepare("SELECT sequence, hash FROM audit_event WHERE org_id = ? ORDER BY sequence DESC LIMIT 1")
       .get(org) as AuditCheckpoint | undefined;
     return tail ? { ...tail } : null;
+  }
+
+  prunedThrough(org: OrgId): number {
+    return this.#anchor(org)?.sequence ?? 0;
+  }
+
+  head(org: OrgId): number {
+    return this.checkpoint(org)?.sequence ?? this.prunedThrough(org);
+  }
+
+  *dataWrites(org: OrgId, after: number, through: number): Iterable<ChangeSet> {
+    const rows = this.#db
+      .prepare(
+        `SELECT detail -> '$.writeSet' AS writeSet FROM audit_event
+       WHERE org_id = ? AND sequence > ? AND sequence <= ?
+         AND kind = 'capability.call' AND detail -> '$.writeSet' IS NOT NULL
+         AND detail ->> '$.lifecycle' IS NOT 1
+         AND detail ->> '$.actor.kind' IS 'person'`,
+      )
+      .iterate(org, after, through);
+    for (const { writeSet } of rows) {
+      yield JSON.parse(writeSet as string) as ChangeSet;
+    }
   }
 
   append(

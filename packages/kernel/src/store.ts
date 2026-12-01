@@ -328,7 +328,7 @@ export class Store {
         WHERE r.org_id = ? AND r.id IN (
           SELECT resource_id FROM capability_grant WHERE org_id = ? AND app_id = ? AND revoked_at IS NULL)`,
       );
-      this.flows = new Flows(this.#db, (...args) => this.#appendAudit(...args), options.clock);
+      this.flows = new Flows(this.#db, this.#audit, this.#changeHashes, options.clock);
     } catch (error) {
       this.#db.close();
       throw error;

@@ -15,6 +15,8 @@ export type ChangeSet = {
   readonly entries: readonly Readonly<ChangeEntry>[];
 };
 
+export type ChangeScope = Pick<ChangeSet, "orgId" | "entries"> & { appId?: AppId };
+
 export function canonicalTable(name: string): string {
   const lower = name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   switch (lower) {
@@ -53,7 +55,7 @@ function kvResource(entry: ChangeEntry): string | undefined {
   return "resourceId" in entry ? entry.resourceId : undefined;
 }
 
-export function meets(write: ChangeSet, read: ChangeSet): boolean {
+export function meets(write: ChangeSet, read: ChangeScope): boolean {
   if (write.orgId !== read.orgId) return false;
   if (
     write.appId === read.appId &&

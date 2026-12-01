@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Identity, JsonValue, OrgId, UserId } from "@ag-os/protocol";
 import { Audit } from "./audit.ts";
 import { enabled, granted, key, type PolicySnapshot } from "./chat-sources.ts";
+import type { FlowLink } from "./flow-spec.ts";
 import { resourceType } from "./resources.ts";
 
 export type Subject = { kind: "chat" | "app" | "resource"; id: string };
@@ -217,6 +218,15 @@ export function requirementGraph(db: DatabaseSync, orgId: string): RequirementGr
     // Y's effective requirements include X's, so the walk from the downstream App reaches the upstream App.
     append(edges, node("app", link.downstream as string), node("app", link.upstream as string));
   }
+  const resourceLinks = db
+    .prepare(
+      `SELECT upstream_resource_id AS upstream, downstream_app_id AS downstream FROM flow_resource_link
+     WHERE org_id = ? ORDER BY recorded_at, rowid`,
+    )
+    .all(orgId);
+  for (const link of resourceLinks) {
+    append(edges, node("app", link.downstream as string), node("resource", link.upstream as string));
+  }
 
   const memo = new Map<string, readonly Requirement[]>();
   const reachable = (start: string): readonly Requirement[] => {
@@ -256,7 +266,7 @@ export const resourceRequirements = (db: DatabaseSync, orgId: string, resourceId
 export type GrowthEvent =
   | { kind: "grant"; appId: string; resourceId: string; type: string; methods: readonly string[] }
   | { kind: "seed"; resourceId: string }
-  | { kind: "flow-link"; links: readonly { upstreamAppId: string; downstreamAppId: string }[] };
+  | { kind: "flow-link"; links: readonly FlowLink[] };
 
 type GrantRow = { appId: string; resourceId: string; type: string; methods: string };
 
@@ -292,16 +302,23 @@ const downstreamOf = (db: DatabaseSync, orgId: string, appId: string) =>
 /** The Apps whose effective requirements can grow from this event. It does not compute the requirements. */
 function affectedApps(db: DatabaseSync, orgId: string, event: GrowthEvent): string[] {
   const grants = grantRows(db, orgId);
+  const watched = db.prepare(
+    "SELECT downstream_app_id AS id FROM flow_resource_link WHERE org_id = ? AND upstream_resource_id = ?",
+  );
+  const downstreamOfResource = (resourceId: string) => [
+    ...readersOf(grants, resourceId),
+    ...watched.all(orgId, resourceId).map((row) => row.id as string),
+  ];
   const start: string[] = [];
   switch (event.kind) {
     case "grant": {
       const { read, write } = access(event.type, event.methods);
       if (read) start.push(event.appId);
-      if (write && !resourceType(event.type)?.perApp) start.push(...readersOf(grants, event.resourceId));
+      if (write && !resourceType(event.type)?.perApp) start.push(...downstreamOfResource(event.resourceId));
       break;
     }
     case "seed":
-      start.push(...readersOf(grants, event.resourceId));
+      start.push(...downstreamOfResource(event.resourceId));
       break;
     case "flow-link":
       for (const link of event.links) start.push(link.downstreamAppId);
@@ -316,7 +333,7 @@ function affectedApps(db: DatabaseSync, orgId: string, event: GrowthEvent): stri
   for (const appId of queue) {
     if (seen.has(appId)) continue;
     seen.add(appId);
-    for (const resourceId of sharedWritesOf(grants, appId)) queue.push(...readersOf(grants, resourceId));
+    for (const resourceId of sharedWritesOf(grants, appId)) queue.push(...downstreamOfResource(resourceId));
     queue.push(...downstreamOf(db, orgId, appId));
   }
   return [...seen];

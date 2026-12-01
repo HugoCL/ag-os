@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StoreInputError } from "@ag-os/protocol";
-import { parseFlowSpec, resolveArguments } from "./flow-spec.ts";
+import { dueSchedule, type FlowNode, invokable, isTrigger, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
 
 const apps = new Set(["app-a", "app-b", "app-c"]);
 
@@ -49,7 +49,20 @@ test("the parser refuses hostile flow specs", () => {
     ["a wrong version", spec({ version: 2 })],
     ["a code node", spec({ nodes: [...(spec().nodes as object[]), { id: "code", kind: "code" }] })],
     ["an HTTP node", spec({ nodes: [{ id: "start", kind: "http" }] })],
-    ["a schedule trigger", spec({ nodes: [{ id: "start", kind: "trigger.schedule", cron: "* * * * *" }] })],
+    [
+      "a manual trigger and a schedule trigger",
+      spec({
+        nodes: [
+          { id: "start", kind: "trigger.manual" },
+          { id: "clock", kind: "trigger.schedule", cron: "* * * * *" },
+          { id: "read", kind: "app.invoke", appId: "app-a", method: "list", arguments: [] },
+        ],
+        edges: [
+          { from: "start", to: "read" },
+          { from: "clock", to: "read" },
+        ],
+      }),
+    ],
     [
       "two triggers",
       spec({
@@ -193,4 +206,60 @@ test("control: the same pointer to a graph predecessor is accepted", () => {
   const parsed = parseFlowSpec(spec(), apps);
   const add = parsed.nodes.find((node) => node.id === "add");
   assert.equal(add?.kind, "app.invoke");
+});
+
+test("schedule triggers accept bounded five-field UTC cron and reject hostile input", () => {
+  const withCron = (cron: unknown) => {
+    const flow = spec();
+    return { ...flow, nodes: [{ id: "start", kind: "trigger.schedule", cron }, ...flow.nodes.slice(1)] };
+  };
+  for (const cron of ["* * * * *", "0 8 * * 1-5", "0,15,30,45 */2 1 * 7", "0 0 29 2 *"]) {
+    assert.deepEqual(parseFlowSpec(withCron(cron), apps).nodes[0], { id: "start", kind: "trigger.schedule", cron });
+  }
+  for (const cron of [
+    null,
+    "@hourly",
+    "* * * * * *",
+    "*/0 * * * *",
+    "*/9999999999999 * * * *",
+    "60 * * * *",
+    "* * 0 * *",
+    "* * * 13 *",
+    "* * * * 8",
+    "8-2 * * * *",
+    "* * * * MON",
+    "* * * * *\n0",
+    "* * * * *\0",
+    "*".repeat(100_000),
+  ]) {
+    assert.throws(() => parseFlowSpec(withCron(cron), apps), StoreInputError);
+  }
+});
+
+test("cron computes leap dates and combines restricted month days and weekdays in UTC", () => {
+  assert.deepEqual(dueSchedule("0 8 29 2 *", Date.UTC(2024, 1, 29, 8), Date.UTC(2032, 1, 29, 8)), {
+    count: 2,
+    latest: Date.UTC(2032, 1, 29, 8),
+  });
+  assert.deepEqual(dueSchedule("0 9 2 1 7", Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 4, 9)), {
+    count: 2,
+    latest: Date.UTC(2026, 0, 4, 9),
+  });
+  assert.deepEqual(dueSchedule("*/15 0 * * *", Date.UTC(2026, 0, 1, 23, 59), Date.UTC(2026, 0, 2, 0, 30)), {
+    count: 3,
+    latest: Date.UTC(2026, 0, 2, 0, 30),
+  });
+});
+
+test("only trigger kinds are flow roots", () => {
+  assert.equal(isTrigger({ id: "a", kind: "trigger.manual" }), true);
+  assert.equal(isTrigger({ id: "a", kind: "trigger.schedule", cron: "* * * * *" }), true);
+  assert.equal(isTrigger({ id: "a", kind: "app.invoke", appId: "app-a", method: "list", arguments: [] }), false);
+});
+
+test("the scheduler invokes only an app.invoke node and refuses any other kind", () => {
+  const call: FlowNode = { id: "a", kind: "app.invoke", appId: "app-a", method: "list", arguments: [] };
+  assert.equal(invokable(call), call);
+  assert.throws(() => invokable({ id: "start", kind: "trigger.manual" }), /no se puede invocar/);
+  assert.throws(() => invokable({ id: "gate", kind: "branch" } as never), /no se puede invocar/);
 });

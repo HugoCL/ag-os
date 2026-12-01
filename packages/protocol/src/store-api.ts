@@ -70,6 +70,8 @@ export type AuditKind =
   | "flow.run"
   | "flow.step"
   | "flow.retry"
+  | "flow.schedule.skipped"
+  | "flow.trigger.gap"
   | "flow.drop";
 export type AuditEvent = {
   orgId: OrgId;

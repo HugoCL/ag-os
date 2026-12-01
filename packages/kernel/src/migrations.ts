@@ -639,6 +639,36 @@ export const migrations = [
       FOREIGN KEY (org_id, flow_id) REFERENCES flow(org_id, id)
     ) STRICT;
   `,
+  `
+    CREATE TABLE flow_trigger (
+      org_id TEXT NOT NULL,
+      flow_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('trigger.schedule', 'trigger.change')),
+      cursor INTEGER NOT NULL,
+      PRIMARY KEY (org_id, flow_id, version),
+      FOREIGN KEY (org_id, flow_id, version) REFERENCES flow_version(org_id, flow_id, version)
+    ) STRICT;
+    ALTER TABLE flow ADD COLUMN last_scheduled_run_at INTEGER;
+    ALTER TABLE flow_run ADD COLUMN scheduled_at INTEGER;
+    ALTER TABLE flow_run ADD COLUMN change_pending INTEGER NOT NULL DEFAULT 0 CHECK (change_pending IN (0, 1));
+    CREATE UNIQUE INDEX flow_run_schedule ON flow_run (org_id, flow_id, version, scheduled_at)
+      WHERE scheduled_at IS NOT NULL;
+    CREATE UNIQUE INDEX flow_run_change_pending ON flow_run (org_id, flow_id)
+      WHERE change_pending = 1 AND state IN ('active', 'paused');
+    CREATE TABLE flow_resource_link (
+      org_id TEXT NOT NULL,
+      upstream_resource_id TEXT NOT NULL,
+      downstream_app_id TEXT NOT NULL,
+      flow_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, upstream_resource_id, downstream_app_id, flow_id),
+      FOREIGN KEY (org_id, upstream_resource_id) REFERENCES resource(org_id, id),
+      FOREIGN KEY (org_id, downstream_app_id) REFERENCES app(org_id, id),
+      FOREIGN KEY (org_id, flow_id, version) REFERENCES flow_version(org_id, flow_id, version)
+    ) STRICT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

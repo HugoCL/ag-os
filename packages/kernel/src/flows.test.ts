@@ -9,6 +9,7 @@ import { DatabaseSync, StatementSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { ExitReason, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/protocol";
 import { DriverInterrupted, GuestError, GuestMethodNotFound, InvokeTimeout, StoreInputError } from "@ag-os/protocol";
+import { Audit } from "./audit.ts";
 import { effectiveRequirements, mcpSource, recordRequirements } from "./data-requirements.ts";
 import {
   BUSY_BACKOFF_MS,
@@ -78,9 +79,15 @@ function fixture(t: TestContext, now = () => Date.now(), options?: { timers?: bo
     ...(options?.timers ? {} : { clock: now }),
   });
   const db = new DatabaseSync(path);
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    await store.close();
+  };
   t.after(async () => {
     db.close();
-    await store.close();
+    await stop();
   });
   const org = store.createOrg();
   const workspace = store.createWorkspace(org, "Taller");
@@ -110,7 +117,7 @@ function fixture(t: TestContext, now = () => Date.now(), options?: { timers?: bo
   );
   const member = store.identity.authenticate(org, "https://issuer.example", "session", token);
   assert.ok(member);
-  return { store, db, org, workspace, otherWorkspace, app, calls, member, path };
+  return { store, db, org, workspace, otherWorkspace, app, calls, member, path, stop };
 }
 
 test("the owner runs a flow by hand and reads each step, and a non-owner cannot", async (t) => {
@@ -2693,4 +2700,685 @@ test("a paused run starts after a candidate read fails once a failure write free
   assert.equal(failingInvokes, 0);
   assert.equal(readFailures, 1, "the retrying scan reads successfully");
   assert.deepEqual(unhandled, []);
+});
+
+type TestTrigger =
+  | { kind: "trigger.schedule"; cron: string }
+  | { kind: "trigger.change"; watch: { kind: "kv"; resourceId: string; keys: string[] } }
+  | { kind: "trigger.change"; watch: { kind: "sqlite"; appId: string; tables: string[] } };
+
+const triggered = (trigger: TestTrigger, appId?: string) => ({
+  version: 1,
+  nodes: [
+    { id: "start", ...trigger },
+    ...(appId
+      ? [{ id: "target", kind: "app.invoke", appId, method: "receive", arguments: [{ source: "input", pointer: "" }] }]
+      : []),
+  ],
+  edges: appId ? [{ from: "start", to: "target" }] : [],
+});
+
+test("a schedule uses distinct UTC minutes across restart and skips older missed times", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const { store, org, workspace, app, path, db, stop } = fixture(t, () => now);
+  const target = app("Destino");
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Cada minuto",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }, target.id),
+  );
+  await store.flows.enable(org, flow.id);
+  now += 59_999;
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 0);
+  now += 1;
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 1);
+
+  await stop();
+  const restarted = new Store(path, { freeDiskFraction: () => 1, clock: () => now });
+  t.after(() => restarted.close());
+  restarted.flows.bind(async () => done(null, "scheduled"));
+  restarted.flows.recover();
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.runs(org, flow.id).length, 1);
+  now += 3 * 60_000;
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.runs(org, flow.id).length, 2);
+  assert.deepEqual(
+    db
+      .prepare("SELECT scheduled_at FROM flow_run ORDER BY scheduled_at")
+      .all()
+      .map((row) => row.scheduled_at),
+    [now - 3 * 60_000, now],
+  );
+  assert.throws(() => db.prepare("UPDATE flow_run SET scheduled_at = ?").run(now), /UNIQUE/);
+  assert.equal(restarted.listAudit(org, { kind: "flow.schedule.skipped" }).length, 1);
+  restarted.flows.disable(org, flow.id);
+  now += 3 * 60_000;
+  await restarted.flows.pump();
+  await restarted.flows.enable(org, flow.id);
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.runs(org, flow.id).length, 2);
+  now += 60_000;
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.runs(org, flow.id).length, 3);
+});
+
+test("a kv trigger coalesces owner writes, ignores other keys and flow and lifecycle writes, and passes only the count", async (t) => {
+  const { store, org, workspace, otherWorkspace, app, calls, member, db } = fixture(t);
+  const source = app("Fuente");
+  const target = app("Destino");
+  const resource = store.createResource(org, workspace.id, "kv");
+  const foreign = store.createResource(org, otherWorkspace.id, "kv");
+  store.createGrant(org, source.id, resource.id, "WATCHED", ["put"]);
+  let processId = store.startProcess(org, source.id).process.id;
+  assert.throws(
+    () =>
+      store.flows.create(
+        org,
+        workspace.id,
+        "Ajeno",
+        triggered(
+          { kind: "trigger.change", watch: { kind: "kv", resourceId: foreign.id, keys: ["secret item"] } },
+          target.id,
+        ),
+      ),
+    StoreInputError,
+  );
+  const changeSpec = triggered(
+    { kind: "trigger.change", watch: { kind: "kv", resourceId: resource.id, keys: ["secret item"] } },
+    target.id,
+  );
+  const flow = store.flows.create(org, workspace.id, "Cambio", changeSpec);
+  assert.throws(() => store.flows.create(member, workspace.id, "Cambio", changeSpec), StoreInputError);
+  const put = async (key: string, actor?: Parameters<Store["dispatch"]>[5]) =>
+    assert.equal((await store.dispatch(org, processId, "WATCHED", "put", [key, true], actor)).status, "done");
+  await put("secret item");
+  await store.flows.enable(org, flow.id);
+  assert.equal(triggerCursor(db, flow.id), store.auditCheckpoint(org)?.sequence);
+  await assert.rejects(store.flows.run(org, flow.id, { count: 100 }), /disparador manual/);
+  await put("other");
+  await put("secret item", { kind: "flow", flowId: "other", version: 1, runId: "r", stepId: "s" });
+  await put("secret item", { kind: "lifecycle" });
+  store.createGrant(org, source.id, resource.id, "ANOTHER", ["get"]);
+  store.endProcess(org, processId, "stopped");
+  processId = store.startProcess(org, source.id).process.id;
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 0);
+  await put("secret item");
+  await put("secret item");
+  await store.flows.pump();
+  const [run] = store.flows.runs(org, flow.id);
+  assert.ok(run);
+  assert.deepEqual(
+    calls.map((call) => call.args),
+    [[{ count: 2 }]],
+  );
+  assert.deepEqual(store.flows.show(org, run.id).input, { count: 2 });
+  assert.equal(JSON.stringify(store.listAudit(org)).includes("secret item"), false);
+  store.flows.disable(org, flow.id);
+  await put("secret item");
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 1);
+  await store.flows.enable(org, flow.id);
+  assert.equal(triggerCursor(db, flow.id), store.auditCheckpoint(org)?.sequence);
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 1);
+});
+
+function watchKey(f: ReturnType<typeof fixture>, appId: string, approval: "auto" | "manual" = "auto") {
+  const { store, org, workspace } = f;
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, appId, resource.id, "WATCH", ["put"], approval);
+  const processId = store.startProcess(org, appId).process.id;
+  const trigger: TestTrigger = { kind: "trigger.change", watch: { kind: "kv", resourceId: resource.id, keys: ["k"] } };
+  return { trigger, resource, processId, put: () => store.dispatch(org, processId, "WATCH", "put", ["k", true]) };
+}
+
+function triggerCursor(db: DatabaseSync, flowId: string) {
+  return db.prepare("SELECT cursor FROM flow_trigger WHERE flow_id = ?").get(flowId)?.cursor;
+}
+
+test("flow_busy preserves a change cursor and permanently skips the due schedule", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const f = fixture(t, () => now);
+  const { store, org, workspace, db, app } = f;
+  const watched = watchKey(f, app("Fuente").id);
+  const change = store.flows.create(org, workspace.id, "Cambios", triggered(watched.trigger));
+  const schedule = store.flows.create(
+    org,
+    workspace.id,
+    "Hora",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }),
+  );
+  await store.flows.enable(org, change.id);
+  await store.flows.enable(org, schedule.id);
+  const cursor = triggerCursor(db, change.id);
+  assert.equal((await watched.put()).status, "done");
+  const insert = db.prepare(
+    `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+  );
+  for (let index = 0; index < MAX_IN_FLIGHT; index++) {
+    insert.run(org, `occupant-${index}`, schedule.id, schedule.version, workspace.id, now, now);
+  }
+  now += 60_000;
+  await store.flows.pump();
+  assert.equal(triggerCursor(db, change.id), cursor);
+  assert.equal(store.flows.runs(org, change.id).length, 0);
+  const [skip] = store.listAudit(org, { kind: "flow.schedule.skipped" });
+  assert.deepEqual(skip?.detail, {
+    version: 1,
+    reason: "flow_busy",
+    count: 1,
+    scheduledAt: new Date(now).toISOString(),
+  });
+
+  db.prepare("DELETE FROM flow_run WHERE id LIKE 'occupant-%'").run();
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, change.id).length, 1);
+  assert.equal(store.flows.runs(org, schedule.id).length, 0);
+  now += 60_000;
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, schedule.id).length, 1);
+});
+
+test("a queued change run holds its cursor and a failed cursor save rolls back the enqueue", async (t) => {
+  const f = fixture(t);
+  const { store, org, workspace, db, app } = f;
+  const watched = watchKey(f, app("Fuente").id);
+  const flow = store.flows.create(org, workspace.id, "Cambios", triggered(watched.trigger));
+  await store.flows.enable(org, flow.id);
+  const first = triggerCursor(db, flow.id);
+  assert.equal((await watched.put()).status, "done");
+  db.exec(`CREATE TRIGGER reject_cursor BEFORE UPDATE ON flow_trigger
+    BEGIN SELECT RAISE(ABORT, 'cursor save refused'); END`);
+  await assert.rejects(store.flows.pump(), /cursor save refused/);
+  assert.equal(triggerCursor(db, flow.id), first);
+  assert.equal(store.flows.runs(org, flow.id).length, 0);
+  db.exec("DROP TRIGGER reject_cursor");
+
+  let refuse = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuse && sql.includes("earlier.state NOT IN ('done', 'skipped')")) throw new Error("candidate read refused");
+    return prepare.call(this, sql);
+  });
+  await assert.rejects(store.flows.pump(), /candidate read refused/);
+  const queuedAt = triggerCursor(db, flow.id);
+  assert.notEqual(queuedAt, first);
+  assert.equal((await watched.put()).status, "done");
+  assert.equal((await watched.put()).status, "done");
+  await assert.rejects(store.flows.pump(), /candidate read refused/);
+  assert.equal(triggerCursor(db, flow.id), queuedAt);
+  const [queued] = store.flows.runs(org, flow.id);
+  assert.ok(queued);
+  assert.equal(store.flows.runs(org, flow.id).length, 1);
+  assert.deepEqual(store.flows.show(org, queued.id).input, { count: 1 });
+  assert.throws(
+    () =>
+      db
+        .prepare(
+          `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at, change_pending)
+     VALUES (?, ?, ?, ?, ?, 'active', 'null', 0, 0, 1)`,
+        )
+        .run(org, randomUUID(), flow.id, flow.version, workspace.id),
+    /UNIQUE/,
+  );
+  refuse = false;
+  await store.flows.pump();
+  await store.flows.pump();
+  const runs = store.flows.runs(org, flow.id);
+  assert.equal(runs.length, 2);
+  const next = runs.find((run) => run.id !== queued.id);
+  assert.ok(next);
+  assert.deepEqual(store.flows.show(org, next.id).input, { count: 2 });
+});
+
+test("a restart resumes a change cursor and reports a gap before consuming the retained write", async (t) => {
+  const f = fixture(t);
+  const { store, org, workspace, db, app, path, stop } = f;
+  const watched = watchKey(f, app("Fuente").id);
+  const flow = store.flows.create(org, workspace.id, "Cambios", triggered(watched.trigger));
+  await store.flows.enable(org, flow.id);
+  assert.equal((await watched.put()).status, "done");
+  const removed = store.pruneAudit(org, Date.now() + 366 * 86_400_000);
+  assert.ok(removed.removed > 0);
+  assert.equal((await watched.put()).status, "done");
+  const before = triggerCursor(db, flow.id);
+  const head = store.auditCheckpoint(org)?.sequence;
+  await stop();
+  const restarted = new Store(path, { freeDiskFraction: () => 1, clock: Date.now });
+  t.after(() => restarted.close());
+  await restarted.recoverActions();
+  restarted.flows.recover();
+  await restarted.flows.pump();
+  const [run] = restarted.flows.runs(org, flow.id);
+  assert.ok(run);
+  assert.deepEqual(restarted.flows.show(org, run.id).input, { count: 1 });
+  assert.equal(triggerCursor(db, flow.id), head);
+  const [gap] = restarted.listAudit(org, { kind: "flow.trigger.gap" });
+  assert.equal(gap?.subjectId, flow.id);
+  assert.ok(gap?.detail && typeof gap.detail === "object" && "after" in gap.detail);
+  assert.equal(gap.detail.after, before);
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.runs(org, flow.id).length, 1);
+  assert.equal(restarted.listAudit(org, { kind: "flow.trigger.gap" }).length, 1);
+  assert.ok(restarted.verifyAudit(org).verified > 0);
+});
+
+test("orphan reconciliation preserves the actor and only a person orphan starts a flow on two restarts", async (t) => {
+  const { store, org, workspace, db, app, path, stop } = fixture(t);
+  const source = app("Fuente");
+  const target = app("Destino");
+  const processId = store.startProcess(org, source.id).process.id;
+  const resource = store.createResource(org, workspace.id, "sqlite");
+  store.createGrant(org, source.id, resource.id, "DB", ["exec"]);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Tabla",
+    triggered(
+      {
+        kind: "trigger.change",
+        watch: { kind: "sqlite", appId: source.id, tables: ["NoTeS"] },
+      },
+      target.id,
+    ),
+  );
+  await store.flows.enable(org, flow.id);
+  const audit = new Audit(db);
+  audit.append(
+    org,
+    "capability.effect.start",
+    processId,
+    {
+      callId: "owner-call",
+      binding: "DB",
+      method: "exec",
+      actor: { kind: "person", userId: "local-owner", level: "owner" },
+    },
+    "local-owner",
+  );
+  audit.append(
+    org,
+    "capability.effect.start",
+    processId,
+    { callId: "init-call", binding: "DB", method: "exec", actor: { kind: "lifecycle" } },
+    "kernel",
+  );
+  await stop();
+  for (let restart = 0; restart < 2; restart++) {
+    const running = new Store(path, { freeDiskFraction: () => 1, clock: Date.now });
+    try {
+      running.flows.bind(async () => done(null, "recovered"));
+      await running.recoverActions();
+      running.flows.recover();
+      await running.flows.pump();
+      const [run, extra] = running.flows.runs(org, flow.id);
+      assert.ok(run);
+      assert.equal(extra, undefined);
+      assert.deepEqual(running.flows.show(org, run.id).input, { count: 1 });
+      const events = running.listAudit(org, { kind: "capability.call" });
+      assert.equal(events.length, 2);
+      assert.deepEqual(
+        events.map((event) => [event.actorId, event.detail]),
+        [
+          [
+            "local-owner",
+            {
+              binding: "DB",
+              method: "exec",
+              status: "unknown",
+              callId: "owner-call",
+              writeSet: { orgId: org, appId: source.id, entries: [{ kind: "app" }] },
+              code: "sql_worker",
+              actor: { kind: "person", userId: "local-owner", level: "owner" },
+            },
+          ],
+          [
+            "kernel",
+            {
+              binding: "DB",
+              method: "exec",
+              status: "unknown",
+              callId: "init-call",
+              writeSet: { orgId: org, appId: source.id, entries: [{ kind: "app" }] },
+              lifecycle: true,
+              code: "sql_worker",
+              actor: { kind: "lifecycle" },
+            },
+          ],
+        ],
+      );
+    } finally {
+      await running.close();
+    }
+  }
+});
+
+test("SQLite trigger tables use authorizer canonicalization and watch links carry App requirements", async (t) => {
+  const { store, org, workspace, db, app, calls } = fixture(t);
+  const source = app("Fuente");
+  const target = app("Destino");
+  const resource = store.createResource(org, workspace.id, "sqlite");
+  store.createGrant(org, source.id, resource.id, "DB", ["exec"]);
+  const processId = store.startProcess(org, source.id).process.id;
+  const sql = async (statement: string) => {
+    assert.equal((await store.dispatch(org, processId, "DB", "exec", [statement])).status, "done");
+  };
+  await sql("CREATE TABLE Notes (n)");
+  await sql("CREATE TABLE Other (n)");
+  const requirement = mcpSource({ sourceId: "note", sourceKey: "key", credentialRef: "AGOS_NOTES", label: "Notas" });
+  recordRequirements(db, org, { kind: "app", id: source.id }, [requirement]);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Tabla",
+    triggered(
+      {
+        kind: "trigger.change",
+        watch: { kind: "sqlite", appId: source.id, tables: ["nOtEs"] },
+      },
+      target.id,
+    ),
+  );
+  const saved = db.prepare("SELECT spec FROM flow_version WHERE flow_id = ?").get(flow.id)?.spec;
+  assert.ok(typeof saved === "string" && saved.includes('"tables":["notes"]'));
+  assert.deepEqual(effectiveRequirements(db, org, target.id), []);
+  await store.flows.enable(org, flow.id);
+  assert.deepEqual(effectiveRequirements(db, org, target.id), [requirement]);
+  await sql("INSERT INTO Other VALUES (1)");
+  await store.flows.pump();
+  assert.equal(calls.length, 0);
+  await sql("INSERT INTO NOTES VALUES (1)");
+  await store.flows.pump();
+  assert.deepEqual(
+    calls.map((call) => call.args),
+    [[{ count: 1 }]],
+  );
+});
+
+test("an applied kv action starts the watch and a later write grant grows downstream requirements", async (t) => {
+  const f = fixture(t);
+  const { store, org, workspace, db, app, calls } = f;
+  const source = app("Fuente");
+  const target = app("Destino");
+  const watched = watchKey(f, source.id, "manual");
+  const flow = store.flows.create(org, workspace.id, "Cambios", triggered(watched.trigger, target.id));
+  await store.flows.enable(org, flow.id);
+  const request = await watched.put();
+  assert.equal(request.status, "pending");
+  await store.flows.pump();
+  assert.equal(calls.length, 0);
+  assert.equal((await store.decideAction(org, request.actionId, "approve")).state, "applied");
+  await store.flows.pump();
+  assert.deepEqual(
+    calls.map((call) => call.args),
+    [[{ count: 1 }]],
+  );
+  const requirement = mcpSource({ sourceId: "note", sourceKey: "key", credentialRef: "AGOS_NOTES", label: "Notas" });
+  const futureWriter = app("Escritora");
+  recordRequirements(db, org, { kind: "app", id: futureWriter.id }, [requirement]);
+  assert.deepEqual(effectiveRequirements(db, org, target.id), []);
+  store.createGrant(org, futureWriter.id, watched.resource.id, "SHARED", ["put"]);
+  assert.deepEqual(effectiveRequirements(db, org, target.id), [requirement]);
+  assert.equal(db.prepare("SELECT requirement_version FROM app WHERE id = ?").get(target.id)?.requirement_version, 1);
+  store.flows.disable(org, flow.id);
+  assert.deepEqual(effectiveRequirements(db, org, target.id), [requirement]);
+});
+
+test("a trigger audit read failure retries with backoff, preserves its cursor and cancels on close", async (t) => {
+  const f = fixture(t, Date.now, { timers: true });
+  const { store, org, workspace, db, app, calls, stop } = f;
+  const source = app("Fuente");
+  const watched = watchKey(f, source.id);
+  const flow = store.flows.create(org, workspace.id, "Cambios", triggered(watched.trigger, source.id));
+  await store.flows.enable(org, flow.id);
+  assert.equal((await watched.put()).status, "done");
+  const cursor = triggerCursor(db, flow.id);
+  const prepare = DatabaseSync.prototype.prepare;
+  let reads = 0;
+  let refuse = true;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (sql.includes("AS writeSet FROM audit_event")) {
+      reads++;
+      if (refuse) throw new Error("audit read refused");
+    }
+    return prepare.call(this, sql);
+  });
+  const unhandled: unknown[] = [];
+  const capture = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", capture);
+  t.after(() => process.off("unhandledRejection", capture));
+  const logs = t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  store.flows.pumpInBackground();
+  await flush();
+  assert.equal(reads, 1);
+  assert.equal(triggerCursor(db, flow.id), cursor);
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  await flush();
+  assert.equal(reads, 2);
+  assert.equal(triggerCursor(db, flow.id), cursor);
+  t.mock.timers.tick(SAVE_BACKOFF_MS[1] - 1);
+  await flush();
+  assert.equal(reads, 2);
+  refuse = false;
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(reads, 3);
+  assert.equal(logs.mock.calls.length, 2);
+  assert.deepEqual(
+    calls.map((call) => call.args),
+    [[{ count: 1 }]],
+  );
+  assert.equal((await watched.put()).status, "done");
+  await stop();
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(reads, 3);
+  assert.deepEqual(unhandled, []);
+});
+
+test("a watched write committed immediately before SIGKILL starts one run after restart", {
+  timeout: 10_000,
+}, async (t) => {
+  const f = fixture(t);
+  const { store, org, workspace, path, stop, app } = f;
+  const watched = watchKey(f, app("Fuente").id);
+  const flow = store.flows.create(org, workspace.id, "Cambios", triggered(watched.trigger));
+  await store.flows.enable(org, flow.id);
+  await stop();
+  const source = `
+    import { Store } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
+    import assert from "node:assert/strict";
+    const [path, org, processId] = process.argv.slice(1);
+    const store = new Store(path, { freeDiskFraction: () => 1 });
+    assert.equal((await store.dispatch(org, processId, "WATCH", "put", ["k", true])).status, "done");
+    process.send("committed");
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source, path, org, watched.processId], {
+    stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const exit = once(child, "exit");
+  t.after(() => child.kill("SIGKILL"));
+  await Promise.race([
+    once(child, "message"),
+    exit.then(([code, signal]) => {
+      throw new Error(`Exited before commit: ${code ?? signal}.`);
+    }),
+  ]);
+  child.kill("SIGKILL");
+  assert.deepEqual(await exit, [null, "SIGKILL"]);
+  const restarted = new Store(path, { freeDiskFraction: () => 1, clock: Date.now });
+  t.after(() => restarted.close());
+  await restarted.recoverActions();
+  restarted.flows.recover();
+  for (let tick = 0; tick < 2; tick++) {
+    await restarted.flows.pump();
+    const [run, extra] = restarted.flows.runs(org, flow.id);
+    assert.ok(run);
+    assert.equal(extra, undefined);
+    assert.deepEqual(restarted.flows.show(org, run.id).input, { count: 1 });
+  }
+});
+
+test("a late schedule catch-up leaves a full minute before the next run", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const { store, org, workspace } = fixture(t, () => now);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Minutos",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }),
+  );
+  await store.flows.enable(org, flow.id);
+  now += 2 * 60_000 + 30_000;
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 1);
+  now += 59_999;
+  await store.flows.pump();
+  assert.equal(store.flows.runs(org, flow.id).length, 1);
+  now += 1;
+  await store.flows.pump();
+  const [newer, older] = store.flows.runs(org, flow.id);
+  assert.ok(newer && older);
+  assert.equal(Date.parse(newer.createdAt) - Date.parse(older.createdAt), 60_000);
+});
+
+test("a schedule deferred only by the one-minute floor fires with its original time and loses no turn", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const { store, org, workspace, db } = fixture(t, () => now);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Minutos",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }),
+  );
+  await store.flows.enable(org, flow.id);
+  const scheduled = () =>
+    db
+      .prepare("SELECT scheduled_at FROM flow_run WHERE flow_id = ? ORDER BY scheduled_at")
+      .all(flow.id)
+      .map((row) => (row.scheduled_at as number) - start);
+  // The 00:01 turn runs 59 seconds late, so the floor holds the 00:02 turn until 00:02:59.002.
+  now = start + 60_000 + 59_002;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  now = start + 2 * 60_000 + 1;
+  await store.flows.pump();
+  now = start + 2 * 60_000 + 59_001;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  // The next scan after the floor opens crosses the 00:03 boundary. The held 00:02 turn must still run.
+  now = start + 3 * 60_000 + 2;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+  // The same scan again starts nothing, and the unique key refuses a second run of that time.
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.throws(
+    () =>
+      db
+        .prepare(
+          `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at, scheduled_at)
+           SELECT org_id, 'duplicate', flow_id, version, workspace_id, 'active', 'null', 0, 0, scheduled_at
+           FROM flow_run WHERE flow_id = ? AND scheduled_at = ?`,
+        )
+        .run(flow.id, start + 2 * 60_000),
+    /UNIQUE/,
+  );
+  // The 00:03 turn is held in turn and runs once the floor opens again.
+  now = start + 4 * 60_000 + 2;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000, 3 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+});
+
+test("a held schedule turn survives a replay whose cursor write rolls back", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const { store, org, workspace, db } = fixture(t, () => now);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Minutos",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }),
+  );
+  await store.flows.enable(org, flow.id);
+  const scheduled = () =>
+    db
+      .prepare("SELECT scheduled_at FROM flow_run WHERE flow_id = ? ORDER BY scheduled_at")
+      .all(flow.id)
+      .map((row) => (row.scheduled_at as number) - start);
+  // The 00:01 turn runs late, so the floor holds the 00:02 turn.
+  now = start + 60_000 + 59_002;
+  await store.flows.pump();
+  now = start + 2 * 60_000 + 59_001;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  // The replay of the held turn fails at its cursor write, after 00:03 is also due. The transaction rolls back.
+  let refuse = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuse && sql.startsWith("UPDATE flow_trigger SET cursor")) {
+      refuse = false;
+      throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+    }
+    return prepare.call(this, sql);
+  });
+  t.mock.method(console, "error", () => {});
+  now = start + 3 * 60_000 + 2;
+  await store.flows.pump().catch(() => {});
+  assert.equal(refuse, false, "the cursor write was refused once");
+  assert.deepEqual(scheduled(), [60_000], "the rolled-back replay started no run");
+  // The retry still fires the held 00:02 turn with its own time, and skips nothing.
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+});
+
+test("an enable that rolls back keeps the turn the floor held", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const { store, org, workspace, db } = fixture(t, () => now);
+  const spec = triggered({ kind: "trigger.schedule", cron: "* * * * *" });
+  const flow = store.flows.create(org, workspace.id, "Minutos", spec);
+  await store.flows.enable(org, flow.id);
+  const scheduled = () =>
+    db
+      .prepare("SELECT scheduled_at FROM flow_run WHERE flow_id = ? ORDER BY scheduled_at")
+      .all(flow.id)
+      .map((row) => (row.scheduled_at as number) - start);
+  // The 00:01 turn runs late, so the floor holds the 00:02 turn.
+  now = start + 60_000 + 59_002;
+  await store.flows.pump();
+  now = start + 2 * 60_000 + 59_001;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  // Enabling a second version fails at its trigger cursor and rolls back. Version 1 stays enabled.
+  store.flows.update(org, flow.id, spec);
+  let refuse = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuse && sql.startsWith("INSERT INTO flow_trigger")) {
+      refuse = false;
+      throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+    }
+    return prepare.call(this, sql);
+  });
+  await assert.rejects(store.flows.enable(org, flow.id));
+  assert.equal(refuse, false, "the enable met the refused write");
+  // The held 00:02 turn of version 1 still fires with its own time.
+  now = start + 3 * 60_000 + 2;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
 });
