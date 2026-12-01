@@ -15,7 +15,15 @@ import { parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import type { Audit } from "./audit.ts";
 import type { ChangeHashes } from "./change-sets.ts";
 import { applyGrowth } from "./data-requirements.ts";
-import { executionOrder, type FlowSpec, flowLinks, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
+import {
+  executionOrder,
+  type FlowSpec,
+  flowLinks,
+  invokable,
+  isTrigger,
+  parseFlowSpec,
+  resolveArguments,
+} from "./flow-spec.ts";
 import { FlowTriggers, type TriggerSource } from "./flow-triggers.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import type { FlowAttempt } from "./kernel.ts";
@@ -404,7 +412,7 @@ export class Flows {
         .run(selected.version, now, flow.orgId, flow.id);
       this.#audit.append(flow.orgId, "flow.enable", flow.id, { version: selected.version }, actorOf(flow.actor));
       if (flow.enabled !== 1 || flow.enabledVersion !== selected.version) {
-        const trigger = parsed.nodes.find((node) => node.kind !== "app.invoke");
+        const trigger = parsed.nodes.find(isTrigger);
         if (trigger && trigger.kind !== "trigger.manual") this.#triggers.reset(flow, selected.version, trigger, now);
       }
       return this.#resume(flow.orgId, flow.workspaceId);
@@ -977,7 +985,7 @@ export class Flows {
       this.#failRun(job, step, "El paso ya no está en el flujo.");
       return;
     }
-    if (node.kind !== "app.invoke") {
+    if (isTrigger(node)) {
       const text = JSON.stringify(JSON.parse(job.input) as JsonValue);
       if (exceedsOutputLimit(text)) {
         transition("ready", "failed");
@@ -988,6 +996,7 @@ export class Flows {
       transition("ready", "done");
       this.#save(job, step, "done", null, text);
       if (node.kind === "trigger.change") {
+        // The trigger moved its cursor when it enqueued this run, so the run no longer holds back the next one.
         this.#db
           .prepare("UPDATE flow_run SET change_pending = 0 WHERE org_id = ? AND id = ?")
           .run(job.orgId, job.runId);
@@ -995,14 +1004,15 @@ export class Flows {
       this.#advance(job);
       return;
     }
-    const args = resolveArguments(node, JSON.parse(job.input) as JsonValue, this.#outputs(job));
+    const invoke = invokable(node);
+    const args = resolveArguments(invoke, JSON.parse(job.input) as JsonValue, this.#outputs(job));
     if (!args) {
       transition("ready", "failed");
       this.#save(job, step, "failed", "No se encontró el valor de un argumento.", null);
       this.#failRunState(job);
       return;
     }
-    return { stepId: step.id, appId: node.appId as AppId, method: node.method, args };
+    return { stepId: step.id, appId: invoke.appId as AppId, method: invoke.method, args };
   }
 
   #settle(job: Job, stepId: string, attempt: FlowAttempt) {

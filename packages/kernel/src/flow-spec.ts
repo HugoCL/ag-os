@@ -30,6 +30,15 @@ export type InvokeNode = {
 };
 export type FlowNode = TriggerNode | InvokeNode;
 
+/** The roots of a flow. Only a trigger starts a run, and only a trigger is completed with the run input. */
+export const isTrigger = (node: FlowNode): node is TriggerNode => node.kind.startsWith("trigger.");
+
+/** The node the scheduler may call an App for. A kind it does not know, such as a later `branch`, is a bug here. */
+export function invokable(node: FlowNode): InvokeNode {
+  if (node.kind !== "app.invoke") throw new Error(`El nodo ${node.id} no se puede invocar.`);
+  return node;
+}
+
 export type FlowSpec = {
   version: typeof FLOW_SPEC_VERSION;
   nodes: FlowNode[];
@@ -292,7 +301,7 @@ export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>, resource
         return refuse("El flujo tiene un tipo de nodo que esta versión no admite.");
     }
   }
-  const trigger = nodes.find((node) => node.kind !== "app.invoke");
+  const trigger = nodes.find(isTrigger);
   if (triggers !== 1 || !trigger) return refuse("El flujo debe tener un único disparador.");
   const reached = new Set<string>();
   const queue = [trigger.id];

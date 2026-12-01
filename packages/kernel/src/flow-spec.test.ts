@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StoreInputError } from "@ag-os/protocol";
-import { dueSchedule, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
+import { dueSchedule, type FlowNode, invokable, isTrigger, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
 
 const apps = new Set(["app-a", "app-b", "app-c"]);
 
@@ -49,7 +49,20 @@ test("the parser refuses hostile flow specs", () => {
     ["a wrong version", spec({ version: 2 })],
     ["a code node", spec({ nodes: [...(spec().nodes as object[]), { id: "code", kind: "code" }] })],
     ["an HTTP node", spec({ nodes: [{ id: "start", kind: "http" }] })],
-    ["a schedule trigger", spec({ nodes: [{ id: "start", kind: "trigger.schedule", cron: "* * * * *" }] })],
+    [
+      "a manual trigger and a schedule trigger",
+      spec({
+        nodes: [
+          { id: "start", kind: "trigger.manual" },
+          { id: "clock", kind: "trigger.schedule", cron: "* * * * *" },
+          { id: "read", kind: "app.invoke", appId: "app-a", method: "list", arguments: [] },
+        ],
+        edges: [
+          { from: "start", to: "read" },
+          { from: "clock", to: "read" },
+        ],
+      }),
+    ],
     [
       "two triggers",
       spec({
@@ -236,4 +249,17 @@ test("cron computes leap dates and combines restricted month days and weekdays i
     count: 3,
     latest: Date.UTC(2026, 0, 2, 0, 30),
   });
+});
+
+test("only trigger kinds are flow roots", () => {
+  assert.equal(isTrigger({ id: "a", kind: "trigger.manual" }), true);
+  assert.equal(isTrigger({ id: "a", kind: "trigger.schedule", cron: "* * * * *" }), true);
+  assert.equal(isTrigger({ id: "a", kind: "app.invoke", appId: "app-a", method: "list", arguments: [] }), false);
+});
+
+test("the scheduler invokes only an app.invoke node and refuses any other kind", () => {
+  const call: FlowNode = { id: "a", kind: "app.invoke", appId: "app-a", method: "list", arguments: [] };
+  assert.equal(invokable(call), call);
+  assert.throws(() => invokable({ id: "start", kind: "trigger.manual" }), /no se puede invocar/);
+  assert.throws(() => invokable({ id: "gate", kind: "branch" } as never), /no se puede invocar/);
 });
