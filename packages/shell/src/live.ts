@@ -240,3 +240,26 @@ export const liveViews = createLiveViews({
   setTimeout: (run, ms) => setTimeout(run, ms),
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 });
+
+/**
+ * Runs `load` one at a time. A call during a load queues one more, so the last load always follows the last change.
+ * `load` shows its own errors, and a load that fails still runs the one queued during it. The queue stops once
+ * `mounted` says the view is gone.
+ */
+export function serialLoads(load: () => Promise<void>, mounted: () => boolean) {
+  let loading = false;
+  let again = false;
+  return async () => {
+    if (loading) {
+      again = true;
+      return;
+    }
+    loading = true;
+    do {
+      again = false;
+      // A load that fails has shown its error. A change that came during it still gets its load.
+      await load().catch(() => {});
+    } while (again && mounted());
+    loading = false;
+  };
+}

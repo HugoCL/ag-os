@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createLiveViews, lingerMs, retryMs, serverEvents } from "./live.ts";
+import { createLiveViews, lingerMs, retryMs, serialLoads, serverEvents } from "./live.ts";
 
 const encoder = new TextEncoder();
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -300,4 +300,36 @@ test("serverEvents reads events split across chunks and skips keepalives", async
     { type: "stale", data: '{"live":"x"}' },
     { type: "message", data: '{"a":1}' },
   ]);
+});
+
+test("a load that fails still runs the one that a change queued during it, and a gone view runs none", async () => {
+  const runs: string[] = [];
+  let mounted = true;
+  const pending: { resolve: () => void; reject: (error: Error) => void }[] = [];
+  const load = serialLoads(
+    () => {
+      runs.push("load");
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      pending.push({ resolve, reject });
+      return promise;
+    },
+    () => mounted,
+  );
+  void load();
+  void load();
+  void load();
+  assert.equal(runs.length, 1, "one at a time");
+  pending[0]?.reject(new Error("offline"));
+  await tick();
+  assert.equal(runs.length, 2, "the queued load runs after the failed one");
+  pending[1]?.resolve();
+  await tick();
+  assert.equal(runs.length, 2, "two calls during one load queue one more, not two");
+  // The control: once the view is gone, a queued load does not run.
+  void load();
+  void load();
+  mounted = false;
+  pending[2]?.reject(new Error("offline"));
+  await tick();
+  assert.equal(runs.length, 3);
 });

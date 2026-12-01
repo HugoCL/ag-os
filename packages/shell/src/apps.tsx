@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
-import { liveViews } from "./live.ts";
+import { liveViews, serialLoads } from "./live.ts";
 import { UiSurface } from "./ui-surface";
 import "./apps.css";
 
@@ -210,8 +210,6 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   useEffect(() => {
     const controller = new AbortController();
     let watch: ReturnType<typeof liveViews.watch> | undefined;
-    let loading = false;
-    let again = false;
 
     function lose() {
       watch?.stop();
@@ -223,24 +221,20 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       setLost(true);
     }
 
+    async function failed(response?: Response) {
+      const fallback = shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.";
+      const show = shown.current ? setRefreshError : setError;
+      show(response ? await failure(response, fallback) : fallback);
+    }
+
     // One load at a time. A `stale` during a load queues one more, so the last load always follows the last change.
-    async function load() {
-      if (loading) {
-        again = true;
-        return;
-      }
-      loading = true;
-      try {
-        do {
-          again = false;
+    const load = serialLoads(
+      async () => {
+        try {
           const live = watch?.live();
           const response = await fetch(live ? `${path}?live=${live}` : path, { signal: controller.signal });
           if (shown.current && (await lostAccess(response))) return lose();
-          if (!response.ok) {
-            const fallback = shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.";
-            (shown.current ? setRefreshError : setError)(await failure(response, fallback));
-            continue;
-          }
+          if (!response.ok) return await failed(response);
           const next = (await response.json()) as Checklist;
           // A reload that changes what is on screen came from someone else. Assistive tech hears it once.
           if (shown.current && JSON.stringify(next) !== latest.current) setUpdates((count) => count + 1);
@@ -249,17 +243,12 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
           if (!shown.current) setError("");
           setRefreshError("");
           shown.current = true;
-        } while (again && !controller.signal.aborted);
-      } catch {
-        if (!controller.signal.aborted) {
-          (shown.current ? setRefreshError : setError)(
-            shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.",
-          );
+        } catch {
+          if (!controller.signal.aborted) await failed();
         }
-      } finally {
-        loading = false;
-      }
-    }
+      },
+      () => !controller.signal.aborted,
+    );
 
     reload.current = () => void load();
     void fetch(`${path}/access`, { signal: controller.signal })
