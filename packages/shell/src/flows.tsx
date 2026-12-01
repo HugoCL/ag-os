@@ -2,6 +2,7 @@ import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useId, u
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import { type Detail, type RunDetail, request } from "./flow-api.ts";
 import {
+  afterRun,
   afterSave,
   exclusive,
   leaveDone,
@@ -11,6 +12,7 @@ import {
   proposalToConfirm,
   runTarget,
   unsaved,
+  versionLines,
 } from "./flow-editing.ts";
 import {
   addNode,
@@ -205,7 +207,7 @@ export function FlowList({
   );
 }
 
-/** One flow: its canvas and its runs. `onUnsavedChange` lets the Shell ask before it navigates away. */
+/** One flow: its canvas and its runs. `onUnsavedChange` lets the Shell ask before it navigates away or reloads. */
 export function FlowEditor({
   flowId,
   onBack,
@@ -226,11 +228,13 @@ export function FlowEditor({
   const [tab, setTab] = useState("canvas");
   const [openRun, setOpenRun] = useState<string>();
   const [runsVersion, setRunsVersion] = useState(0);
-  // The spec of the enabled version when it is older than the latest saved one.
-  const [enabledSpec, setEnabledSpec] = useState<{ version: number; spec: FlowSpec }>();
+  // The spec of the enabled version when it is older than the latest saved one, or its failed load.
+  const [enabledSpec, setEnabledSpec] = useState<{ version: number; spec: FlowSpec | "failed" }>();
+  const [enabledLoad, setEnabledLoad] = useState(0);
   const [asking, setAsking] = useState(false);
   const [input, setInput] = useState("");
   const [inputError, setInputError] = useState<string>();
+  const [runError, setRunError] = useState<string>();
   const running = useRef(false);
 
   const adopt = useCallback(
@@ -268,16 +272,17 @@ export function FlowEditor({
     detail && typeof detail === "object" && detail.flow.enabled && detail.flow.version !== detail.latest
       ? detail.flow.version
       : undefined;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `enabledLoad` asks again after a failed load.
   useEffect(() => {
     if (older === undefined) return;
     let cancelled = false;
     void request<Detail>(`/shell/api/flows/${flowId}?version=${older}`).then((result) => {
-      if (!cancelled && result.ok) setEnabledSpec({ version: result.data.version, spec: result.data.spec });
+      if (!cancelled) setEnabledSpec({ version: older, spec: result.ok ? result.data.spec : "failed" });
     });
     return () => {
       cancelled = true;
     };
-  }, [flowId, older]);
+  }, [flowId, older, enabledLoad]);
 
   useEffect(() => {
     if (canvas) saveLayout(flowId, canvas.positions);
@@ -286,10 +291,6 @@ export function FlowEditor({
   const dirty = canvas !== undefined && unsaved(canvas, saved);
   useEffect(() => {
     onUnsavedChange?.(dirty);
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
   }, [dirty, onUnsavedChange]);
   useEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 
@@ -313,7 +314,7 @@ export function FlowEditor({
   const { flow } = detail;
   const invalid = invalidDrafts(canvas);
   const target = runTarget(detail, enabledSpec?.version === flow.version ? enabledSpec.spec : undefined);
-  const staleVersion = flow.enabled && detail.latest > flow.version;
+  const lines = versionLines(detail, dirty, target);
 
   function change(next: Canvas, touched?: string) {
     setCanvas(next);
@@ -356,7 +357,7 @@ export function FlowEditor({
     setBusy(undefined);
     if (result.ok) {
       setDetail(result.data);
-      setNotice(action === "enable" ? `Activo con la versión ${result.data.flow.version}.` : "Flujo desactivado.");
+      setNotice(action === "enable" ? "Flujo activado." : "Flujo desactivado.");
     } else setFlowError(result.error ?? "No se pudo cambiar el flujo.");
   }
 
@@ -368,14 +369,14 @@ export function FlowEditor({
         return;
       }
       setBusy("run");
-      setFlowError(undefined);
+      setRunError(undefined);
       const result = await request<RunDetail>(`/shell/api/flows/${flowId}/run`, "POST", { input: parsed.value });
       setBusy(undefined);
-      setAsking(false);
-      if (!result.ok) {
-        setFlowError(result.error ?? "No se pudo ejecutar el flujo.");
-        return;
-      }
+      const after = afterRun(result, input);
+      setAsking(after.asking);
+      setInput(after.input);
+      setRunError(after.error);
+      if (!result.ok) return;
       setOpenRun(result.data.run.id);
       setRunsVersion((value) => value + 1);
       setTab("runs");
@@ -400,10 +401,7 @@ export function FlowEditor({
           <h2 id="flow-heading">{flow.name}</h2>
           <p className="flow-meta">
             <StateBadge info={enabledInfo(flow.enabled)} />
-            <span className="ag-hint">
-              {flow.enabled ? `Usa la versión ${flow.version}` : `Versión ${detail.latest}`}
-              {dirty ? " · Cambios sin guardar" : ""}
-            </span>
+            <span className="ag-hint">{lines.status}</span>
           </p>
         </div>
         <div className="flow-actions">
@@ -425,14 +423,14 @@ export function FlowEditor({
               Activar
             </Button>
           )}
-          {target?.manual ? (
+          {"manual" in target && target.manual ? (
             <Button
               variant="outline"
               icon="play"
               loading={busy === "run"}
               disabled={busy === "run"}
               aria-disabled={!target.enabled || undefined}
-              aria-describedby="flow-run-version"
+              aria-describedby={lines.run ? "flow-run-version" : undefined}
               title={target.enabled ? undefined : "Activa el flujo para ejecutarlo."}
               onClick={() => {
                 if (!target.enabled) {
@@ -440,6 +438,7 @@ export function FlowEditor({
                   return;
                 }
                 setInputError(undefined);
+                setRunError(undefined);
                 setAsking(true);
               }}
             >
@@ -448,13 +447,29 @@ export function FlowEditor({
           ) : null}
         </div>
       </header>
-      {target?.manual ? (
+      {lines.run ? (
         <p className="ag-hint flow-run-version" id="flow-run-version">
-          {target.enabled
-            ? `Ejecuta la versión ${target.version}.`
-            : `Activa el flujo para ejecutarlo. Ejecutará la versión ${target.version}.`}
-          {dirty && target.enabled ? " Los cambios sin guardar no se ejecutan." : ""}
+          {lines.run}
         </p>
+      ) : null}
+      {"pending" in target && target.pending === "failed" ? (
+        <Alert
+          tone="destructive"
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setEnabledSpec(undefined);
+                setEnabledLoad((value) => value + 1);
+              }}
+            >
+              Reintentar
+            </Button>
+          }
+        >
+          No se pudo cargar la versión activa, así que Ejecutar no está disponible.
+        </Alert>
       ) : null}
       {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
       {invalid.size ? (
@@ -476,7 +491,7 @@ export function FlowEditor({
           {notice}
         </p>
       ) : null}
-      {staleVersion ? (
+      {lines.stale ? (
         <Alert
           tone="warning"
           action={
@@ -485,8 +500,7 @@ export function FlowEditor({
             </Button>
           }
         >
-          El flujo activo usa la versión {flow.version}. Los cambios guardados en la versión {detail.latest} se usan
-          cuando la actives.
+          {lines.stale}
         </Alert>
       ) : null}
       {detail.sourced && (!flow.enabled || staleVersion) ? (
@@ -500,7 +514,7 @@ export function FlowEditor({
         onOpenChange={(open) => {
           if (!open && busy !== "run") setAsking(false);
         }}
-        title={`Ejecutar la versión ${target?.version ?? flow.version}`}
+        title={`Ejecutar la versión ${target.version}`}
         description="Los pasos pueden leer esta entrada con «Entrada del flujo». Déjala vacía para no enviar nada."
         size="sm"
         footer={
@@ -514,6 +528,7 @@ export function FlowEditor({
           </>
         }
       >
+        {runError ? <Alert tone="destructive">{runError}</Alert> : null}
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -531,6 +546,7 @@ export function FlowEditor({
               onChange={(event) => {
                 setInput(event.target.value);
                 setInputError(undefined);
+                setRunError(undefined);
               }}
             />
           </Field>

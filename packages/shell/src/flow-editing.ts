@@ -9,16 +9,20 @@ import {
   type ConstantType,
   constantDraft,
   constantValue,
+  draftOf,
   type FieldDraft,
   type FlowApp,
   type FlowNode,
   type FlowSpec,
+  idProblem,
   invalidDrafts,
   isTriggerKind,
   type Json,
   MAX_DELAY,
   MIN_DELAY,
+  renameNode,
   runIsOpen,
+  setDraft,
 } from "./flow-model.ts";
 
 type ConstantText = { type: ConstantType; text: string };
@@ -59,6 +63,30 @@ export function delayField(draft: FieldDraft | undefined, typed: string | undefi
   if (draft) return draft.text;
   if (typed !== undefined && Number(typed) === minutes && typed.trim()) return typed;
   return String(minutes);
+}
+
+/**
+ * The canvas after the step-name field changes. An invalid name is a draft on the step, like any invalid field, so it
+ * outlives the sheet and blocks Guardar. A valid one clears the draft; the step is renamed by `commitName`.
+ */
+export function nameInput(canvas: Canvas, nodeId: string, text: string): Canvas {
+  const error = idProblem(canvas.spec, nodeId, text);
+  if (!error && !draftOf(canvas, nodeId, "name")) return canvas;
+  return setDraft(canvas, nodeId, "name", error ? { text, error } : undefined);
+}
+
+/** What the step-name field shows: its draft, else the valid name being typed, else the step's name. */
+export function nameField(canvas: Canvas, nodeId: string, typed: string): string {
+  const draft = draftOf(canvas, nodeId, "name");
+  if (draft) return draft.text;
+  return idProblem(canvas.spec, nodeId, typed) ? nodeId : typed;
+}
+
+/** Enter, leaving the field, or closing the sheet: a valid new name renames the step, and an invalid one stays a draft. */
+export function commitName(canvas: Canvas, nodeId: string, text: string): { canvas: Canvas; id: string } {
+  const drafted = nameInput(canvas, nodeId, text);
+  if (draftOf(drafted, nodeId, "name") || text === nodeId) return { canvas: drafted, id: nodeId };
+  return { canvas: renameNode(drafted, nodeId, text), id: text };
 }
 
 /** A flow has unsaved changes when its spec differs from the saved one or a field holds an invalid draft. */
@@ -118,20 +146,45 @@ export function nextPoll(
 
 type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec };
 
+export type RunTarget =
+  | { version: number; manual: boolean; enabled: boolean }
+  | { version: number; pending: "loading" | "failed" };
+
 /**
  * The version Ejecutar runs and whether its trigger is manual. An active flow runs its enabled version, whose spec is
- * the saved latest one or `enabled`, loaded apart when it is older. An inactive flow would run its latest saved
- * version once activated. The canvas, saved or not, never decides.
+ * the saved latest one or `enabled`, loaded apart when it is older. Until that load answers, the target is pending,
+ * so a failed load is not mistaken for a version without a manual trigger. An inactive flow would run its latest
+ * saved version once activated. The canvas, saved or not, never decides.
  */
-export function runTarget(
-  detail: Detail,
-  enabled: FlowSpec | undefined,
-): { version: number; manual: boolean; enabled: boolean } | undefined {
+export function runTarget(detail: Detail, enabled: FlowSpec | "failed" | undefined): RunTarget {
   const active = detail.flow.enabled;
   const version = active ? detail.flow.version : detail.latest;
   const spec = version === detail.latest ? detail.spec : enabled;
-  if (!spec) return undefined;
+  if (spec === undefined) return { version, pending: "loading" };
+  if (spec === "failed") return { version, pending: "failed" };
   return { version, manual: spec.nodes.some((node) => node.kind === "trigger.manual"), enabled: active };
+}
+
+/**
+ * Where the page names a version. The status names the version the flow uses, once. The line under the buttons names
+ * the version Ejecutar runs only when the canvas shows something else, a newer saved version or unsaved changes, and
+ * the warning names a newer saved version that is not active yet.
+ */
+export function versionLines(
+  detail: Detail,
+  dirty: boolean,
+  target: RunTarget,
+): { status: string; run: string | undefined; stale: string | undefined } {
+  const { flow, latest } = detail;
+  const status = `${flow.enabled ? `Usa la versión ${flow.version}` : `Versión ${latest}`}${dirty ? " · Cambios sin guardar" : ""}`;
+  const stale = flow.enabled && latest > flow.version ? `La versión ${latest} guardada aún no está activa.` : undefined;
+  let run: string | undefined;
+  if ("manual" in target && target.manual && (dirty || target.version !== latest)) {
+    const runs = target.enabled ? "Ejecutar usa" : "Al activarlo, Ejecutar usará";
+    const instead = dirty ? "los cambios sin guardar" : "la del lienzo";
+    run = `${runs} la versión ${target.version}, no ${instead}.`;
+  }
+  return { status, run, stale };
 }
 
 /** A manual run's input: empty is `null`, anything else must be JSON. */
@@ -142,6 +195,18 @@ export function parseRunInput(text: string): { ok: true; value: Json } | { ok: f
   } catch {
     return { ok: false, error: "Escribe JSON válido o deja la entrada vacía." };
   }
+}
+
+/**
+ * The run dialog once Ejecutar answers. A started run closes it and clears the input, so the next run starts empty.
+ * A refusal keeps the dialog and the input, and says why, such as an input over the engine's limit.
+ */
+export function afterRun(
+  result: { ok: true } | { ok: false; error: string | undefined },
+  input: string,
+): { asking: boolean; input: string; error: string | undefined } {
+  if (result.ok) return { asking: false, input: "", error: undefined };
+  return { asking: true, input, error: result.error ?? "No se pudo ejecutar el flujo." };
 }
 
 /**
@@ -182,3 +247,12 @@ export function watchListField(watch: ChangeTrigger["watch"]) {
 }
 
 export const triggerOf = (spec: FlowSpec) => spec.nodes.find((node) => isTriggerKind(node.kind));
+
+/**
+ * What a run's step shows of its output. The engine keeps a manual run's input as the output of its trigger, so that
+ * one reads as the run's input. A step with no output shows nothing.
+ */
+export function stepOutput(kind: string | undefined, output: unknown): { label: string; text: string } | undefined {
+  if (output === null || output === undefined) return undefined;
+  return { label: kind === "trigger.manual" ? "Entrada" : "Salida", text: JSON.stringify(output, null, 2) };
+}

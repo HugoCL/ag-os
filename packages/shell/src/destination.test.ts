@@ -5,6 +5,7 @@ import {
   destinationPath,
   destinationTitle,
   LEAVE_UNSAVED_FLOW,
+  leaveGuard,
   mayLeave,
   parseDestination,
   promoteDraft,
@@ -55,6 +56,18 @@ test("the bar names the destination", () => {
   assert.equal(title({ kind: "chat", chatId: "c9" }), "Chat", "a chat missing from the list");
   assert.equal(title({ kind: "app", appId: "a1" }), "Inventario de bodega");
   assert.equal(destinationTitle({ kind: "app", appId: "a1" }, chats, undefined), "App", "the app list still loading");
+  const opened = { id: "a1", title: "Bodega central" };
+  assert.equal(
+    destinationTitle({ kind: "app", appId: "a1" }, chats, undefined, opened),
+    "Bodega central",
+    "a direct link names the app once it loads, while the list is still loading or failed",
+  );
+  assert.equal(destinationTitle({ kind: "app", appId: "a1" }, chats, apps, opened), "Bodega central");
+  assert.equal(
+    destinationTitle({ kind: "app", appId: "a2" }, chats, undefined, opened),
+    "App",
+    "another app's title never names this one",
+  );
   assert.equal(title({ kind: "apps" }), "Apps");
   assert.equal(title({ kind: "agents" }), "Agentes");
   assert.equal(title({ kind: "flows" }), "Flujos");
@@ -99,4 +112,144 @@ test("the Shell leaves an unsaved flow only when the person confirms", () => {
   assert.equal(mayLeave(true, answer(false)), false);
   assert.equal(mayLeave(true, answer(true)), true);
   assert.deepEqual(asked, [LEAVE_UNSAVED_FLOW, LEAVE_UNSAVED_FLOW]);
+});
+
+/** A browser history: `go` moves and queues the popstate that the browser fires later. */
+function fakeHistory(url: string) {
+  const entries: { state: unknown; url: string }[] = [{ state: null, url }];
+  let at = 0;
+  const pops: unknown[] = [];
+  return {
+    entries,
+    pops,
+    get at() {
+      return at;
+    },
+    get state() {
+      return entries[at]?.state;
+    },
+    url: () => entries[at]?.url ?? "",
+    pushState(state: unknown, _unused: string, next: string) {
+      entries.splice(at + 1);
+      entries.push({ state, url: next });
+      at += 1;
+    },
+    replaceState(state: unknown, _unused: string, next?: string) {
+      entries[at] = { state, url: next ?? entries[at]?.url ?? "" };
+    },
+    go(delta: number) {
+      at += delta;
+      pops.push(entries[at]?.state);
+    },
+  };
+}
+
+test("Back or Forward then Cancelar on an unsaved flow returns to it and keeps the forward entries", () => {
+  const history = fakeHistory("/shell/flows");
+  let answer = false;
+  const asked: string[] = [];
+  const guard = leaveGuard(
+    history,
+    (message) => {
+      asked.push(message);
+      return answer;
+    },
+    history.url,
+  );
+  const shown: boolean[] = [];
+  /** The browser fires each queued popstate, and the Shell shows the location when the guard lets it. */
+  const settle = () => {
+    while (history.pops.length) shown.push(guard.popped(history.pops.shift()));
+  };
+  guard.push("/shell/flows/f1");
+  guard.push("/shell/chats/c1");
+  history.go(-1);
+  settle();
+  assert.deepEqual(shown, [true], "a saved flow's Back just moves");
+  guard.mark(true);
+
+  history.go(-1);
+  settle();
+  assert.equal(history.url(), "/shell/flows/f1", "Back, then Cancelar, stays on the flow");
+  assert.equal(history.entries.length, 3, "the chat is still forward");
+  history.go(1);
+  settle();
+  assert.equal(history.url(), "/shell/flows/f1", "Forward, then Cancelar, stays too");
+  assert.equal(history.entries.length, 3);
+  assert.deepEqual(shown, [true, false, false, false, false], "the undo's own popstate shows nothing");
+  assert.equal(asked.length, 2, "each move asked once");
+
+  // Control: confirming leaves, and Forward reaches the chat that Cancelar kept.
+  answer = true;
+  history.go(1);
+  settle();
+  assert.equal(history.url(), "/shell/chats/c1");
+  assert.deepEqual(shown.at(-1), true);
+});
+
+test("a history entry the Shell did not number asks too, and staying puts the shown address back", () => {
+  const history = fakeHistory("/shell");
+  const guard = leaveGuard(history, () => false, history.url);
+  guard.push("/shell/flows/f1");
+  guard.mark(true);
+  // Other code wrote the first entry without the Shell's number.
+  history.entries[0] = { state: null, url: "/shell" };
+  history.go(-1);
+  assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), "/shell/flows/f1");
+});
+
+test("a replaced entry keeps its index, and staying after Back shows the address that replaced it", () => {
+  const history = fakeHistory("/shell");
+  const guard = leaveGuard(history, () => false, history.url);
+  guard.push("/shell/flows/new?proposal=p1");
+  guard.replace("/shell/flows/f1");
+  assert.deepEqual(history.state, { index: 1 });
+  assert.equal(history.url(), "/shell/flows/f1");
+  assert.equal(history.entries.length, 2);
+  guard.mark(true);
+  // Other code wrote the first entry without the Shell's number, so staying puts the shown address back.
+  history.entries[0] = { state: null, url: "/shell" };
+  history.go(-1);
+  assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), "/shell/flows/f1", "the flow, not the proposal it replaced");
+});
+
+test("signing out of an unsaved flow asks before the request, and the reload after it does not ask again", async () => {
+  let answer = false;
+  const asked: string[] = [];
+  const guard = leaveGuard(
+    fakeHistory("/shell/flows/f1"),
+    (message) => {
+      asked.push(message);
+      return answer;
+    },
+    () => "/shell/flows/f1",
+  );
+  guard.mark(true);
+  let requests = 0;
+  const logout = (ok: boolean) => async () => {
+    requests += 1;
+    return ok;
+  };
+
+  assert.equal(await guard.signOut(logout(true)), "stayed");
+  assert.equal(requests, 0, "Cancelar sends no sign-out, so Guardar still works");
+  assert.equal(guard.warnsOnUnload(), true);
+
+  answer = true;
+  assert.equal(await guard.signOut(logout(false)), "failed");
+  assert.equal(guard.warnsOnUnload(), true, "a failed sign-out keeps the guard");
+
+  assert.equal(await guard.signOut(logout(true)), "signed-out");
+  assert.equal(requests, 2);
+  assert.equal(guard.warnsOnUnload(), false, "the redirect does not ask a second time");
+  assert.equal(asked.length, 3);
+  // Control: a saved flow signs out without asking.
+  const saved = leaveGuard(
+    fakeHistory("/shell"),
+    () => assert.fail("asked"),
+    () => "/shell",
+  );
+  assert.equal(await saved.signOut(logout(true)), "signed-out");
 });

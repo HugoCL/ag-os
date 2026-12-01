@@ -63,13 +63,17 @@ export function destinationPath(destination: Destination): string {
   }
 }
 
-type Named = { id: string; title: string };
+export type Named = { id: string; title: string };
 
-/** The bar's title. A chat or an app missing from its list, or still loading, gets a generic name. */
+/**
+ * The bar's title. An open app's own title wins, once the app has loaded it; then its name in the app list. A chat or
+ * an app missing from its list, or still loading, gets a generic name.
+ */
 export function destinationTitle(
   destination: Destination,
   chats: readonly Named[],
   apps: readonly Named[] | undefined,
+  openApp?: Named,
 ): string {
   switch (destination.kind) {
     case "new-chat":
@@ -81,7 +85,11 @@ export function destinationTitle(
     case "apps":
       return "Apps";
     case "app":
-      return apps?.find(({ id }) => id === destination.appId)?.title ?? "App";
+      return (
+        (openApp?.id === destination.appId ? openApp.title : undefined) ??
+        apps?.find(({ id }) => id === destination.appId)?.title ??
+        "App"
+      );
     case "flows":
     case "flow":
       return "Flujos";
@@ -111,3 +119,77 @@ export const LEAVE_UNSAVED_FLOW = "Este flujo tiene cambios sin guardar. ¿Quier
 
 /** Whether the Shell may leave the current view: always, unless a flow has unsaved changes and the person stays. */
 export const mayLeave = (unsaved: boolean, ask: (message: string) => boolean) => !unsaved || ask(LEAVE_UNSAVED_FLOW);
+
+/** The part of `window.history` the guard uses. */
+export type ShellHistory = {
+  readonly state: unknown;
+  pushState(state: unknown, unused: string, url: string): void;
+  replaceState(state: unknown, unused: string, url?: string): void;
+  go(delta: number): void;
+};
+
+const indexOf = (state: unknown) =>
+  typeof state === "object" && state !== null && "index" in state && typeof state.index === "number"
+    ? state.index
+    : undefined;
+
+/**
+ * The Shell's guard for a flow with unsaved changes. Each entry the Shell pushes carries its index, so Cancelar on
+ * Back or Forward returns to the entry it left with `go` and the forward entries stay. A sign-out asks before its
+ * request; once the session is gone nothing can be saved, so the reload after it does not ask again.
+ */
+export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, here: () => string) {
+  let shown = indexOf(history.state) ?? 0;
+  let shownAt = here();
+  if (indexOf(history.state) === undefined) history.replaceState({ index: shown }, "");
+  let unsaved = false;
+  let signedOut = false;
+  let undoing = false;
+  const mayLeaveNow = () => signedOut || mayLeave(unsaved, ask);
+  const push = (url: string) => {
+    shown += 1;
+    shownAt = url;
+    history.pushState({ index: shown }, "", url);
+  };
+  return {
+    mark(next: boolean) {
+      unsaved = next;
+    },
+    mayLeave: mayLeaveNow,
+    push,
+    /** Shows `url` in place of the current entry, which keeps its index. */
+    replace(url: string) {
+      shownAt = url;
+      history.replaceState({ index: shown }, "", url);
+    },
+    /** After a popstate: whether the Shell shows the new location. The popstate of an undo shows nothing. */
+    popped(state: unknown): boolean {
+      const index = indexOf(state);
+      if (undoing && index === shown) {
+        undoing = false;
+        return false;
+      }
+      undoing = false;
+      if (mayLeaveNow()) {
+        if (index !== undefined) shown = index;
+        shownAt = here();
+        return true;
+      }
+      if (index === undefined) {
+        // An entry without an index cannot be undone with `go`, so the shown address comes back as a new entry.
+        push(shownAt);
+      } else {
+        undoing = true;
+        history.go(shown - index);
+      }
+      return false;
+    },
+    warnsOnUnload: () => unsaved && !signedOut,
+    async signOut(logout: () => Promise<boolean>): Promise<"stayed" | "failed" | "signed-out"> {
+      if (!mayLeaveNow()) return "stayed";
+      if (!(await logout())) return "failed";
+      signedOut = true;
+      return "signed-out";
+    },
+  };
+}

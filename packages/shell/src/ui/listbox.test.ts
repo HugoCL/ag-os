@@ -61,6 +61,17 @@ test("Enter and Space choose the active option and close; Escape closes without 
   assert.deepEqual([dismissed.state.open, dismissed.value, dismissed.steps.at(-1)?.handled], [false, 0, true]);
 });
 
+test("confirming the value already chosen closes the list and commits nothing", () => {
+  for (const keys of [["Enter", "Enter"], [" ", " "], ["ArrowDown", "ArrowDown", "ArrowUp", "Enter"], ["o"]]) {
+    const { state, steps } = press(workspaces, 1, keys);
+    assert.deepEqual(
+      [state.open, steps.map(({ choose }) => choose), steps.at(-1)?.handled],
+      [false, keys.map(() => undefined), true],
+      keys.join(),
+    );
+  }
+});
+
 test("Tab closes the list and lets focus move on", () => {
   const { state, value, steps } = press(workspaces, 0, ["ArrowDown", "ArrowDown", "Tab"]);
   assert.deepEqual([state.open, value, steps.at(-1)?.handled], [false, 0, false]);

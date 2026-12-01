@@ -14,7 +14,7 @@ import {
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
 import { isTrigger } from "./flow-spec.ts";
-import { PROPOSAL_UNAVAILABLE } from "./flows.ts";
+import { INPUT_TOO_LARGE, MAX_OUTPUT_BYTES, PROPOSAL_UNAVAILABLE } from "./flows.ts";
 import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
@@ -35,6 +35,8 @@ const csp = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object
 /** A FlowSpec of 50 nodes with its arguments fits; the chat routes keep the smaller limit. */
 const maxFlowBytes = 262_144;
 const FLOW_UNAVAILABLE = "Ese flujo no está disponible.";
+/** A manual run's body: the engine's largest input inside `{"input":…}`. The other flow actions keep `maxBytes`. */
+const maxRunBytes = MAX_OUTPUT_BYTES + '{"input":}'.length;
 /** The methods of the checklist template, which every App made in the Shell runs. Other Apps name their own. */
 const checklistMethods = [
   { name: "view", params: [] },
@@ -219,14 +221,20 @@ export function createShell(
     sessionActive: () => boolean,
   ) {
     const { flows } = store;
-    const write = async (limit = maxBytes) => {
+    /** `tooLarge` is the refusal of a body over `limit`, for a route whose limit a person can reach. */
+    const write = async (limit = maxBytes, tooLarge?: string) => {
       const body = await readJsonObject(request, limit);
-      if (typeof body === "number") {
+      const refusal = body === 413 && tooLarge;
+      if (typeof body === "number" && !refusal) {
         response.writeHead(body).end();
         return undefined;
       }
       if (!sessionActive()) {
         response.writeHead(401).end();
+        return undefined;
+      }
+      if (typeof body === "number") {
+        sendJson(response, 413, { error: tooLarge });
         return undefined;
       }
       return body;
@@ -299,7 +307,7 @@ export function createShell(
           return sendJson(response, 200, { runs });
         }
         if (action && action !== "runs" && request.method === "POST") {
-          const body = await write();
+          const body = action === "run" ? await write(maxRunBytes, INPUT_TOO_LARGE) : await write();
           if (!body) return;
           if (action === "run") {
             if (Object.keys(body).some((key) => key !== "input")) return response.writeHead(400).end();

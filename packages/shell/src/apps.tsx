@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
-import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { type Checklist, canAdd } from "./app-view.ts";
-import { UiSurface } from "./ui-surface";
+import { Alert, AppCard, Artifact, Badge, Button, Card, Field, Icon, Input, Select, Skeleton, UiSurface } from "./ui";
 import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
@@ -21,9 +21,11 @@ type AppAccess = {
   providers: { id: string; label: string; linked: boolean }[];
 };
 
-function checklist(title: string, items: string[]): UiSurfaceV1 {
-  return { version: 1, blocks: [{ kind: "checklist", title, items }] };
-}
+/** The kernel's 409 codes for a draft whose sources forbid an app, in the words the panel uses. */
+const refusals = new Map([
+  ["source_restricted", "Este chat usó fuentes externas; no se puede crear la app."],
+  ["source_unavailable", "La selección de la fuente ya no está disponible."],
+]);
 
 function post(path: string, body: Record<string, unknown> = {}) {
   return fetch(path, {
@@ -47,6 +49,8 @@ export function AppDraftPanel({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmationRefused, setConfirmationRefused] = useState(false);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
   const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
@@ -55,9 +59,16 @@ export function AppDraftPanel({
     try {
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
       if (action === "confirm" && response.status === 409) {
-        const refusal = (await response.json()) as { code?: string };
-        if (refusal.code === "source_restricted" || refusal.code === "source_unavailable") {
-          setConfirmationRefused(true);
+        const refusal = refusals.get(((await response.json()) as { code?: string }).code ?? "");
+        if (refusal) {
+          // Crear app goes away. If it still had focus, Cancelar borrador is the decision left; focus that moved on
+          // since the press, such as into the composer, stays where it is.
+          const hadFocus = document.activeElement === createButton.current;
+          flushSync(() => {
+            setConfirmationRefused(true);
+            setError(refusal);
+          });
+          if (hadFocus) cancelButton.current?.focus();
           return;
         }
       }
@@ -72,14 +83,41 @@ export function AppDraftPanel({
   }
 
   return (
-    <aside className="app-draft" aria-labelledby="app-draft-heading">
-      <button type="button" className="draft-back" onClick={onBack}>
-        Volver al chat
-      </button>
-      <h2 id="app-draft-heading" tabIndex={-1}>
-        App en borrador
-      </h2>
-      <p className="muted" role="status">
+    <Artifact
+      className="ag-draft"
+      titleId="app-draft-heading"
+      title={draft.spec.title}
+      badge={<Badge tone="signal">Borrador</Badge>}
+      description="Solo lectura. No se ha creado ninguna app."
+      actions={
+        <Button variant="ghost" size="sm" className="ag-draft-back" onClick={onBack}>
+          Volver al chat
+        </Button>
+      }
+      footer={
+        <>
+          {error && (
+            <p className="ag-error" role="alert">
+              {error}
+            </p>
+          )}
+          <Button
+            ref={cancelButton}
+            variant="outline"
+            aria-disabled={pending || undefined}
+            onClick={() => void decide("cancel")}
+          >
+            Cancelar borrador
+          </Button>
+          {!blocked && (
+            <Button ref={createButton} aria-disabled={pending || undefined} onClick={() => void decide("confirm")}>
+              Crear app
+            </Button>
+          )}
+        </>
+      }
+    >
+      <p className="ag-hint" role="status">
         {draft.sourced
           ? blocked
             ? "La selección de la fuente ya no está disponible."
@@ -89,23 +127,9 @@ export function AppDraftPanel({
             : "Revisa la lista antes de crear la app."}
       </p>
       {!(draft.sourced && blocked) && (
-        <UiSurface
-          surface={checklist(draft.spec.title, draft.spec.items)}
-          checklistItem={(text) => (draft.sourced ? <span className="source-excerpt">{text}</span> : text)}
-        />
+        <UiSurface checklist={{ title: "Tareas", items: draft.spec.items.map((text) => ({ text })) }} />
       )}
-      <div className="app-actions">
-        {!blocked && (
-          <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
-            Confirmar
-          </button>
-        )}
-        <button type="button" disabled={pending} onClick={() => void decide("cancel")}>
-          Cancelar
-        </button>
-      </div>
-      {error && <p role="alert">{error}</p>}
-    </aside>
+    </Artifact>
   );
 }
 
@@ -123,64 +147,92 @@ export function AppList({
 }) {
   const section = useRef<HTMLElement>(null);
   return (
-    <section ref={section} className="empty app-list-view" aria-label="Apps" tabIndex={-1}>
+    <section ref={section} className="app-list-view" aria-label="Apps" tabIndex={-1}>
       {failed ? (
-        <>
-          <p role="alert">No se pudieron cargar las apps.</p>
-          <button
-            type="button"
-            onClick={() => {
-              // Reintentar goes away while the list loads; focus waits on the list's section.
-              section.current?.focus();
-              onRetry();
-            }}
-          >
-            Reintentar
-          </button>
-        </>
+        <Alert
+          tone="destructive"
+          title="No se pudieron cargar las apps."
+          action={
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                // Reintentar goes away while the list loads; focus waits on the list's section.
+                section.current?.focus();
+                onRetry();
+              }}
+            >
+              Reintentar
+            </Button>
+          }
+        />
       ) : (
-        !apps && <p role="status">Cargando apps…</p>
+        !apps && (
+          <>
+            <p className="ag-hint" role="status">
+              Cargando apps…
+            </p>
+            <div className="app-list-skeleton">
+              <Skeleton height="4.75rem" radius="var(--radius-lg)" />
+              <Skeleton height="4.75rem" radius="var(--radius-lg)" />
+            </div>
+          </>
+        )
       )}
       {apps &&
         (apps.length === 0 ? (
-          <p className="muted">Aún no tienes apps.</p>
+          <p className="ag-muted">Aún no tienes apps.</p>
         ) : (
           <ul className="app-list">
             {apps.map((app) => (
               <li key={app.id}>
-                <a href={`/shell/apps/${app.id}`}>{app.name}</a>
-                {app.private && <span className="muted"> · Privada</span>}
+                <AppCard name={app.name} href={`/shell/apps/${app.id}`} sourced={app.private ?? false} />
               </li>
             ))}
           </ul>
         ))}
       {apps && onCreate && (
-        <button type="button" className="primary" onClick={onCreate}>
+        <Button icon="plus" onClick={onCreate}>
           Crear app
-        </button>
+        </Button>
       )}
     </section>
   );
 }
 
-export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
+export function RunningApp({
+  id,
+  onShare,
+  onLoad,
+}: {
+  id: string;
+  onShare: () => void;
+  /** The app's own title, once it loads, for the bar. */
+  onLoad: (app: { id: string; title: string }) => void;
+}) {
   const [view, setView] = useState<Checklist>();
   const [access, setAccess] = useState<AppAccess>();
+  const [unavailable, setUnavailable] = useState<"missing" | "failed">();
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
   const path = `/shell/api/apps/${id}`;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Reintentar bumps `attempt` to load the app again.
   useEffect(() => {
     const controller = new AbortController();
+    setUnavailable(undefined);
     void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
         if (response.status === 404) {
-          setError("App no disponible. No tienes permiso para verla o ya no existe.");
+          setUnavailable("missing");
         } else if (response.status === 204) {
           const preview = await fetch(path, { signal: controller.signal });
           if (!preview.ok) throw new Error();
-          setView(await preview.json());
+          const checklist = (await preview.json()) as Checklist;
+          setView(checklist);
+          onLoad({ id, title: checklist.title });
         } else if (response.ok) {
           setAccess(await response.json());
         } else {
@@ -188,10 +240,10 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError("No se pudo abrir la app.");
+        if (!controller.signal.aborted) setUnavailable("failed");
       });
     return () => controller.abort();
-  }, [path]);
+  }, [path, attempt, id, onLoad]);
 
   async function mutate(action: "toggle" | "add", body: Record<string, unknown>) {
     setPending(true);
@@ -208,67 +260,82 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
     }
   }
 
+  const loading = !view && !access && !unavailable;
   return (
-    <section className="app-view" aria-labelledby="app-heading">
-      <a href="/shell/apps">Volver a tus apps</a>
-      <h1 id="app-heading">{view?.title ?? "App"}</h1>
+    <div className="app-view">
+      <a className="ag-btn ag-btn-ghost ag-btn-sm app-back" href="/shell/apps">
+        Volver a tus apps
+      </a>
       {view?.private ? (
-        <p className="muted">App privada. Las apps con datos de fuentes no se pueden compartir.</p>
+        <Alert tone="warning" title="App privada. Las apps con datos de fuentes no se pueden compartir." />
       ) : (
         (view || access) && (
-          <button type="button" onClick={onShare}>
+          <Button variant="outline" icon="share-2" onClick={onShare}>
             Compartir como Blueprint
-          </button>
+          </Button>
         )
       )}
-      {error && <p role="alert">{error}</p>}
-      {!view && !access && !error && <p role="status">Cargando app…</p>}
+      {unavailable === "missing" && (
+        <Alert tone="destructive" title="App no disponible. No tienes permiso para verla o ya no existe." />
+      )}
+      {unavailable === "failed" && (
+        <Alert
+          tone="destructive"
+          title="No se pudo abrir la app."
+          action={
+            <Button variant="outline" size="sm" onClick={() => setAttempt((count) => count + 1)}>
+              Reintentar
+            </Button>
+          }
+        />
+      )}
+      {error && <Alert tone="destructive" title={error} />}
+      {loading && (
+        <>
+          <p className="ag-hint" role="status">
+            Cargando app…
+          </p>
+          <div className="app-skeleton">
+            <Skeleton width="40%" />
+            <Skeleton />
+            <Skeleton />
+          </div>
+        </>
+      )}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (
         <>
-          {view.items.length === 0 && <p className="muted">Todavía no hay tareas.</p>}
+          {view.items.length === 0 && <p className="ag-muted">Todavía no hay tareas.</p>}
           <UiSurface
-            surface={checklist(
-              "Tareas",
-              view.items.map((item) => item.text),
-            )}
-            checklistItem={(label, index) => (
-              <label className="app-check">
-                <input
-                  type="checkbox"
-                  checked={view.items[index]?.done ?? false}
-                  disabled={pending}
-                  onChange={(event) => void mutate("toggle", { index, done: event.target.checked })}
-                />
-                {view.private ? <span className="source-excerpt">{label}</span> : label}
-              </label>
-            )}
+            checklist={{ title: "Tareas", items: view.items }}
+            onToggle={(index, done) => void mutate("toggle", { index, done })}
+            disabled={pending}
           />
           {canAdd(view) ? (
             <form
-              className="app-actions"
+              className="app-add"
               onSubmit={(event) => {
                 event.preventDefault();
                 if (!pending && text.trim()) void mutate("add", { text });
               }}
             >
-              <input
+              <Input
                 aria-label="Nueva tarea"
                 placeholder="Nueva tarea"
                 maxLength={120}
                 value={text}
                 onChange={(event) => setText(event.target.value)}
               />
-              <button type="submit" disabled={pending || !text.trim()}>
+              <Button type="submit" aria-disabled={pending || !text.trim() || undefined}>
                 Añadir
-              </button>
+              </Button>
             </form>
           ) : (
-            <p className="muted">La lista llegó al límite de {view.capacity} tareas.</p>
+            <p className="ag-muted">La lista llegó al límite de {view.capacity} tareas.</p>
           )}
         </>
       )}
-    </section>
+    </div>
   );
 }
 
@@ -296,7 +363,8 @@ function AccessPanel({
   useEffect(() => {
     const code = new URLSearchParams(window.location.hash.slice(1)).get("link");
     if (!code) return;
-    window.history.replaceState(null, "", window.location.pathname);
+    // The entry keeps its state, which numbers it for the Shell's history guard.
+    window.history.replaceState(window.history.state, "", window.location.pathname);
     const [providerId, binding] = (sessionStorage.getItem(browserKey) ?? "").split(":");
     sessionStorage.removeItem(browserKey);
     setPending(true);
@@ -345,60 +413,69 @@ function AccessPanel({
     }
   }
 
+  const label = access.alternate
+    ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
+    : "Principal";
+  const busy = pending || undefined;
   return (
-    <section aria-labelledby="app-access-heading">
-      <h2 id="app-access-heading">Acceso a la app</h2>
-      <a href={access.origin}>Abrir app</a>
-      <p>
-        Inicio de sesión:{" "}
-        {access.alternate
-          ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
-          : "Principal"}
-        .
-      </p>
+    <Card
+      className="app-access"
+      aria-labelledby="app-access-heading"
+      title={<span id="app-access-heading">Acceso a la app</span>}
+      description={`Inicio de sesión: ${label}.`}
+      action={
+        <a className="ag-btn ag-btn-outline ag-btn-sm" href={access.origin}>
+          <Icon name="external-link" />
+          Abrir app
+        </a>
+      }
+    >
       {access.providers.length === 0 ? (
-        <p className="muted">No hay proveedores alternativos para esta app.</p>
+        <p className="ag-muted">No hay proveedores alternativos para esta app.</p>
       ) : (
         <>
-          <label>
-            Proveedor
-            <select value={selected} disabled={pending} onChange={(event) => setSelected(event.target.value)}>
-              {access.providers.map(({ id, label, linked }) => (
-                <option key={id} value={id}>
-                  {label}
-                  {linked ? " (vinculado)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="app-actions">
-            <button
-              type="button"
-              disabled={pending || !provider || provider.linked}
+          <Field label="Proveedor">
+            <Select
+              value={selected}
+              disabled={pending}
+              onValueChange={setSelected}
+              options={access.providers.map(({ id, label, linked }) => ({
+                value: id,
+                label: `${label}${linked ? " (vinculado)" : ""}`,
+              }))}
+            />
+          </Field>
+          <div className="app-access-actions">
+            <Button
+              variant="outline"
+              aria-disabled={busy || !provider || provider.linked || undefined}
               onClick={() => void update("link")}
             >
               Vincular cuenta
-            </button>
-            <button
-              type="button"
-              disabled={pending || !provider?.linked || access.active === selected}
+            </Button>
+            <Button
+              aria-disabled={busy || !provider?.linked || access.active === selected || undefined}
               onClick={() => void update("activate")}
             >
               Activar
-            </button>
-            <button type="button" disabled={pending || !provider?.linked} onClick={() => void update("unlink")}>
+            </Button>
+            <Button
+              variant="outline"
+              aria-disabled={busy || !provider?.linked || undefined}
+              onClick={() => void update("unlink")}
+            >
               Desvincular
-            </button>
+            </Button>
           </div>
         </>
       )}
       {access.alternate && (
-        <button type="button" disabled={pending} onClick={() => void update("restore")}>
+        <Button variant="outline" aria-disabled={busy} onClick={() => void update("restore")}>
           Volver al inicio de sesión principal
-        </button>
+        </Button>
       )}
-      {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert">{error}</p>}
-    </section>
+      {notice && <Alert tone="success" title={notice} />}
+      {error && <Alert tone="destructive" title={error} />}
+    </Card>
   );
 }
