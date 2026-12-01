@@ -34,6 +34,7 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Destination | Where a person is in the Shell, read from its URL: a new chat, a chat, Agentes, the app list, or an app. It decides what the panel shows and which place in the rail is current. |
 | Chat | A private conversation in a workspace. It contains ordered turns. |
 | Turn | A user's message and the attempt to produce a reply to it. |
+| Trace | What the agent did for a reply, shown under it in the Shell: its reasoning, each tool call with its state, and the sources it read. Each is one line that opens to its detail. It shows only what the reply's stream already sends to the browser. |
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
 | Precise | The Shell's default look: ink on paper, one hue, a sans for people and a mono for system labels. A Theme preset carries its values. See ADR 0016. |
 | Signal | The one hue in a Theme preset. It marks the agent, selection, focus, links, and the first data series. A preset without it falls back to its primary colour. |
