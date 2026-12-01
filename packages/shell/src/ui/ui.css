@@ -639,9 +639,10 @@
   display: inline-flex;
   flex-wrap: wrap;
   justify-self: start;
+  --ag-tablist-inset: calc(var(--space-1) * 0.75);
   gap: 0.125rem;
-  padding: 0.1875rem;
-  border-radius: calc(var(--radius) + 0.1875rem);
+  padding: var(--ag-tablist-inset);
+  border-radius: calc(var(--radius) + var(--ag-tablist-inset));
   background: var(--secondary);
 }
 .ag-tab,
@@ -940,7 +941,6 @@ a.ag-app-link:hover {
   height: 100dvh;
   overflow-y: auto;
 }
-/* Every box property is set here, because the old theme still styles every main element. */
 .ag-shell-panel {
   display: flex;
   flex-direction: column;
