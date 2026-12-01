@@ -187,9 +187,20 @@ test("killing the kernel after SQL commits recovers the durable start once", { t
       unfinished.map(({ kind }) => kind),
       ["capability.effect.start"],
     );
+    const sequence = () => {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return (db.prepare("SELECT change_sequence FROM app WHERE id = ?").get(app.id) as { change_sequence: number })
+          .change_sequence;
+      } finally {
+        db.close();
+      }
+    };
+    const before = sequence();
     restarted.pruneAudit(org, Date.now() + 10 * 365 * 24 * 60 * 60 * 1000);
     await restarted.recoverActions();
     await restarted.recoverActions();
+    assert.equal(sequence(), before + 1, "recovery moves the App's change sequence once");
     const recovered = restarted
       .listAudit(org)
       .filter(
@@ -280,6 +291,8 @@ test("SQLite changes match view reads, schema aliases, sequence and stats", asyn
   assert.ok(meets(insert, table));
   assert.ok(meets(insert, view));
   assert.ok(meets(insert, await query("SELECT * FROM sqlite_sequence")));
+  // `dbstat` reads the pages of every table, so a read of it depends on the whole App.
+  assert.ok(meets(insert, await query("SELECT ncell FROM dbstat WHERE name = 'PrivateTable'")));
 
   await exec("ANALYZE");
   const analyzeAgain = await exec("ANALYZE");

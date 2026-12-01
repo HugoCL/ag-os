@@ -69,6 +69,8 @@ function encode(value) {
   return value instanceof Uint8Array ? { blob: Buffer.from(value).toString("base64") } : value;
 }
 
+const WHOLE_DATABASE_READS = new Set(["dbstat", "sqlite_dbpage"]);
+
 function run({ path, mode, args, changeSetLimit }) {
   const { databaseBytes, resultBytes } = workerData;
   const maxPages = Math.floor((databaseBytes - WAL_OVERHEAD) / (2 * PAGE_SIZE + 24));
@@ -115,7 +117,11 @@ function run({ path, mode, args, changeSetLimit }) {
     }
     db.setAuthorizer((action, first, second) => {
       if (READ.has(action)) {
-        if (readOnly && action === sqlite.SQLITE_READ && first) addTable(first);
+        if (readOnly && action === sqlite.SQLITE_READ && first) {
+          // `dbstat` and `sqlite_dbpage` read the pages of every table, so a read of them depends on the whole App.
+          if (WHOLE_DATABASE_READS.has(first.toLowerCase())) wholeApp = true;
+          else addTable(first);
+        }
         return sqlite.SQLITE_OK;
       }
       if (!readOnly && WRITE.has(action)) {
