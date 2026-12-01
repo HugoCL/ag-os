@@ -116,10 +116,14 @@ export function createLiveViews(deps: LiveDeps) {
   /** Sends an open and reads its answer, or answers `timeout` once `openTimeoutMs` passes without its answer or body. */
   async function request(appId: string, on: string | null) {
     const controller = new AbortController();
-    const expired = Promise.withResolvers<"timeout">();
+    // Not `Promise.withResolvers`, which Safari before 17.4 lacks.
+    let expire!: (value: "timeout") => void;
+    const expired = new Promise<"timeout">((resolve) => {
+      expire = resolve;
+    });
     const timer = deps.setTimeout(() => {
       // First, so that the timeout wins the race over the failure that the abort causes.
-      expired.resolve("timeout");
+      expire("timeout");
       controller.abort();
     }, openTimeoutMs);
     const exchange = (async () => {
@@ -135,7 +139,7 @@ export function createLiveViews(deps: LiveDeps) {
     // An exchange that loses the race may still fail later.
     exchange.catch(() => {});
     try {
-      return await Promise.race([exchange, expired.promise]);
+      return await Promise.race([exchange, expired]);
     } finally {
       deps.clearTimeout(timer);
     }
