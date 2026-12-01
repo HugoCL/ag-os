@@ -149,6 +149,7 @@ export const REFUSALS = {
   action_limit: "La grant alcanzó el límite de acciones pendientes.",
   disk_full: "Espacio libre insuficiente en el volumen de datos.",
   read_only_caller: "La invocación es de solo lectura.",
+  approval_required: "La configuración de la app necesita una grant sin aprobación manual.",
   internal: "Error interno del kernel.",
 } as const;
 
@@ -925,6 +926,12 @@ export class Store {
         if (refused) {
           return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, refused, { actor }));
         }
+      }
+      if (implementation.write && approval === "manual" && actor.kind === "lifecycle") {
+        // Nobody is there to approve the write of `init`, and a pending action would let `init` finish with no schema.
+        return transaction(this.#db, () =>
+          this.#recordCall(org, processId, binding, method, refuse("approval_required"), { actor }),
+        );
       }
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {

@@ -529,6 +529,33 @@ test("a failed init stays pending, fails the invocation, and runs again before t
   assert.equal(guest.inits, 3);
 });
 
+const SETUP_NEEDS_AUTO = "La configuración de la app necesita una grant sin aprobación manual.";
+
+test("an init write on a grant with manual approval proposes no action, and init stays pending", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t, undefined, "manual");
+  const { process, guest } = await start();
+  const seen: CallResult[] = [];
+  // An App that ignores the result of its write, as one that does not check it.
+  guest.init = async (invocation) => {
+    seen.push(await call(guest, invocation, "put", "schema", 1));
+  };
+  await assert.rejects(invoke(process.id, "toggle"), { message: SETUP_NEEDS_AUTO });
+  assert.deepEqual(seen, [{ status: "error", code: "approval_required", message: SETUP_NEEDS_AUTO }]);
+  assert.deepEqual(store.listActions(org), [], "no action was proposed");
+  assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
+  assert.deepEqual(guest.methods, [], "the invocation did not run on a missing schema");
+});
+
+test("an init write on a grant with automatic approval is applied, and init is recorded", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  guest.init = async (invocation) => {
+    assert.equal((await call(guest, invocation, "put", "schema", 1)).status, "done");
+  };
+  assert.equal(await invoke(process.id, "toggle"), "toggle");
+  assert.equal(store.initPending(org, app.id, app.bundleId), false);
+});
+
 test("an error that only looks like a missing init does not record it", async (t) => {
   const { store, org, app, start, invoke } = fixture(t);
   const { process, guest } = await start();

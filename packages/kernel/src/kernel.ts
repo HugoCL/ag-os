@@ -78,6 +78,8 @@ type Invocation = {
   access: (() => AccessDecision) | undefined;
   open: boolean;
   accepted: Set<Promise<unknown>>;
+  /** Set on `init`: whether a write of it needed an approval that nobody can give. */
+  setup?: { blocked: boolean };
 };
 
 type Running = {
@@ -219,10 +221,12 @@ export class Kernel {
       }
       try {
         await Promise.resolve();
-        return await this.#store.dispatch(org, process.id, binding, method, args, live.actor, {
+        const result = await this.#store.dispatch(org, process.id, binding, method, args, live.actor, {
           readOnly: live.readOnly,
           access: live.access,
         });
+        if (live.setup && result.status === "error" && result.code === "approval_required") live.setup.blocked = true;
+        return result;
       } finally {
         slot.release();
       }
@@ -334,14 +338,22 @@ export class Kernel {
       running.initDone = true;
       return;
     }
+    const setup = { blocked: false };
     try {
-      await this.#call(running, { actor: { kind: "lifecycle" }, readOnly: false, access: undefined }, "init", []);
+      await this.#call(
+        running,
+        { actor: { kind: "lifecycle" }, readOnly: false, access: undefined, setup },
+        "init",
+        [],
+      );
     } catch (error) {
       // An App with no `init` is done at once. A failed `init` stays pending and runs again before the next invocation.
-      if (!(error instanceof GuestError && error.code === NO_METHOD.code && error.message === NO_METHOD.message)) {
-        throw failure(error);
-      }
+      const missing =
+        error instanceof GuestError && error.code === NO_METHOD.code && error.message === NO_METHOD.message;
+      if (!missing && !setup.blocked) throw failure(error);
     }
+    // A write of `init` that needed an approval did not apply, whatever the App did with its refusal.
+    if (setup.blocked) throw new RefusedError("approval_required", REFUSALS.approval_required);
     this.#store.recordInit(org, app, running.bundle);
     running.initDone = true;
   }
@@ -349,7 +361,7 @@ export class Kernel {
   /** One invocation on a process that the caller already admitted. It does not take the gate. */
   async #guest(
     running: Running,
-    context: Pick<Invocation, "actor" | "readOnly" | "access">,
+    context: Pick<Invocation, "actor" | "readOnly" | "access" | "setup">,
     method: string,
     args: JsonValue[],
   ): Promise<JsonValue> {
@@ -362,7 +374,7 @@ export class Kernel {
 
   async #call(
     running: Running,
-    context: Pick<Invocation, "actor" | "readOnly" | "access">,
+    context: Pick<Invocation, "actor" | "readOnly" | "access" | "setup">,
     method: string,
     args: JsonValue[],
   ): Promise<JsonValue> {
