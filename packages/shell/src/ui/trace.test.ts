@@ -36,6 +36,14 @@ test("each tool state reads as a dot and a Spanish word, never colour alone", ()
     assert.deepEqual([status[1], status[2]], [tone, word], state);
     assert.match(markup, /<span class="ag-disclosure-label">readApprovedSources<\/span>/);
   }
+  const answered = (approved: boolean) =>
+    tool({ state: "approval-responded", approval: { id: "a", approved } } as Partial<ToolPart> & {
+      state: "approval-responded";
+    })
+      .match(/<span class="ag-status ag-status-(\w+)[^"]*"><span class="ag-dot"><\/span>([^<]+)<\/span>/)
+      ?.slice(1);
+  assert.deepEqual(answered(true), ["primary", "Aprobada"]);
+  assert.deepEqual(answered(false), ["neutral", "Denegada"], "a refused approval never reads Aprobada");
   assert.match(tool({ state: "input-available" }), /ag-status-live/, "a running call pulses");
   assert.doesNotMatch(tool({ state: "output-available", output: true }), /ag-status-live/);
 });

@@ -165,7 +165,8 @@ export type ToolProps = DisclosureProps & {
 
 /** One tool call as a line of the trace: its code name and its state as a dot and a word. Opens on error. */
 export function Tool({ part, details, title, defaultOpen, className, ...props }: ToolProps) {
-  const state = toolStates[part.state];
+  const denied = part.state === "approval-responded" && !part.approval.approved;
+  const state = toolStates[denied ? "output-denied" : part.state];
   return (
     <Disclosure
       className={cx("ag-tool", className)}
