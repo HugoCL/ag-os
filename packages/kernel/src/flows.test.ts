@@ -459,7 +459,8 @@ test("a paused run does not count as in flight, and the waiting bound refuses a 
   });
   const blocked = store.flows.create(org, workspace.id, "Bloquea", chain(local.id, local.id));
   await store.flows.enable(org, blocked.id);
-  for (let i = 0; i < 100; i += 1) await store.flows.run(org, blocked.id, { item: "cajas" });
+  // The one run still in flight counts, so 99 blocked runs fill the bound of 100.
+  for (let i = 0; i < 99; i += 1) await store.flows.run(org, blocked.id, { item: "cajas" });
   await assert.rejects(store.flows.run(org, blocked.id, { item: "cajas" }), /flow_busy/);
   store.flows.disable(org, parked.id);
   assert.equal(store.flows.show(org, active.id).state, "paused");
@@ -4011,4 +4012,92 @@ test("a repeated approval of the first step is refused, and approving the next s
     calls.map((call) => call.method),
     ["after"],
   );
+});
+
+test("with 99 waiting runs the second admission is flow_busy while the first can wait, and with 98 both can wait", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const target = app("Destino");
+  const slow = app("Lenta");
+  const blockers: Array<() => void> = [];
+  const release = () => {
+    const pending = blockers.splice(0);
+    for (const resolve of pending) resolve();
+  };
+  t.after(release);
+  let held = 0;
+  store.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    onInvocation("id");
+    if (method === "hold") {
+      held += 1;
+      await new Promise<void>((resolve) => {
+        blockers.push(resolve);
+      });
+    }
+    return done(method, "id");
+  });
+  const asked = store.flows.create(org, workspace.id, "Pide", asking(target.id));
+  const holding = store.flows.create(org, workspace.id, "Sostiene", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "hold", kind: "app.invoke", appId: slow.id, method: "hold", arguments: [] },
+      { id: "ask", kind: "approval" },
+    ],
+    edges: [
+      { from: "start", to: "hold" },
+      { from: "hold", to: "ask" },
+    ],
+  });
+  await store.flows.enable(org, asked.id);
+  await store.flows.enable(org, holding.id);
+  const fillers = [];
+  for (let i = 0; i < 99; i += 1) fillers.push(await store.flows.run(org, asked.id, null));
+  const parked = () =>
+    Number(
+      (
+        db
+          .prepare(
+            `SELECT count(*) AS count FROM flow_run r
+             WHERE r.workspace_id = ? AND EXISTS (
+               SELECT 1 FROM flow_step w WHERE w.org_id = r.org_id AND w.run_id = r.id AND w.state = 'waiting')`,
+          )
+          .get(workspace.id) as { count: number }
+      ).count,
+    );
+  assert.equal(parked(), 99);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const first = store.flows.run(org, holding.id, null);
+  first.catch(() => {});
+  for (let turn = 0; turn < 20 && held < 1; turn++) await flush();
+  assert.equal(held, 1, "the first run is admitted while its app call is outstanding");
+  const second = store.flows.run(org, holding.id, null);
+  second.catch(() => {});
+  for (let turn = 0; turn < 20 && held < 2; turn++) await flush();
+  assert.equal(held, 1, "the second run is not admitted");
+  await assert.rejects(second, /flow_busy/, "the second admission at 99 waiting");
+  release();
+  assert.equal((await first).state, "waiting", "the admitted run can wait");
+  assert.equal(parked(), 100);
+
+  const spare = fillers[0];
+  const other = fillers[1];
+  assert.ok(spare && other);
+  await store.flows.approve(org, spare.id, stepOf(spare, "wait")?.id);
+  await store.flows.approve(org, other.id, stepOf(other, "wait")?.id);
+  assert.equal(parked(), 98);
+  const before = held;
+  const left = store.flows.run(org, holding.id, null);
+  const right = store.flows.run(org, holding.id, null);
+  left.catch(() => {});
+  right.catch(() => {});
+  for (let turn = 0; turn < 40 && held < before + 2; turn++) await flush();
+  assert.equal(held, before + 2, "control: both runs are admitted with 98 waiting");
+  release();
+  const settled = await Promise.all([left, right]);
+  assert.deepEqual(
+    settled.map((run) => run.state),
+    ["waiting", "waiting"],
+    "control: both admitted runs can wait",
+  );
+  assert.equal(parked(), 100);
 });

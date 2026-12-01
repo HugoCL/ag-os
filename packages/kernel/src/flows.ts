@@ -501,9 +501,11 @@ export class Flows {
   }
 
   #hasRunRoom(flow: FlowWorkspace): boolean {
+    // Every unfinished run counts toward the waiting bound, including one still in flight. An admitted run can
+    // then pause or wait without a second check, and the workspace cannot go past the bound.
     return (
       this.#count(flow.orgId, flow.workspaceId, "active") < MAX_IN_FLIGHT &&
-      this.#count(flow.orgId, flow.workspaceId, "waiting") < MAX_WAITING
+      this.#count(flow.orgId, flow.workspaceId, "unfinished") < MAX_WAITING
     );
   }
 
@@ -1437,12 +1439,22 @@ export class Flows {
       .all() as Job[];
   }
 
-  #count(orgId: string, workspaceId: string, which: "active" | "waiting") {
-    // A run that waits at a delay or an approval is not in flight. It counts toward the runs that wait.
-    const match =
-      which === "active"
-        ? `r.state = 'active' AND NOT ${PARKED}`
-        : `(r.state IN ('paused', 'blocked') OR (r.state = 'active' AND ${PARKED}))`;
+  #count(orgId: string, workspaceId: string, which: "active" | "unfinished") {
+    // In flight is an active run with no waiting step. Unfinished is every run that is not done or failed:
+    // in flight, paused, blocked, or waiting. Admission holds that count under the waiting bound.
+    let match: string;
+    switch (which) {
+      case "active":
+        match = `r.state = 'active' AND NOT ${PARKED}`;
+        break;
+      case "unfinished":
+        match = `r.state NOT IN ('done', 'failed')`;
+        break;
+      default: {
+        const unreachable: never = which;
+        throw unreachable;
+      }
+    }
     const row = this.#db
       .prepare(`SELECT count(*) AS count FROM flow_run r WHERE r.org_id = ? AND r.workspace_id = ? AND ${match}`)
       .get(orgId, workspaceId);
