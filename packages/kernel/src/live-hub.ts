@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppId, Identity, JsonValue, OrgId, UserId } from "@ag-os/protocol";
 import { type ChangeSet, meets } from "./change-sets.ts";
 import type { AccessDecision } from "./store.ts";
@@ -103,6 +104,79 @@ type View = {
   started: number;
   applied: number;
 };
+
+/** The shape of a stream id and of a live view id, as the routes take them. */
+export const STREAM_ID = /^[A-Za-z0-9_-]{43}$/;
+export const LIVE_VIEW_ID = /^[0-9a-f-]{36}$/;
+const KEEPALIVE_MS = 25_000;
+/** A stream whose browser reads slower than this many bytes behind is closed. Its events are a few dozen bytes each. */
+const MAX_BACKLOG = 65_536;
+
+/**
+ * One server-sent event of a live stream, `GET /shell/api/live` in the Shell and `GET /.agos/live` on an App origin.
+ * The name is the kind of event and the data is one JSON object.
+ *
+ *     event: stream    data: {"id":"<stream id>"}                    first event, on each connection
+ *     event: stale     data: {"live":"<live view id>"}               reload that view through its route
+ *     event: ended     data: {"live":"<live view id>","reason":"..."}  the view is gone: show the loss of access
+ *
+ * A push carries no App data and no sequence. `ended` means the person lost the view: the reason is one of
+ * `LiveLossReason`, and the browser shows the same text, "Ya no tienes acceso a esta app.", for every one of them.
+ * A line that starts with a colon is a keepalive. After the `ended` events of a session that ended, the server closes
+ * the stream. A kernel that stops sends no `ended`: it closes the stream, and the browser reconnects.
+ */
+function liveFrame(event: LiveEvent | { type: "stream"; id: string }): string {
+  const data =
+    event.type === "stream"
+      ? { id: event.id }
+      : event.type === "stale"
+        ? { live: event.live }
+        : { live: event.live, reason: event.reason };
+  return `event: ${event.type}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/**
+ * Opens a stream of the hub for a person and serves it as server-sent events on `response`. It answers what the hub
+ * refused, `closed` or `limit`, for the route to answer in its own words, and nothing once the stream is open.
+ */
+export function serveLiveStream(
+  hub: LiveHub,
+  request: IncomingMessage,
+  response: ServerResponse,
+  user: Identity,
+  binding: LiveBinding,
+  session: Pick<LiveSink, "sessionActive" | "sessionExpires">,
+): "closed" | "limit" | undefined {
+  const opened = hub.openStream(user, binding, {
+    send(event) {
+      if (response.destroyed || response.writableEnded) throw new Error("La conexión ya no está abierta.");
+      response.write(liveFrame(event));
+      if (response.writableLength > MAX_BACKLOG) {
+        response.destroy();
+        throw new Error("El navegador no lee los eventos.");
+      }
+    },
+    close: () => response.end(),
+    sessionActive: session.sessionActive,
+    sessionExpires: session.sessionExpires,
+  });
+  if (typeof opened === "string") return opened;
+  request.socket.setTimeout(0);
+  response.on("error", () => {});
+  response.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "private, no-store",
+    "X-Accel-Buffering": "no",
+  });
+  response.write(liveFrame({ type: "stream", id: opened.id }));
+  const keepalive = setInterval(() => {
+    if (!response.destroyed && !response.writableEnded) response.write(": keepalive\n\n");
+  }, KEEPALIVE_MS).unref();
+  response.once("close", () => {
+    clearInterval(keepalive);
+    hub.closeStream(opened.id);
+  });
+}
 
 /** The longest delay that `setTimeout` takes. A session lasts at most a day. */
 const MAX_DELAY_MS = 2 ** 31 - 1;
