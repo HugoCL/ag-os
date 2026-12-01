@@ -28,5 +28,5 @@ test("revenue uses USD while orders stay counts", () => {
     assert.equal(chartNumberFormat(metric, true).resolvedOptions().notation, "compact");
     assert.equal(chartNumberFormat(metric, true).resolvedOptions().style, "decimal");
   }
-  assert.equal(chartNumberFormat("revenue", true).format(135000), "135 mil");
+  assert.match(chartNumberFormat("revenue", true).format(135000), /^135\s+mil$/u);
 });
