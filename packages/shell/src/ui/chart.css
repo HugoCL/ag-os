@@ -1,0 +1,48 @@
+.ag-chart {
+  height: 260px;
+  min-width: 0;
+  font-size: 0.75rem;
+}
+.ag-chart .recharts-cartesian-axis-tick text {
+  fill: var(--muted-foreground);
+}
+.ag-chart .recharts-cartesian-grid line {
+  stroke: var(--border);
+}
+.ag-chart .recharts-tooltip-cursor {
+  stroke: var(--border);
+}
+.ag-chart .recharts-rectangle.recharts-tooltip-cursor {
+  fill: var(--muted);
+}
+.ag-chart .recharts-surface:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+.ag-chart-tooltip {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--shadow-overlay);
+}
+.ag-chart-tooltip-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--muted-foreground);
+}
+.ag-chart-tooltip-row strong {
+  margin-inline-start: auto;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+.ag-chart-indicator {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: var(--radius-sm);
+}
