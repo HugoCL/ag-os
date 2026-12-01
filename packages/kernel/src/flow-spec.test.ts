@@ -318,21 +318,14 @@ test("a branch follows the first comparison that holds, each comparison is exact
   assert.equal(pick("greater_than", 3, 4), "then");
   assert.equal(pick("greater_than", 3, 3), "other");
   assert.equal(pick("greater_than", 3, "9"), "other", "an order needs two numbers");
-  assert.equal(
-    chooseEdge(branchNode([when("exists")]), null, outputs(null)),
-    "then",
-    "a present null exists",
-  );
+  assert.equal(chooseEdge(branchNode([when("exists")]), null, outputs(null)), "then", "a present null exists");
   assert.equal(chooseEdge(branchNode([when("exists", undefined, "/gone")]), null, outputs(1)), "other");
   assert.equal(
     chooseEdge(branchNode([when("not_equals", 1, "/gone")]), null, outputs(1)),
     "other",
     "a comparison against a missing value does not hold",
   );
-  assert.equal(
-    chooseEdge(branchNode([when("equals", 1, "/gone")]), null, outputs(1)),
-    "other",
-  );
+  assert.equal(chooseEdge(branchNode([when("equals", 1, "/gone")]), null, outputs(1)), "other");
   const first = branchNode([
     { ...when("equals", 5), to: "other" },
     { ...when("greater_than", 1), to: "then" },
@@ -359,7 +352,10 @@ test("the parser refuses a malformed branch, and the same branch with a valid sh
     ["a case to a node that is not a successor", gate([{ ...when("equals", 1), to: "read" }])],
     ["a case to a node that does not exist", gate([{ ...when("equals", 1), to: "ghost" }])],
     ["a default that is not a successor", gate([when("equals", 1)], { default: "start" })],
-    ["a case that reads a node that is not a predecessor", gate([{ ...when("equals", 1), read: { source: "node", node: "then", pointer: "" } }])],
+    [
+      "a case that reads a node that is not a predecessor",
+      gate([{ ...when("equals", 1), read: { source: "node", node: "then", pointer: "" } }]),
+    ],
     ["a bad pointer", gate([when("equals", 1, "count")])],
     ["an extra key on a case", gate([{ ...when("equals", 1), extra: true }])],
     ["an extra key on the node", gate([when("equals", 1)], { default: "other", expression: "a == b" })],
@@ -384,7 +380,12 @@ test("a node after a branch with two incoming edges is refused, and the same sha
         {
           ...joined,
           nodes: deeper,
-          edges: [...joined.edges, { from: "then", to: "mid" }, { from: "mid", to: "join" }, { from: "other", to: "join" }],
+          edges: [
+            ...joined.edges,
+            { from: "then", to: "mid" },
+            { from: "mid", to: "join" },
+            { from: "other", to: "join" },
+          ],
         },
         apps,
       ),
@@ -411,7 +412,10 @@ test("a node after a branch with two incoming edges is refused, and the same sha
 test("a delay lasts from one minute to 30 days, and an approval takes no other key", () => {
   const waits = (node: Record<string, unknown>) => ({
     version: 1,
-    nodes: [{ id: "start", kind: "trigger.manual" }, { id: "wait", ...node }],
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "wait", ...node },
+    ],
     edges: [{ from: "start", to: "wait" }],
   });
   for (const minutes of [1, 60, 43_200]) {

@@ -669,6 +669,13 @@ export const migrations = [
       FOREIGN KEY (org_id, flow_id, version) REFERENCES flow_version(org_id, flow_id, version)
     ) STRICT;
   `,
+  `
+    ALTER TABLE flow_step ADD COLUMN wake_at INTEGER;
+    ALTER TABLE flow_step ADD COLUMN decision TEXT CHECK (decision IN ('approved', 'denied'));
+    ALTER TABLE flow_step ADD COLUMN decided_by TEXT;
+    ALTER TABLE flow_step ADD COLUMN decided_at INTEGER;
+    CREATE INDEX flow_step_due_delay ON flow_step (wake_at) WHERE state = 'waiting' AND wake_at IS NOT NULL;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

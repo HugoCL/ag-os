@@ -79,7 +79,9 @@ const usage = `Uso:
   agos flow runs <flow-id>
   agos flow show <run-id>
   agos flow retry <run-id>
-  agos flow drop <run-id>`;
+  agos flow drop <run-id>
+  agos flow approve <run-id>
+  agos flow deny <run-id>`;
 
 function jsonValue(text: string): JsonValue {
   let value: unknown;
@@ -309,6 +311,12 @@ function command([group, action, ...args]: string[]): Invoke {
       break;
     case "flow drop":
       if (args.length === 1 && first) return (api) => api.flowDrop(first);
+      break;
+    case "flow approve":
+      if (args.length === 1 && first) return (api) => api.flowApprove(first);
+      break;
+    case "flow deny":
+      if (args.length === 1 && first) return (api) => api.flowDeny(first);
       break;
     case "observations list":
       return (api) => api.listObservations(observationPage(args));

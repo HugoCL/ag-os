@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
-import type { ExitReason, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/protocol";
+import type { ExitReason, FlowRunView, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/protocol";
 import { DriverInterrupted, GuestError, GuestMethodNotFound, InvokeTimeout, StoreInputError } from "@ag-os/protocol";
 import { Audit } from "./audit.ts";
 import { effectiveRequirements, mcpSource, recordRequirements } from "./data-requirements.ts";
@@ -3381,4 +3381,518 @@ test("an enable that rolls back keeps the turn the floor held", async (t) => {
   await store.flows.pump();
   assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
   assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+});
+
+const gated = (source: string, target: string) => ({
+  version: 1,
+  nodes: [
+    { id: "start", kind: "trigger.manual" },
+    { id: "count", kind: "app.invoke", appId: source, method: "count", arguments: [] },
+    {
+      id: "gate",
+      kind: "branch",
+      cases: [{ read: { source: "node", node: "count", pointer: "/n" }, compare: "greater_than", value: 2, to: "big" }],
+      default: "small",
+    },
+    { id: "big", kind: "app.invoke", appId: target, method: "big", arguments: [] },
+    { id: "bigTail", kind: "app.invoke", appId: target, method: "bigTail", arguments: [] },
+    { id: "small", kind: "app.invoke", appId: target, method: "small", arguments: [] },
+    { id: "smallTail", kind: "app.invoke", appId: target, method: "smallTail", arguments: [] },
+  ],
+  edges: [
+    { from: "start", to: "count" },
+    { from: "count", to: "gate" },
+    { from: "gate", to: "big" },
+    { from: "big", to: "bigTail" },
+    { from: "gate", to: "small" },
+    { from: "small", to: "smallTail" },
+  ],
+});
+
+/** A manual trigger, one waiting node, and an App call that must not run until the wait ends. */
+const waits = (node: Record<string, unknown>, appId: string) => ({
+  version: 1,
+  nodes: [
+    { id: "start", kind: "trigger.manual" },
+    { id: "wait", ...node },
+    { id: "after", kind: "app.invoke", appId, method: "after", arguments: [] },
+  ],
+  edges: [
+    { from: "start", to: "wait" },
+    { from: "wait", to: "after" },
+  ],
+});
+const delayed = (appId: string, minutes = 1) => waits({ kind: "delay", minutes }, appId);
+const asking = (appId: string) => waits({ kind: "approval" }, appId);
+const stepOf = (run: FlowRunView, nodeId: string) => run.steps.find((s) => s.nodeId === nodeId);
+/** The recorded states of one step, from the audit log. */
+const recorded = (events: { detail?: unknown }[], nodeId: string) =>
+  events
+    .map((event) => event.detail as { nodeId?: string; state?: string })
+    .filter((detail) => detail.nodeId === nodeId)
+    .map((detail) => detail.state);
+
+test("a branch runs the edge it picked, skips the steps only the other edge reaches, and the run records them", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const source = app("Lista");
+  const target = app("Destino");
+  let n = 3;
+  store.flows.bind(async (_scope, appId, method, args, _actor, onInvocation) => {
+    onInvocation("id");
+    calls.push({ appId, method, args });
+    return done(method === "count" ? { n } : { method }, "id");
+  });
+  const flow = store.flows.create(org, workspace.id, "Bifurca", gated(source.id, target.id));
+  await store.flows.enable(org, flow.id);
+  const big = await store.flows.run(org, flow.id, null);
+  assert.equal(big.state, "done");
+  assert.deepEqual(
+    big.steps.map((step) => [step.nodeId, step.state]),
+    [
+      ["start", "done"],
+      ["count", "done"],
+      ["gate", "done"],
+      ["big", "done"],
+      ["bigTail", "done"],
+      ["small", "skipped"],
+      ["smallTail", "skipped"],
+    ],
+  );
+  assert.deepEqual(stepOf(big, "gate")?.output, { edge: "big" });
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["count", "big", "bigTail"],
+  );
+  n = 1;
+  calls.length = 0;
+  const small = await store.flows.run(org, flow.id, null);
+  assert.equal(small.state, "done");
+  assert.deepEqual(
+    small.steps.map((step) => step.state),
+    ["done", "done", "done", "skipped", "skipped", "done", "done"],
+  );
+  assert.deepEqual(stepOf(small, "gate")?.output, { edge: "small" });
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["count", "small", "smallTail"],
+  );
+  const skipped = store
+    .listAudit(org, { kind: "flow.step" })
+    .filter((event) => (event.detail as { state?: string }).state === "skipped");
+  assert.equal(skipped.length, 4, "each skipped step is in the audit log");
+});
+
+test("a branch with no case that holds and no default follows no edge, and the run still finishes", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const source = app("Lista");
+  const target = app("Destino");
+  store.flows.bind(async (_scope, appId, method, args, _actor, onInvocation) => {
+    onInvocation("id");
+    calls.push({ appId, method, args });
+    return done({ n: 0 }, "id");
+  });
+  const spec = gated(source.id, target.id);
+  const { default: _unused, ...gate } = spec.nodes[2] as Record<string, unknown>;
+  spec.nodes[2] = gate as never;
+  const flow = store.flows.create(org, workspace.id, "Sin camino", spec);
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.equal(run.state, "done");
+  assert.deepEqual(stepOf(run, "gate")?.output, { edge: null });
+  assert.deepEqual(
+    run.steps.filter((step) => step.state === "skipped").map((step) => step.nodeId),
+    ["big", "bigTail", "small", "smallTail"],
+  );
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["count"],
+  );
+});
+
+test("a branch reads the run input, and a case that reads a missing value does not hold", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const target = app("Destino");
+  const spec = {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      {
+        id: "gate",
+        kind: "branch",
+        cases: [{ read: { source: "input", pointer: "/flag" }, compare: "equals", value: true, to: "yes" }],
+        default: "no",
+      },
+      { id: "yes", kind: "app.invoke", appId: target.id, method: "yes", arguments: [] },
+      { id: "no", kind: "app.invoke", appId: target.id, method: "no", arguments: [] },
+    ],
+    edges: [
+      { from: "start", to: "gate" },
+      { from: "gate", to: "yes" },
+      { from: "gate", to: "no" },
+    ],
+  };
+  const flow = store.flows.create(org, workspace.id, "Entrada", spec);
+  await store.flows.enable(org, flow.id);
+  await store.flows.run(org, flow.id, { flag: true });
+  await store.flows.run(org, flow.id, { flag: "true" });
+  await store.flows.run(org, flow.id, {});
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["yes", "no", "no"],
+  );
+});
+
+test("a delay waits, survives a restart, and wakes once when its minute passes", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const { store, org, workspace, app, path, db, stop } = fixture(t, () => now);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Espera", delayed(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.equal(run.state, "waiting");
+  assert.equal(stepOf(run, "wait")?.state, "waiting");
+  assert.equal(stepOf(run, "wait")?.until, new Date(now + 60_000).toISOString());
+  assert.equal(stepOf(run, "after")?.state, "ready");
+  now += 59_999;
+  await store.flows.pump();
+  assert.equal(store.flows.show(org, run.id).state, "waiting");
+
+  await stop();
+  const calls: string[] = [];
+  const restarted = new Store(path, { freeDiskFraction: () => 1, clock: () => now });
+  t.after(() => restarted.close());
+  restarted.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    onInvocation("id");
+    calls.push(method);
+    return done(method, "id");
+  });
+  restarted.flows.recover();
+  await restarted.flows.pump();
+  assert.equal(restarted.flows.show(org, run.id).state, "waiting", "one millisecond early after the restart");
+  assert.equal(calls.length, 0);
+  now += 1;
+  await Promise.all([restarted.flows.pump(), restarted.flows.pump()]);
+  const finished = restarted.flows.show(org, run.id);
+  assert.equal(finished.state, "done");
+  assert.deepEqual(calls, ["after"]);
+  assert.equal(stepOf(finished, "wait")?.state, "done");
+  assert.deepEqual(recorded(restarted.listAudit(org, { kind: "flow.step" }), "wait"), ["waiting", "done"]);
+  await restarted.flows.pump();
+  assert.deepEqual(calls, ["after"]);
+  assert.equal(Number(db.prepare("SELECT count(*) AS n FROM flow_step WHERE state = 'waiting'").get()?.n), 0);
+});
+
+test("a delay that another scan already woke is not woken twice", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const { store, org, workspace, app, calls, db } = fixture(t, () => now);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Espera", delayed(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  now += 60_000;
+  // Another connection finishes the wait between this scan's read of the due step and its write.
+  const prepare = DatabaseSync.prototype.prepare;
+  let raced = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (!sql.startsWith("SELECT") || !sql.includes("wake_at <= ?")) return statement;
+    const all = statement.all.bind(statement) as StatementSync["all"];
+    statement.all = ((...args: never[]) => {
+      const rows = all(...args);
+      raced += rows.length;
+      db.prepare("UPDATE flow_step SET state = 'done' WHERE state = 'waiting'").run();
+      return rows;
+    }) as StatementSync["all"];
+    return statement;
+  });
+  await store.flows.pump();
+  assert.ok(raced > 0, "the scan found the due step before the other connection finished it");
+  assert.equal(store.flows.show(org, run.id).state, "done");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+  assert.deepEqual(
+    recorded(store.listAudit(org, { kind: "flow.step" }), "wait"),
+    ["waiting"],
+    "the lost scan wrote nothing for the step",
+  );
+});
+
+test("an approval waits for the owner, who approves it, and the next step runs once", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Pide", asking(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.equal(run.state, "waiting");
+  assert.equal(stepOf(run, "wait")?.state, "waiting");
+  assert.equal(stepOf(run, "wait")?.decision, null);
+  assert.equal(calls.length, 0);
+  assert.equal(store.listActions(org, workspace.id).length, 0, "an approval is not a row of the action table");
+  const approved = await store.flows.approve(org, run.id);
+  assert.equal(approved.state, "done");
+  assert.equal(stepOf(approved, "wait")?.state, "done");
+  assert.equal(stepOf(approved, "wait")?.decision, "approved");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+  const event = store.listAudit(org, { kind: "flow.approve" });
+  assert.equal(event.length, 1);
+  assert.equal(event[0]?.actorId, "local-owner");
+  assert.equal(event[0]?.subjectId, stepOf(approved, "wait")?.id);
+});
+
+test("a denied approval fails the step and the run and leaves the rest unrun", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Rechaza", asking(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  const denied = await store.flows.deny(org, run.id);
+  assert.equal(denied.state, "failed");
+  assert.equal(stepOf(denied, "wait")?.state, "failed");
+  assert.equal(stepOf(denied, "wait")?.decision, "denied");
+  assert.equal(stepOf(denied, "after")?.state, "ready");
+  assert.equal(calls.length, 0);
+  assert.equal(store.listAudit(org, { kind: "flow.deny" }).length, 1);
+  await store.flows.pump();
+  assert.equal(calls.length, 0);
+});
+
+test("only the owner decides an approval, and the owner's same decision succeeds after each refusal", async (t) => {
+  const { store, org, workspace, app, calls, member } = fixture(t);
+  const target = app("Destino");
+  const asked = store.flows.create(org, workspace.id, "Pide", asking(target.id));
+  const waited = store.flows.create(org, workspace.id, "Espera", delayed(target.id));
+  await store.flows.enable(org, asked.id);
+  await store.flows.enable(org, waited.id);
+
+  const first = await store.flows.run(org, asked.id, null);
+  await assert.rejects(store.flows.approve(member, first.id), /no está disponible/);
+  assert.equal(store.flows.show(org, first.id).state, "waiting", "the refusal changed nothing");
+  assert.equal((await store.flows.approve(org, first.id)).state, "done");
+
+  const second = await store.flows.run(org, asked.id, null);
+  await assert.rejects(store.flows.deny(member, second.id), /no está disponible/);
+  assert.equal(store.flows.show(org, second.id).state, "waiting");
+  assert.equal((await store.flows.deny(org, second.id)).state, "failed");
+
+  const again = await store.flows.run(org, asked.id, null);
+  assert.equal((await store.flows.approve(org, again.id)).state, "done");
+  await assert.rejects(store.flows.approve(org, again.id), /no espera una aprobación/);
+  await assert.rejects(store.flows.deny(org, again.id), /no espera una aprobación/);
+  assert.equal(
+    stepOf(store.flows.show(org, again.id), "wait")?.decision,
+    "approved",
+    "a late decision changes nothing",
+  );
+
+  const delay = await store.flows.run(org, waited.id, null);
+  await assert.rejects(store.flows.approve(org, delay.id), /no espera una aprobación/);
+  assert.equal(store.flows.show(org, delay.id).state, "waiting");
+  const control = await store.flows.run(org, asked.id, null);
+  assert.equal((await store.flows.approve(org, control.id)).state, "done", "the control: the same call on an approval");
+
+  await assert.rejects(store.flows.approve(org, "no-such-run"), /no está disponible/);
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after", "after", "after"],
+  );
+  assert.equal(
+    store.listAudit(org, { kind: "flow.approve" }).length + store.listAudit(org, { kind: "flow.deny" }).length,
+    4,
+    "a refused decision is not audited as a decision",
+  );
+});
+
+test("two decisions at once apply one, and the next step runs once", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Doble", asking(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  const results = await Promise.allSettled([
+    store.flows.approve(org, run.id),
+    store.flows.approve(org, run.id),
+    store.flows.deny(org, run.id),
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(store.flows.show(org, run.id).state, "done");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+});
+
+test("a waiting run is not in flight, and the waiting bound is 100 runs", async (t) => {
+  const { store, org, workspace, app, calls } = fixture(t);
+  const target = app("Destino");
+  const busy = app("Ocupada");
+  store.flows.bind(async (_scope, appId, method, args, _actor, onInvocation) => {
+    onInvocation("id");
+    calls.push({ appId, method, args });
+    return appId === busy.id ? { status: "busy" } : done(method, "id");
+  });
+  const asked = store.flows.create(org, workspace.id, "Pide", asking(target.id));
+  await store.flows.enable(org, asked.id);
+  const runs = [];
+  for (let i = 0; i < MAX_IN_FLIGHT + 2; i += 1) runs.push(await store.flows.run(org, asked.id, null));
+  assert.equal(runs.length, 12, "twelve waiting runs are more than the ten in flight");
+  const stuck = store.flows.create(org, workspace.id, "Atascada", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "stuck", kind: "app.invoke", appId: busy.id, method: "stuck", arguments: [] },
+    ],
+    edges: [{ from: "start", to: "stuck" }],
+  });
+  await store.flows.enable(org, stuck.id);
+  for (let i = 0; i < MAX_IN_FLIGHT; i += 1) {
+    assert.equal((await store.flows.run(org, stuck.id, null)).state, "active");
+  }
+  await assert.rejects(store.flows.run(org, stuck.id, null), /flow_busy/, "the eleventh in flight");
+  store.flows.disable(org, stuck.id);
+  // 12 waiting runs and 10 paused ones are 22 of the 100.
+  for (let i = 22; i < 100; i += 1) runs.push(await store.flows.run(org, asked.id, null));
+  await assert.rejects(store.flows.run(org, asked.id, null), /flow_busy/, "the 101st waiting run");
+  const first = runs[0];
+  assert.ok(first);
+  assert.equal((await store.flows.approve(org, first.id)).state, "done");
+  assert.equal((await store.flows.run(org, asked.id, null)).state, "waiting", "a decided run frees a place");
+});
+
+test("a woken run waits its turn paused when the workspace is full, and resumes when a slot frees", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const { store, org, workspace, app, calls } = fixture(t, () => now);
+  const target = app("Destino");
+  const busy = app("Ocupada");
+  store.flows.bind(async (_scope, appId, method, args, _actor, onInvocation) => {
+    onInvocation("id");
+    calls.push({ appId, method, args });
+    return appId === busy.id ? { status: "busy" } : done(method, "id");
+  });
+  const sleeper = store.flows.create(org, workspace.id, "Duerme", delayed(target.id));
+  await store.flows.enable(org, sleeper.id);
+  const sleeping = await store.flows.run(org, sleeper.id, null);
+  const stuck = store.flows.create(org, workspace.id, "Atascada", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "stuck", kind: "app.invoke", appId: busy.id, method: "stuck", arguments: [] },
+    ],
+    edges: [{ from: "start", to: "stuck" }],
+  });
+  await store.flows.enable(org, stuck.id);
+  for (let i = 0; i < MAX_IN_FLIGHT; i += 1) await store.flows.run(org, stuck.id, null);
+  now += 60_000;
+  await store.flows.pump();
+  assert.equal(store.flows.show(org, sleeping.id).state, "paused", "the wake found the ten slots taken");
+  assert.equal(stepOf(store.flows.show(org, sleeping.id), "wait")?.state, "done");
+  assert.equal(
+    calls.some((call) => call.method === "after"),
+    false,
+  );
+  store.flows.disable(org, stuck.id);
+  await store.flows.pump();
+  assert.equal(store.flows.show(org, sleeping.id).state, "done");
+  assert.equal(calls.filter((call) => call.method === "after").length, 1);
+});
+
+test("disabling a flow admits no step after an approval or a delay, and enabling it continues", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const { store, org, workspace, app, calls } = fixture(t, () => now);
+  const target = app("Destino");
+  const asked = store.flows.create(org, workspace.id, "Pide", asking(target.id));
+  const slept = store.flows.create(org, workspace.id, "Duerme", delayed(target.id));
+  await store.flows.enable(org, asked.id);
+  await store.flows.enable(org, slept.id);
+  const approval = await store.flows.run(org, asked.id, null);
+  const delay = await store.flows.run(org, slept.id, null);
+  store.flows.disable(org, asked.id);
+  store.flows.disable(org, slept.id);
+  assert.equal(store.flows.show(org, approval.id).state, "paused");
+  assert.equal(stepOf(store.flows.show(org, approval.id), "wait")?.state, "waiting");
+  const decided = await store.flows.approve(org, approval.id);
+  assert.equal(decided.state, "paused", "a decision does not admit the next step of a disabled flow");
+  assert.equal(stepOf(decided, "wait")?.state, "done");
+  assert.equal(stepOf(decided, "after")?.state, "ready");
+  now += 120_000;
+  await store.flows.pump();
+  assert.equal(
+    stepOf(store.flows.show(org, delay.id), "wait")?.state,
+    "waiting",
+    "a disabled flow's delay does not wake",
+  );
+  assert.equal(calls.length, 0);
+  await store.flows.enable(org, asked.id);
+  await store.flows.enable(org, slept.id);
+  await store.flows.pump();
+  assert.equal(store.flows.show(org, approval.id).state, "done");
+  assert.equal(store.flows.show(org, delay.id).state, "done");
+  assert.equal(calls.length, 2);
+});
+
+test("a paused run that waits can be dropped, and a run that is only waiting cannot", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Espera", delayed(target.id, 5));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  assert.throws(() => store.flows.drop(org, run.id), /no está en pausa/);
+  store.flows.disable(org, flow.id);
+  const dropped = store.flows.drop(org, run.id);
+  assert.equal(dropped.state, "failed");
+  assert.equal(stepOf(dropped, "wait")?.state, "failed");
+});
+
+test("a delay wake that cannot read retries on the backoff without rejecting, and stops on close", async (t) => {
+  const f = fixture(t, Date.now, { timers: true });
+  const { store, db, org, workspace, app, calls, stop } = f;
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Espera", delayed(target.id));
+  await store.flows.enable(org, flow.id);
+  const run = await store.flows.run(org, flow.id, null);
+  db.prepare("UPDATE flow_step SET wake_at = 1 WHERE state = 'waiting'").run();
+  const prepare = DatabaseSync.prototype.prepare;
+  let reads = 0;
+  let refuse = true;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (sql.startsWith("SELECT") && sql.includes("wake_at <= ?")) {
+      reads++;
+      if (refuse) throw new Error("wake read refused");
+    }
+    return prepare.call(this, sql);
+  });
+  const unhandled: unknown[] = [];
+  const capture = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", capture);
+  t.after(() => process.off("unhandledRejection", capture));
+  const logs = t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  store.flows.pumpInBackground();
+  await flush();
+  assert.equal(reads, 1);
+  assert.equal(logs.mock.calls.length, 1);
+  assert.equal(store.flows.show(org, run.id).state, "waiting");
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  await flush();
+  assert.equal(reads, 2);
+  refuse = false;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[1]);
+  for (let turn = 0; turn < 20 && store.flows.show(org, run.id).state !== "done"; turn++) await flush();
+  assert.equal(store.flows.show(org, run.id).state, "done");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+  const settled = reads;
+  await stop();
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(reads, settled, "nothing reads after close");
+  await assert.rejects(store.flows.pump(), /deteniendo/);
+  assert.deepEqual(unhandled, []);
 });
