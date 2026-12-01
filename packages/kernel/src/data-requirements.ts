@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { Identity } from "@ag-os/protocol";
+import type { Identity, JsonValue, OrgId, UserId } from "@ag-os/protocol";
+import { Audit } from "./audit.ts";
 import { enabled, granted, key, type PolicySnapshot } from "./chat-sources.ts";
 import { resourceType } from "./resources.ts";
 
@@ -206,6 +207,17 @@ export function requirementGraph(db: DatabaseSync, orgId: string): RequirementGr
     if (write && !resourceType(grant.type as string)?.perApp) append(edges, resource, app);
   }
 
+  const links = db
+    .prepare(
+      `SELECT upstream_app_id AS upstream, downstream_app_id AS downstream FROM flow_link
+       WHERE org_id = ? ORDER BY recorded_at, rowid`,
+    )
+    .all(orgId);
+  for (const link of links) {
+    // Y's effective requirements include X's, so the walk from the downstream App reaches the upstream App.
+    append(edges, node("app", link.downstream as string), node("app", link.upstream as string));
+  }
+
   const memo = new Map<string, readonly Requirement[]>();
   const reachable = (start: string): readonly Requirement[] => {
     const known = memo.get(start);
@@ -240,3 +252,139 @@ export const effectiveRequirements = (db: DatabaseSync, orgId: string, appId: st
 
 export const resourceRequirements = (db: DatabaseSync, orgId: string, resourceId: string) =>
   requirementGraph(db, orgId).resource(resourceId);
+
+export type GrowthEvent =
+  | { kind: "grant"; appId: string; resourceId: string; type: string; methods: readonly string[] }
+  | { kind: "seed"; resourceId: string }
+  | { kind: "flow-link"; upstreamAppId: string; downstreamAppId: string }
+  | { kind: "sourced-flow"; appIds: readonly string[] };
+
+type GrantRow = { appId: string; resourceId: string; type: string; methods: string };
+
+const grantRows = (db: DatabaseSync, orgId: string) =>
+  db
+    .prepare(
+      `SELECT g.app_id AS appId, g.resource_id AS resourceId, g.methods, r.type FROM capability_grant g
+       JOIN resource r ON r.org_id = g.org_id AND r.id = g.resource_id WHERE g.org_id = ?`,
+    )
+    .all(orgId) as GrantRow[];
+
+const readersOf = (rows: readonly GrantRow[], resourceId: string) =>
+  rows
+    .filter((row) => row.resourceId === resourceId && access(row.type, JSON.parse(row.methods) as string[]).read)
+    .map((row) => row.appId);
+
+const sharedWritesOf = (rows: readonly GrantRow[], appId: string) =>
+  rows
+    .filter(
+      (row) =>
+        row.appId === appId &&
+        access(row.type, JSON.parse(row.methods) as string[]).write &&
+        !resourceType(row.type)?.perApp,
+    )
+    .map((row) => row.resourceId);
+
+const downstreamOf = (db: DatabaseSync, orgId: string, appId: string) =>
+  db
+    .prepare("SELECT downstream_app_id AS id FROM flow_link WHERE org_id = ? AND upstream_app_id = ?")
+    .all(orgId, appId)
+    .map((row) => row.id as string);
+
+/** The Apps whose effective requirements can grow from this event. It does not compute the requirements. */
+function affectedApps(db: DatabaseSync, orgId: string, event: GrowthEvent): string[] {
+  const grants = grantRows(db, orgId);
+  const start: string[] = [];
+  switch (event.kind) {
+    case "grant": {
+      const { read, write } = access(event.type, event.methods);
+      if (read) start.push(event.appId);
+      if (write && !resourceType(event.type)?.perApp) start.push(...readersOf(grants, event.resourceId));
+      break;
+    }
+    case "seed":
+      start.push(...readersOf(grants, event.resourceId));
+      break;
+    case "flow-link":
+      start.push(event.downstreamAppId);
+      break;
+    case "sourced-flow":
+      start.push(...event.appIds);
+      break;
+    default: {
+      const unreachable: never = event;
+      return unreachable;
+    }
+  }
+  const seen = new Set<string>();
+  const queue = [...start];
+  for (const appId of queue) {
+    if (seen.has(appId)) continue;
+    seen.add(appId);
+    for (const resourceId of sharedWritesOf(grants, appId)) queue.push(...readersOf(grants, resourceId));
+    queue.push(...downstreamOf(db, orgId, appId));
+  }
+  return [...seen];
+}
+
+const requirementKeys = (requirements: readonly Requirement[]) => new Set(requirements.map(identity));
+
+const endSessions = (db: DatabaseSync, orgId: string, appId: string) => {
+  const sessions = db
+    .prepare(
+      `SELECT s.user_id AS userId, p.origin, p.app_id AS appId FROM app_session s
+       JOIN app_publication p ON p.org_id = s.org_id AND p.id = s.publication_id
+       WHERE s.org_id = ? AND p.app_id = ?`,
+    )
+    .all(orgId, appId);
+  db.prepare(
+    `DELETE FROM app_session WHERE org_id = ? AND publication_id IN
+       (SELECT id FROM app_publication WHERE org_id = ? AND app_id = ?)`,
+  ).run(orgId, orgId, appId);
+  db.prepare(
+    `DELETE FROM app_handoff WHERE org_id = ? AND publication_id IN
+       (SELECT id FROM app_publication WHERE org_id = ? AND app_id = ?)`,
+  ).run(orgId, orgId, appId);
+  db.prepare(
+    `DELETE FROM app_link_attempt WHERE org_id = ? AND publication_id IN
+       (SELECT id FROM app_publication WHERE org_id = ? AND app_id = ?)`,
+  ).run(orgId, orgId, appId);
+  const audit = new Audit(db);
+  for (const session of sessions) {
+    audit.append(
+      orgId as OrgId,
+      "app_session.end",
+      session.appId as string,
+      { origin: session.origin as string, reason: "requirements" } as JsonValue,
+      session.userId as UserId,
+    );
+  }
+};
+
+/**
+ * Handles one growth event. The caller mutates inside `mutate`. This finds the Apps that can be affected, asks
+ * `effectiveRequirements` before and after, and bumps the requirement version of each App whose set grew. It ends
+ * those Apps' sessions. It does not compute a requirement set of its own and it does not know about live views.
+ */
+export function applyGrowth(
+  db: DatabaseSync,
+  orgId: string,
+  event: GrowthEvent,
+  mutate: () => void,
+): readonly string[] {
+  const apps = affectedApps(db, orgId, event);
+  const before = new Map(apps.map((appId) => [appId, requirementKeys(effectiveRequirements(db, orgId, appId))]));
+  mutate();
+  const bumped: string[] = [];
+  for (const appId of apps) {
+    const after = requirementKeys(effectiveRequirements(db, orgId, appId));
+    const prior = before.get(appId) ?? new Set<string>();
+    if ([...after].every((key) => prior.has(key))) continue;
+    db.prepare("UPDATE app SET requirement_version = requirement_version + 1 WHERE org_id = ? AND id = ?").run(
+      orgId,
+      appId,
+    );
+    endSessions(db, orgId, appId);
+    bumped.push(appId);
+  }
+  return bumped;
+}

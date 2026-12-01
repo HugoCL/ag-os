@@ -10,6 +10,7 @@ import type {
   AuditCheckpoint,
   AuditFilter,
   BundleFile,
+  FlowApi,
   IdentityApi,
   JsonValue,
   ObservationPage,
@@ -69,7 +70,28 @@ const usage = `Uso:
   agos audit list [--actor <id>] [--kind <tipo>] [--since <fecha ISO>] [--until <fecha ISO>]
   agos audit checkpoint
   agos audit verify [--checkpoint <archivo JSON>]
-  agos audit prune`;
+  agos audit prune
+  agos flow create <workspace-id> <nombre> <spec JSON>
+  agos flow update <flow-id> <spec JSON>
+  agos flow enable <flow-id> [versión]
+  agos flow disable <flow-id>
+  agos flow run <flow-id> [entrada JSON]
+  agos flow runs <flow-id>
+  agos flow show <run-id>
+  agos flow retry <run-id>
+  agos flow drop <run-id>`;
+
+function jsonValue(text: string): JsonValue {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error("El valor debe ser JSON.");
+  }
+  const parsed = parseJsonValue(value);
+  if (!parsed.ok) throw new Error("El valor debe ser JSON.");
+  return parsed.value;
+}
 
 function jsonArgs(text: string | undefined): JsonValue[] {
   if (text === undefined) return [];
@@ -97,7 +119,7 @@ function bundleFiles(paths: string[]): BundleFile[] {
   });
 }
 
-type Api = StoreApi & ProcessApi & IdentityApi;
+type Api = StoreApi & ProcessApi & IdentityApi & FlowApi;
 type Invoke = (api: ReturnType<typeof newWebSocketRpcSession<Api>>) => PromiseLike<unknown>;
 
 function admin(action: (api: Pick<RpcStub<AdminApi>, keyof AdminApi>) => PromiseLike<unknown>): Invoke {
@@ -255,6 +277,38 @@ function command([group, action, ...args]: string[]): Invoke {
       break;
     case "audit prune":
       if (args.length === 0) return admin((api) => api.pruneAudit());
+      break;
+    case "flow create":
+      if (args.length === 3 && first && second && third)
+        return (api) => api.flowCreate(first, second, jsonValue(third));
+      break;
+    case "flow update":
+      if (args.length === 2 && first && second) return (api) => api.flowUpdate(first, jsonValue(second));
+      break;
+    case "flow enable":
+      if (args.length === 1 && first) return (api) => api.flowEnable(first);
+      if (args.length === 2 && first && second && Number.isSafeInteger(Number(second))) {
+        return (api) => api.flowEnable(first, Number(second));
+      }
+      break;
+    case "flow disable":
+      if (args.length === 1 && first) return (api) => api.flowDisable(first);
+      break;
+    case "flow run":
+      if (args.length === 1 && first) return (api) => api.flowRun(first, null);
+      if (args.length === 2 && first && second) return (api) => api.flowRun(first, jsonValue(second));
+      break;
+    case "flow runs":
+      if (args.length === 1 && first) return (api) => api.flowRuns(first);
+      break;
+    case "flow show":
+      if (args.length === 1 && first) return (api) => api.flowShow(first);
+      break;
+    case "flow retry":
+      if (args.length === 1 && first) return (api) => api.flowRetry(first);
+      break;
+    case "flow drop":
+      if (args.length === 1 && first) return (api) => api.flowDrop(first);
       break;
     case "observations list":
       return (api) => api.listObservations(observationPage(args));

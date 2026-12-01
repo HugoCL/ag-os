@@ -9,10 +9,12 @@ import { StoreInputError } from "@ag-os/protocol";
 import type { AppDrafts } from "./app-drafts.ts";
 import { key, type PolicySnapshot, type Source } from "./chat-sources.ts";
 import {
+  applyGrowth,
   effectiveRequirements,
   mcpSource,
   type Recipient,
   type Requirement,
+  recordRequirements,
   requirementGraph,
   requirementsOf,
   resourceRequirements,
@@ -848,4 +850,111 @@ test("upgrading adds the grant lookup indexes without touching existing grants",
       .join(" ");
   assert.match(plan("app_id"), /capability_grant_by_app \(org_id=\? AND app_id=\?\)/);
   assert.match(plan("resource_id"), /capability_grant_by_resource \(org_id=\? AND resource_id=\?\)/);
+});
+
+const versionOf = (db: DatabaseSync, appId: string) =>
+  db.prepare("SELECT requirement_version AS version FROM app WHERE id = ?").get(appId)?.version as number;
+
+const flowRow = (db: DatabaseSync, orgId: string, workspaceId: string, id: string) => {
+  db.prepare(
+    `INSERT INTO flow (org_id, id, workspace_id, name, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 0, 1, 1)`,
+  ).run(orgId, id, workspaceId, id);
+};
+
+test("one growth helper bumps an App only when a grant, a seed, a flow link, or a sourced flow grows its requirements", (t) => {
+  const f = fixture(t);
+  const { appId: writer } = sourcedApp(f);
+  const own = requirementsOf(f.db, f.org, { kind: "app", id: writer });
+  const shared = kvResource(f);
+  const reader = plainApp(f, "Lectora");
+  f.store.createGrant(f.owner, reader.id, shared.id, "IN", ["get"]);
+  assert.equal(versionOf(f.db, reader.id), 0, "control: a read of a clean resource does not grow");
+  const rowsBefore = requirementsOf(f.db, f.org, { kind: "app", id: reader.id }).length;
+
+  f.store.createGrant(f.owner, writer, shared.id, "OUT", ["put"]);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, reader.id), own);
+  assert.equal(versionOf(f.db, reader.id), 1);
+  assert.equal(
+    requirementsOf(f.db, f.org, { kind: "app", id: reader.id }).length,
+    rowsBefore,
+    "no requirement rows are copied",
+  );
+
+  const seeded = plainApp(f, "Semilla");
+  const box = kvResource(f);
+  f.store.createGrant(f.owner, seeded.id, box.id, "IN", ["get"]);
+  assert.equal(versionOf(f.db, seeded.id), 0);
+  applyGrowth(f.db, f.org, { kind: "seed", resourceId: box.id }, () => {
+    recordRequirements(f.db, f.org, { kind: "resource", id: box.id }, own);
+  });
+  assert.deepEqual(effectiveRequirements(f.db, f.org, seeded.id), own);
+  assert.equal(versionOf(f.db, seeded.id), 1);
+
+  const downstream = plainApp(f, "Abajo");
+  flowRow(f.db, f.org, f.workspace.id, "flow");
+  applyGrowth(f.db, f.org, { kind: "flow-link", upstreamAppId: writer, downstreamAppId: downstream.id }, () => {
+    f.db
+      .prepare(
+        `INSERT INTO flow_link (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
+         VALUES (?, ?, ?, 'flow', 1, 1)`,
+      )
+      .run(f.org, writer, downstream.id);
+  });
+  assert.deepEqual(effectiveRequirements(f.db, f.org, downstream.id), own);
+  assert.equal(versionOf(f.db, downstream.id), 1);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, writer), own, "control: no link runs back to the upstream App");
+
+  const sourced = plainApp(f, "Encendida");
+  flowRow(f.db, f.org, f.workspace.id, "sourced");
+  applyGrowth(f.db, f.org, { kind: "sourced-flow", appIds: [sourced.id] }, () => {
+    f.db
+      .prepare(
+        `INSERT INTO flow_link (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
+         VALUES (?, ?, ?, 'sourced', 1, 1)`,
+      )
+      .run(f.org, writer, sourced.id);
+  });
+  assert.deepEqual(effectiveRequirements(f.db, f.org, sourced.id), own);
+  assert.equal(versionOf(f.db, sourced.id), 1);
+});
+
+test("growth ends the App session and a cycle of grants and links finishes", (t) => {
+  const f = fixture(t);
+  const { appId: left } = sourcedApp(f);
+  const right = plainApp(f, "Derecha");
+  const out = kvResource(f);
+  const back = kvResource(f);
+  f.store.createGrant(f.owner, left, out.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, right.id, out.id, "IN", ["get"]);
+  f.store.createGrant(f.owner, right.id, back.id, "OUT", ["put"]);
+  f.store.createGrant(f.owner, left, back.id, "IN", ["get"]);
+  flowRow(f.db, f.org, f.workspace.id, "ring");
+  f.db
+    .prepare(
+      `INSERT INTO flow_link (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at) VALUES
+       (?, ?, ?, 'ring', 1, 1), (?, ?, ?, 'ring', 1, 1)`,
+    )
+    .run(f.org, left, right.id, f.org, right.id, left);
+  f.db
+    .prepare(
+      "INSERT INTO app_publication (org_id, id, origin, app_id, active) VALUES (?, 'pub', 'https://derecha.apps.localhost', ?, 1)",
+    )
+    .run(f.org, right.id);
+  f.db
+    .prepare(
+      "INSERT INTO app_session (org_id, hash, publication_id, user_id, expires, provider, version) VALUES (?, 'hash', 'pub', ?, ?, NULL, 0)",
+    )
+    .run(f.org, f.owner.id, Date.now() + 60_000);
+  const extra = mcpSource({ sourceId: "extra", sourceKey: "extra-key", credentialRef: ref, label: "Extra" });
+  const bumped = applyGrowth(f.db, f.org, { kind: "seed", resourceId: out.id }, () => {
+    recordRequirements(f.db, f.org, { kind: "resource", id: out.id }, [extra]);
+  });
+  assert.ok(bumped.includes(right.id));
+  assert.equal(
+    f.db.prepare("SELECT count(*) AS n FROM app_session WHERE publication_id = 'pub'").get()?.n,
+    0,
+    "the grown App's session ended",
+  );
+  assert.ok(versionOf(f.db, right.id) >= 1);
 });

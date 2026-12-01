@@ -1,0 +1,953 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  AppId,
+  AuditEvent,
+  AuditKind,
+  FlowInfo,
+  FlowRunSummary,
+  FlowRunView,
+  FlowStepView,
+  Identity,
+  JsonValue,
+  OrgId,
+} from "@ag-os/protocol";
+import { parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import { applyGrowth } from "./data-requirements.ts";
+import { executionOrder, type FlowSpec, flowLinks, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
+import { type Scope, scopeOf } from "./identity-store.ts";
+import type { FlowAttempt } from "./kernel.ts";
+import { transaction } from "./migrations.ts";
+import type { InvocationActor } from "./store.ts";
+
+export const MAX_IN_FLIGHT = 10;
+export const MAX_WAITING = 100;
+export const MAX_OUTPUT_BYTES = 1024 * 1024;
+export const HISTORY_MS = 30 * 24 * 60 * 60 * 1000;
+export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
+
+export type StepState = "ready" | "started" | "waiting" | "skipped" | "done" | "failed" | "unknown";
+
+const stepNext: Record<StepState, readonly StepState[]> = {
+  ready: ["started", "done", "failed", "waiting", "skipped"],
+  started: ["done", "failed", "unknown", "ready"],
+  waiting: ["done", "failed"],
+  unknown: ["ready", "failed"],
+  skipped: [],
+  done: [],
+  failed: [],
+};
+
+/** The one reducer for a step. An illegal move throws, so a crash cannot invent a transition. */
+export function transition(from: StepState, to: StepState): StepState {
+  if (stepNext[from].includes(to)) return to;
+  throw new StoreInputError("Transición de paso no permitida.");
+}
+
+/** The App answered. A write the kernel recorded as unknown wins over the App's own result. */
+export function afterAnswer(unknownWrite: boolean, ok: boolean): StepState {
+  if (unknownWrite) return "unknown";
+  return ok ? "done" : "failed";
+}
+
+/** The App never answered. The effect marker is the only record that an effect may have committed. */
+export function afterSilence(marked: boolean): StepState {
+  return marked ? "unknown" : "failed";
+}
+
+/** A restart. An unmarked step is tried once. A marker, or a step already retried, waits for the owner. */
+export function afterRestart(marked: boolean, retried: boolean): "ready" | "unknown" {
+  return marked || retried ? "unknown" : "ready";
+}
+
+/** The delay before the next attempt, or `undefined` when this busy is the one after the 8 second backoff. */
+export function busyDelay(waits: number): number | undefined {
+  return BUSY_BACKOFF_MS[waits];
+}
+
+export type FlowRunner = (
+  scope: Scope,
+  appId: AppId,
+  method: string,
+  args: JsonValue[],
+  actor: InvocationActor,
+  onInvocation: (invocationId: string) => void,
+) => Promise<FlowAttempt>;
+
+type AuditWrite = (
+  org: OrgId,
+  kind: AuditKind,
+  subject: string,
+  detail: JsonValue | null,
+  actor?: AuditEvent["actorId"],
+) => void;
+
+type StepRow = {
+  id: string;
+  runId: string;
+  nodeId: string;
+  position: number;
+  state: string;
+  invocationId: string | null;
+  attempts: string;
+  effectMarker: number;
+  restartRetried: number;
+  busyWaits: number;
+  notBefore: number;
+  output: string | null;
+  error: string | null;
+};
+
+const unavailable = () => new StoreInputError("Ese flujo no está disponible.");
+const notRunnable = () => new StoreInputError("El flujo está deshabilitado.");
+const flowBusy = () => new StoreInputError("El workspace no admite otra ejecución (flow_busy).");
+
+const actorOf = (actor: string | null): AuditEvent["actorId"] =>
+  actor === null ? "local-owner" : (actor as AuditEvent["actorId"]);
+
+const nameFrom = (value: unknown) => {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > 256 ||
+    !value.isWellFormed() ||
+    value.includes("\0")
+  ) {
+    throw new StoreInputError("Nombre no válido.");
+  }
+  return value;
+};
+
+/** Sets the durable effect marker. The caller commits it in the same transaction as the effect. */
+export function markFlowEffect(db: DatabaseSync, orgId: string, stepId: string): void {
+  db.prepare("UPDATE flow_step SET effect_marker = 1 WHERE org_id = ? AND id = ? AND effect_marker = 0").run(
+    orgId,
+    stepId,
+  );
+}
+
+/**
+ * Flows, versions, runs, and the one step reducer. Versions are immutable. Links are recorded when a version is first
+ * enabled and are never removed. The runner is the kernel's process registry.
+ */
+export class Flows {
+  #db: DatabaseSync;
+  #audit: AuditWrite;
+  #now: () => number;
+  #manual: boolean;
+  #run: FlowRunner | undefined;
+  #tail: Promise<void> = Promise.resolve();
+  #timer: NodeJS.Timeout | undefined;
+
+  constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
+    this.#db = db;
+    this.#audit = audit;
+    this.#now = now ?? (() => Date.now());
+    this.#manual = now !== undefined;
+  }
+
+  bind(run: FlowRunner) {
+    this.#run = run;
+  }
+
+  close() {
+    if (this.#timer) clearTimeout(this.#timer);
+    this.#timer = undefined;
+  }
+
+  /** Startup only. Reads the effect marker on each `started` step and never reads the audit log or invokes an App. */
+  recover() {
+    const rows = this.#db
+      .prepare(
+        `SELECT org_id AS orgId, id, run_id AS runId, effect_marker AS effectMarker, restart_retried AS restartRetried
+         FROM flow_step WHERE state = 'started' ORDER BY position`,
+      )
+      .all() as { orgId: string; id: string; runId: string; effectMarker: number; restartRetried: number }[];
+    if (rows.length === 0) return;
+    transaction(this.#db, () => {
+      for (const row of rows) {
+        const to = afterRestart(row.effectMarker === 1, row.restartRetried === 1);
+        transition("started", to);
+        if (to === "ready") {
+          this.#db
+            .prepare("UPDATE flow_step SET state = 'ready', restart_retried = 1 WHERE org_id = ? AND id = ?")
+            .run(row.orgId, row.id);
+          continue;
+        }
+        this.#db.prepare("UPDATE flow_step SET state = 'unknown' WHERE org_id = ? AND id = ?").run(row.orgId, row.id);
+        this.#db
+          .prepare(
+            `UPDATE flow_run SET state = 'blocked', updated_at = ? WHERE org_id = ? AND id = ?
+             AND state NOT IN ('done', 'failed')`,
+          )
+          .run(this.#now(), row.orgId, row.runId);
+      }
+    });
+  }
+
+  prune() {
+    const cutoff = this.#now() - HISTORY_MS;
+    transaction(this.#db, () => {
+      this.#db
+        .prepare(
+          `DELETE FROM flow_step WHERE (org_id, run_id) IN
+             (SELECT org_id, id FROM flow_run WHERE state IN ('done', 'failed') AND updated_at < ?)`,
+        )
+        .run(cutoff);
+      this.#db.prepare("DELETE FROM flow_run WHERE state IN ('done', 'failed') AND updated_at < ?").run(cutoff);
+    });
+  }
+
+  create(scope: Scope, workspaceId: unknown, name: unknown, spec: unknown): FlowInfo {
+    const owned = this.#workspace(scope, workspaceId);
+    const parsed = parseFlowSpec(spec, this.#appIds(owned.org, owned.workspaceId));
+    const id = randomUUID();
+    const now = this.#now();
+    transaction(this.#db, () => {
+      this.#db
+        .prepare(
+          `INSERT INTO flow (org_id, id, workspace_id, name, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(owned.org, id, owned.workspaceId, nameFrom(name), now, now);
+      this.#insertVersion(owned.org, id, 1, parsed, now);
+      this.#audit(owned.org, "flow.create", id, { name: nameFrom(name), version: 1 }, actorOf(owned.actor));
+    });
+    return this.#info(owned.org, id);
+  }
+
+  update(scope: Scope, flowId: unknown, spec: unknown): FlowInfo {
+    const flow = this.#ownedFlow(scope, flowId);
+    const parsed = parseFlowSpec(spec, this.#appIds(flow.orgId, flow.workspaceId));
+    const now = this.#now();
+    transaction(this.#db, () => {
+      const version = this.#nextVersion(flow.orgId, flow.id);
+      this.#insertVersion(flow.orgId, flow.id, version, parsed, now);
+      this.#db.prepare("UPDATE flow SET updated_at = ? WHERE org_id = ? AND id = ?").run(now, flow.orgId, flow.id);
+      this.#audit(flow.orgId, "flow.update", flow.id, { version }, actorOf(flow.actor));
+    });
+    return this.#info(flow.orgId, flow.id);
+  }
+
+  async enable(scope: Scope, flowId: unknown, version?: unknown): Promise<FlowInfo> {
+    const flow = this.#ownedFlow(scope, flowId);
+    const selected = this.#version(flow, version ?? this.#nextVersion(flow.orgId, flow.id) - 1);
+    const parsed = parseFlowSpec(JSON.parse(selected.spec) as unknown, this.#appIds(flow.orgId, flow.workspaceId));
+    const now = this.#now();
+    transaction(this.#db, () => {
+      const seen = new Set<string>();
+      for (const link of flowLinks(parsed)) {
+        const key = `${link.upstreamAppId}\0${link.downstreamAppId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        applyGrowth(
+          this.#db,
+          flow.orgId,
+          { kind: "flow-link", upstreamAppId: link.upstreamAppId, downstreamAppId: link.downstreamAppId },
+          () => {
+            this.#db
+              .prepare(
+                `INSERT INTO flow_link
+                   (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
+                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+              )
+              .run(flow.orgId, link.upstreamAppId, link.downstreamAppId, flow.id, selected.version, now);
+          },
+        );
+      }
+      this.#db
+        .prepare("UPDATE flow SET enabled = 1, enabled_version = ?, updated_at = ? WHERE org_id = ? AND id = ?")
+        .run(selected.version, now, flow.orgId, flow.id);
+      this.#audit(flow.orgId, "flow.enable", flow.id, { version: selected.version }, actorOf(flow.actor));
+      this.#resume(flow.orgId, flow.workspaceId);
+    });
+    await this.pump();
+    return this.#info(flow.orgId, flow.id);
+  }
+
+  disable(scope: Scope, flowId: unknown): FlowInfo {
+    const flow = this.#ownedFlow(scope, flowId);
+    const now = this.#now();
+    transaction(this.#db, () => {
+      this.#db
+        .prepare("UPDATE flow SET enabled = 0, updated_at = ? WHERE org_id = ? AND id = ?")
+        .run(now, flow.orgId, flow.id);
+      this.#db
+        .prepare(
+          `UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND flow_id = ? AND state = 'active'
+           AND NOT EXISTS (
+             SELECT 1 FROM flow_step s WHERE s.org_id = flow_run.org_id AND s.run_id = flow_run.id AND s.state = 'started')`,
+        )
+        .run(now, flow.orgId, flow.id);
+      this.#audit(flow.orgId, "flow.disable", flow.id, null, actorOf(flow.actor));
+      this.#resume(flow.orgId, flow.workspaceId);
+    });
+    return this.#info(flow.orgId, flow.id);
+  }
+
+  async run(scope: Scope, flowId: unknown, input: unknown = null): Promise<FlowRunView> {
+    const flow = this.#ownedFlow(scope, flowId);
+    if (flow.enabled !== 1 || flow.enabledVersion === null) throw notRunnable();
+    const parsedInput = parseJsonValue(input);
+    if (!parsedInput.ok) throw new StoreInputError("La entrada del flujo no es JSON.");
+    const version = this.#version(flow, flow.enabledVersion);
+    const spec = parseFlowSpec(JSON.parse(version.spec) as unknown, this.#appIds(flow.orgId, flow.workspaceId));
+    const order = executionOrder(spec);
+    const runId = randomUUID();
+    const now = this.#now();
+    this.prune();
+    transaction(this.#db, () => {
+      if (this.#enabledNow(flow.orgId, flow.id) !== version.version) throw notRunnable();
+      const active = this.#count(flow.orgId, flow.workspaceId, "active");
+      const waiting = this.#count(flow.orgId, flow.workspaceId, "waiting");
+      if (active >= MAX_IN_FLIGHT || waiting >= MAX_WAITING) throw flowBusy();
+      this.#db
+        .prepare(
+          `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        )
+        .run(
+          flow.orgId,
+          runId,
+          flow.id,
+          version.version,
+          flow.workspaceId,
+          JSON.stringify(parsedInput.value),
+          now,
+          now,
+        );
+      const insert = this.#db.prepare(
+        `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+      );
+      for (const [position, nodeId] of order.entries()) {
+        insert.run(flow.orgId, randomUUID(), runId, nodeId, position);
+      }
+      this.#audit(flow.orgId, "flow.run", runId, { flowId: flow.id, version: version.version }, actorOf(flow.actor));
+    });
+    await this.pump();
+    return this.show(scope, runId);
+  }
+
+  runs(scope: Scope, flowId: unknown): FlowRunSummary[] {
+    const flow = this.#ownedFlow(scope, flowId);
+    this.prune();
+    return (
+      this.#db
+        .prepare(
+          `SELECT id, flow_id AS flowId, version, state, created_at AS createdAt FROM flow_run
+           WHERE org_id = ? AND flow_id = ? ORDER BY created_at DESC, id DESC`,
+        )
+        .all(flow.orgId, flow.id) as { id: string; flowId: string; version: number; state: string; createdAt: number }[]
+    ).map((row) => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
+  }
+
+  show(scope: Scope, runId: unknown): FlowRunView {
+    const run = this.#ownedRun(scope, runId);
+    return this.#view(run);
+  }
+
+  async retry(scope: Scope, runId: unknown): Promise<FlowRunView> {
+    const run = this.#ownedRun(scope, runId);
+    transaction(this.#db, () => {
+      if (run.state !== "blocked") throw new StoreInputError("El paso no está en un estado desconocido.");
+      const step = this.#stepWhere(run.orgId, run.id, "unknown");
+      if (!step) throw new StoreInputError("El paso no está en un estado desconocido.");
+      transition("unknown", "ready");
+      this.#db
+        .prepare(
+          `UPDATE flow_step SET state = 'ready', effect_marker = 0, busy_waits = 0, not_before = 0, error = NULL
+           WHERE org_id = ? AND id = ?`,
+        )
+        .run(run.orgId, step.id);
+      const enabled = this.#enabledNow(run.orgId, run.flowId) !== null;
+      const room = this.#count(run.orgId, run.workspaceId, "active") < MAX_IN_FLIGHT;
+      const state = enabled && room ? "active" : "paused";
+      this.#db
+        .prepare("UPDATE flow_run SET state = ?, updated_at = ? WHERE org_id = ? AND id = ?")
+        .run(state, this.#now(), run.orgId, run.id);
+      this.#audit(
+        run.orgId,
+        "flow.retry",
+        step.id,
+        { flowId: run.flowId, runId: run.id, decision: "retry" },
+        actorOf(run.actor),
+      );
+    });
+    await this.pump();
+    return this.show(scope, run.id);
+  }
+
+  drop(scope: Scope, runId: unknown): FlowRunView {
+    const run = this.#ownedRun(scope, runId);
+    transaction(this.#db, () => {
+      if (run.state === "paused") {
+        const step = this.#nextReady(run.orgId, run.id);
+        if (!step) throw new StoreInputError("La ejecución no tiene un paso en espera.");
+        transition("ready", "failed");
+        this.#failStep(run, step, "El dueño canceló la ejecución.");
+        this.#audit(
+          run.orgId,
+          "flow.drop",
+          step.id,
+          { flowId: run.flowId, runId: run.id, decision: "drop" },
+          actorOf(run.actor),
+        );
+        return;
+      }
+      if (run.state === "blocked") {
+        const step = this.#stepWhere(run.orgId, run.id, "unknown");
+        if (!step) throw new StoreInputError("La ejecución no tiene un paso en espera.");
+        transition("unknown", "failed");
+        this.#failStep(run, step, "El dueño canceló la ejecución.");
+        this.#audit(
+          run.orgId,
+          "flow.drop",
+          step.id,
+          { flowId: run.flowId, runId: run.id, decision: "drop" },
+          actorOf(run.actor),
+        );
+        return;
+      }
+      throw new StoreInputError("La ejecución no está en pausa ni esperando una decisión.");
+    });
+    return this.show(scope, run.id);
+  }
+
+  pump(): Promise<void> {
+    const run = this.#tail.then(() => this.#drain());
+    this.#tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async #drain() {
+    for (;;) {
+      const job = this.#nextJob();
+      if (!job) return;
+      if (job.enabled !== 1) {
+        this.#pause(job);
+        continue;
+      }
+      if (job.notBefore > this.#now()) {
+        this.#arm(job.notBefore - this.#now());
+        return;
+      }
+      await this.#execute(job);
+    }
+  }
+
+  #arm(ms: number) {
+    if (this.#manual) return;
+    if (this.#timer) clearTimeout(this.#timer);
+    this.#timer = setTimeout(
+      () => {
+        this.#timer = undefined;
+        void this.pump();
+      },
+      Math.max(0, ms),
+    );
+    this.#timer.unref();
+  }
+
+  async #execute(job: Job) {
+    const plan = transaction(this.#db, () => this.#plan(job));
+    if (!plan) return;
+    const claimed = this.#durable(() => {
+      if (this.#state(job.orgId, plan.stepId) !== "ready") return false;
+      transition("ready", "started");
+      this.#db
+        .prepare("UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?")
+        .run(job.orgId, plan.stepId);
+      return true;
+    });
+    if (!claimed) return;
+    const runner = this.#run;
+    if (!runner) throw new StoreInputError("El kernel no está listo para ejecutar el flujo.");
+    const actor: InvocationActor = {
+      kind: "flow",
+      flowId: job.flowId,
+      version: job.version,
+      runId: job.runId,
+      stepId: plan.stepId,
+    };
+    let attempt: FlowAttempt;
+    try {
+      attempt = await runner(this.#scope(job.orgId, job.workspaceId), plan.appId, plan.method, plan.args, actor, (id) =>
+        this.#note(job.orgId, plan.stepId, id),
+      );
+    } catch {
+      attempt = { status: "silent", unknownWrite: false, invocationId: "" };
+    }
+    this.#settle(job, plan.stepId, attempt);
+  }
+
+  #plan(job: Job): { stepId: string; appId: AppId; method: string; args: JsonValue[] } | undefined {
+    const step = this.#step(job.orgId, job.stepId);
+    if (step?.state !== "ready") return;
+    if (this.#enabledNow(job.orgId, job.flowId) === null) {
+      this.#pause(job);
+      return;
+    }
+    const spec = this.#spec(job.orgId, job.flowId, job.version);
+    const node = spec.nodes.find((item) => item.id === step.nodeId);
+    if (!node) {
+      this.#failRun(job, step, "El paso ya no está en el flujo.");
+      return;
+    }
+    if (node.kind === "trigger.manual") {
+      transition("ready", "done");
+      this.#save(job, step, "done", null, JSON.stringify(JSON.parse(job.input) as JsonValue));
+      this.#advance(job);
+      return;
+    }
+    const args = resolveArguments(node, JSON.parse(job.input) as JsonValue, this.#outputs(job));
+    if (!args) {
+      transition("ready", "failed");
+      this.#save(job, step, "failed", "No se encontró el valor de un argumento.", null);
+      this.#failRunState(job);
+      return;
+    }
+    return { stepId: step.id, appId: node.appId as AppId, method: node.method, args };
+  }
+
+  #settle(job: Job, stepId: string, attempt: FlowAttempt) {
+    transaction(this.#db, () => {
+      const step = this.#step(job.orgId, stepId);
+      if (step?.state !== "started") return;
+      if (attempt.status === "busy") {
+        const delay = busyDelay(step.busyWaits);
+        if (delay === undefined) {
+          transition("started", "failed");
+          this.#save(job, step, "failed", "La app siguió ocupada.", null);
+          this.#failRunState(job);
+          return;
+        }
+        transition("started", "ready");
+        this.#db
+          .prepare("UPDATE flow_step SET state = 'ready', busy_waits = ?, not_before = ? WHERE org_id = ? AND id = ?")
+          .run(step.busyWaits + 1, this.#now() + delay, job.orgId, step.id);
+        return;
+      }
+      const marked = step.effectMarker === 1;
+      const to =
+        attempt.status === "silent"
+          ? afterSilence(marked)
+          : afterAnswer(attempt.unknownWrite, attempt.status === "done");
+      let error: string | null = null;
+      let output: string | null = null;
+      let state = to;
+      if (attempt.status === "done") {
+        const text = JSON.stringify(attempt.value);
+        if (Buffer.byteLength(text) > MAX_OUTPUT_BYTES) {
+          if (state === "done") state = "failed";
+          error = "El resultado del paso supera 1 MiB.";
+        } else {
+          output = text;
+        }
+      } else if (state === "failed") {
+        error = attempt.status === "failed" ? attempt.message : "La app no respondió.";
+      } else if (state === "unknown" && attempt.status === "silent") {
+        error = "La app no respondió.";
+      }
+      transition("started", state);
+      this.#save(job, step, state, error, output);
+      if (state === "failed") this.#failRunState(job);
+      else if (state === "unknown") this.#block(job);
+      else this.#advance(job);
+    });
+  }
+
+  #save(job: Job, step: StepRow, state: StepState, error: string | null, output: string | null) {
+    this.#db
+      .prepare("UPDATE flow_step SET state = ?, error = ?, output = ? WHERE org_id = ? AND id = ?")
+      .run(state, error, output, job.orgId, step.id);
+    this.#audit(
+      job.orgId as OrgId,
+      "flow.step",
+      step.id,
+      { runId: job.runId, nodeId: step.nodeId, state, invocationId: step.invocationId },
+      `flow:${job.flowId}`,
+    );
+  }
+
+  #advance(job: Job) {
+    const remaining = this.#db
+      .prepare(
+        `SELECT count(*) AS count FROM flow_step WHERE org_id = ? AND run_id = ? AND state IN ('ready', 'started')`,
+      )
+      .get(job.orgId, job.runId)?.count;
+    const now = this.#now();
+    if (Number(remaining) === 0) {
+      this.#db
+        .prepare("UPDATE flow_run SET state = 'done', updated_at = ? WHERE org_id = ? AND id = ?")
+        .run(now, job.orgId, job.runId);
+      this.#resume(job.orgId, job.workspaceId);
+      return;
+    }
+    if (this.#enabledNow(job.orgId, job.flowId) === null) {
+      this.#db
+        .prepare("UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND id = ?")
+        .run(now, job.orgId, job.runId);
+      this.#resume(job.orgId, job.workspaceId);
+    }
+  }
+
+  #failRun(job: Job, step: StepRow, error: string) {
+    transition(step.state as StepState, "failed");
+    this.#save(job, step, "failed", error, null);
+    this.#failRunState(job);
+  }
+
+  #failStep(run: OwnedRun, step: StepRow, error: string) {
+    const job = this.#jobFrom(run);
+    this.#save(job, step, "failed", error, null);
+    this.#failRunState(job);
+  }
+
+  #failRunState(job: Job) {
+    this.#db
+      .prepare("UPDATE flow_run SET state = 'failed', updated_at = ? WHERE org_id = ? AND id = ?")
+      .run(this.#now(), job.orgId, job.runId);
+    this.#resume(job.orgId, job.workspaceId);
+  }
+
+  #block(job: Job) {
+    this.#db
+      .prepare("UPDATE flow_run SET state = 'blocked', updated_at = ? WHERE org_id = ? AND id = ?")
+      .run(this.#now(), job.orgId, job.runId);
+    this.#resume(job.orgId, job.workspaceId);
+  }
+
+  #pause(job: Job) {
+    this.#db
+      .prepare("UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'active'")
+      .run(this.#now(), job.orgId, job.runId);
+    this.#resume(job.orgId, job.workspaceId);
+  }
+
+  #resume(orgId: string, workspaceId: string) {
+    let room = MAX_IN_FLIGHT - this.#count(orgId, workspaceId, "active");
+    if (room <= 0) return;
+    const paused = this.#db
+      .prepare(
+        `SELECT r.id FROM flow_run r JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
+         WHERE r.org_id = ? AND r.workspace_id = ? AND r.state = 'paused' AND f.enabled = 1
+         ORDER BY r.created_at, r.id`,
+      )
+      .all(orgId, workspaceId) as { id: string }[];
+    for (const row of paused) {
+      if (room <= 0) return;
+      this.#db
+        .prepare(
+          "UPDATE flow_run SET state = 'active', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'paused'",
+        )
+        .run(this.#now(), orgId, row.id);
+      room -= 1;
+    }
+  }
+
+  #note(orgId: string, stepId: string, invocationId: string) {
+    transaction(this.#db, () => {
+      this.#db
+        .prepare(
+          `UPDATE flow_step SET invocation_id = ?, attempts = json_insert(attempts, '$[#]', ?)
+           WHERE org_id = ? AND id = ?`,
+        )
+        .run(invocationId, invocationId, orgId, stepId);
+    });
+  }
+
+  #durable<T>(write: () => T): T {
+    this.#db.exec("PRAGMA synchronous = FULL");
+    try {
+      return transaction(this.#db, write);
+    } finally {
+      this.#db.exec("PRAGMA synchronous = NORMAL");
+    }
+  }
+
+  #outputs(job: Job) {
+    const rows = this.#db
+      .prepare(
+        `SELECT node_id AS nodeId, output FROM flow_step
+         WHERE org_id = ? AND run_id = ? AND state = 'done' AND output IS NOT NULL`,
+      )
+      .all(job.orgId, job.runId);
+    const outputs = new Map<string, JsonValue>();
+    for (const row of rows) outputs.set(row.nodeId as string, JSON.parse(row.output as string) as JsonValue);
+    return outputs;
+  }
+
+  #nextJob(): Job | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT r.org_id AS orgId, r.id AS runId, r.flow_id AS flowId, r.version, r.workspace_id AS workspaceId,
+                r.input, s.id AS stepId, s.not_before AS notBefore, f.enabled
+         FROM flow_step s
+         JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id
+         JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
+         WHERE s.state = 'ready' AND r.state = 'active'
+         ORDER BY s.not_before, r.created_at, s.position LIMIT 1`,
+      )
+      .get() as Job | undefined;
+    return row;
+  }
+
+  #count(orgId: string, workspaceId: string, which: "active" | "waiting") {
+    const states = which === "active" ? "('active')" : "('paused', 'blocked')";
+    const row = this.#db
+      .prepare(`SELECT count(*) AS count FROM flow_run WHERE org_id = ? AND workspace_id = ? AND state IN ${states}`)
+      .get(orgId, workspaceId);
+    return Number(row?.count ?? 0);
+  }
+
+  #workspace(scope: Scope, workspaceId: unknown) {
+    const { org, actor } = scopeOf(scope);
+    if (typeof workspaceId !== "string") throw unavailable();
+    const row = this.#db
+      .prepare("SELECT id FROM workspace WHERE org_id = ? AND id = ? AND owner_id IS ?")
+      .get(org, workspaceId, actor);
+    if (!row) throw unavailable();
+    return { org, actor, workspaceId };
+  }
+
+  #ownedFlow(scope: Scope, flowId: unknown): OwnedFlow {
+    const { org, actor } = scopeOf(scope);
+    if (typeof flowId !== "string") throw unavailable();
+    const row = this.#db
+      .prepare(
+        `SELECT f.id, f.workspace_id AS workspaceId, f.enabled, f.enabled_version AS enabledVersion
+         FROM flow f JOIN workspace w ON w.org_id = f.org_id AND w.id = f.workspace_id
+         WHERE f.org_id = ? AND f.id = ? AND w.owner_id IS ?`,
+      )
+      .get(org, flowId, actor) as Omit<OwnedFlow, "orgId" | "actor"> | undefined;
+    if (!row) throw unavailable();
+    return { ...row, orgId: org, actor };
+  }
+
+  #ownedRun(scope: Scope, runId: unknown): OwnedRun {
+    const { org, actor } = scopeOf(scope);
+    if (typeof runId !== "string") throw unavailable();
+    const row = this.#db
+      .prepare(
+        `SELECT r.id, r.flow_id AS flowId, r.version, r.workspace_id AS workspaceId, r.state, r.input
+         FROM flow_run r JOIN workspace w ON w.org_id = r.org_id AND w.id = r.workspace_id
+         WHERE r.org_id = ? AND r.id = ? AND w.owner_id IS ?`,
+      )
+      .get(org, runId, actor) as Omit<OwnedRun, "orgId" | "actor"> | undefined;
+    if (!row) throw unavailable();
+    return { ...row, orgId: org, actor };
+  }
+
+  #info(orgId: string, flowId: string): FlowInfo {
+    const row = this.#db
+      .prepare(
+        `SELECT id, name, workspace_id AS workspaceId, enabled, enabled_version AS enabledVersion,
+                (SELECT max(version) FROM flow_version v WHERE v.org_id = flow.org_id AND v.flow_id = flow.id) AS latest
+         FROM flow WHERE org_id = ? AND id = ?`,
+      )
+      .get(orgId, flowId) as {
+      id: string;
+      name: string;
+      workspaceId: string;
+      enabled: number;
+      enabledVersion: number | null;
+      latest: number;
+    };
+    return {
+      id: row.id,
+      name: row.name,
+      workspaceId: row.workspaceId as FlowInfo["workspaceId"],
+      enabled: row.enabled === 1,
+      version: row.enabledVersion ?? row.latest,
+    };
+  }
+
+  #view(run: OwnedRun): FlowRunView {
+    const steps = this.#db
+      .prepare(
+        `SELECT id, node_id AS nodeId, state, invocation_id AS invocationId, attempts, output, error
+         FROM flow_step WHERE org_id = ? AND run_id = ? ORDER BY position`,
+      )
+      .all(run.orgId, run.id) as {
+      id: string;
+      nodeId: string;
+      state: string;
+      invocationId: string | null;
+      attempts: string;
+      output: string | null;
+      error: string | null;
+    }[];
+    return {
+      id: run.id,
+      flowId: run.flowId,
+      version: run.version,
+      state: run.state,
+      input: JSON.parse(run.input) as JsonValue,
+      steps: steps.map((step) => this.#stepView(step)),
+    };
+  }
+
+  #stepView(step: {
+    id: string;
+    nodeId: string;
+    state: string;
+    invocationId: string | null;
+    attempts: string;
+    output: string | null;
+    error: string | null;
+  }): FlowStepView {
+    return {
+      id: step.id,
+      nodeId: step.nodeId,
+      state: step.state,
+      invocationId: step.invocationId,
+      attempts: JSON.parse(step.attempts) as string[],
+      output: step.output === null ? null : (JSON.parse(step.output) as JsonValue),
+      error: step.error,
+    };
+  }
+
+  #insertVersion(orgId: string, flowId: string, version: number, spec: FlowSpec, now: number) {
+    this.#db
+      .prepare("INSERT INTO flow_version (org_id, flow_id, version, spec, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(orgId, flowId, version, JSON.stringify(spec), now);
+  }
+
+  #nextVersion(orgId: string, flowId: string) {
+    const row = this.#db
+      .prepare("SELECT max(version) AS version FROM flow_version WHERE org_id = ? AND flow_id = ?")
+      .get(orgId, flowId);
+    return Number(row?.version ?? 0) + 1;
+  }
+
+  #version(flow: OwnedFlow, version: unknown) {
+    const selected =
+      version === undefined
+        ? flow.enabledVersion
+        : typeof version === "number" && Number.isInteger(version)
+          ? version
+          : undefined;
+    if (typeof selected !== "number") throw new StoreInputError("Esa versión no existe.");
+    const row = this.#db
+      .prepare("SELECT version, spec FROM flow_version WHERE org_id = ? AND flow_id = ? AND version = ?")
+      .get(flow.orgId, flow.id, selected) as { version: number; spec: string } | undefined;
+    if (!row) throw new StoreInputError("Esa versión no existe.");
+    return row;
+  }
+
+  #appIds(orgId: string, workspaceId: string) {
+    return new Set(
+      this.#db
+        .prepare("SELECT id FROM app WHERE org_id = ? AND workspace_id = ?")
+        .all(orgId, workspaceId)
+        .map((row) => row.id as string),
+    );
+  }
+
+  #enabledNow(orgId: string, flowId: string) {
+    const row = this.#db
+      .prepare("SELECT enabled, enabled_version AS version FROM flow WHERE org_id = ? AND id = ?")
+      .get(orgId, flowId) as { enabled: number; version: number | null } | undefined;
+    return row?.enabled === 1 ? row.version : null;
+  }
+
+  #spec(orgId: string, flowId: string, version: number): FlowSpec {
+    const row = this.#db
+      .prepare("SELECT spec FROM flow_version WHERE org_id = ? AND flow_id = ? AND version = ?")
+      .get(orgId, flowId, version);
+    return parseFlowSpec(JSON.parse(row?.spec as string) as unknown);
+  }
+
+  #step(orgId: string, stepId: string): StepRow | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT id, run_id AS runId, node_id AS nodeId, position, state, invocation_id AS invocationId, attempts,
+                effect_marker AS effectMarker, restart_retried AS restartRetried, busy_waits AS busyWaits,
+                not_before AS notBefore, output, error
+         FROM flow_step WHERE org_id = ? AND id = ?`,
+      )
+      .get(orgId, stepId) as StepRow | undefined;
+    return row;
+  }
+
+  #state(orgId: string, stepId: string) {
+    return this.#db.prepare("SELECT state FROM flow_step WHERE org_id = ? AND id = ?").get(orgId, stepId)?.state as
+      | string
+      | undefined;
+  }
+
+  #stepWhere(orgId: string, runId: string, state: StepState) {
+    return this.#db
+      .prepare(
+        `SELECT id, run_id AS runId, node_id AS nodeId, position, state, invocation_id AS invocationId, attempts,
+                effect_marker AS effectMarker, restart_retried AS restartRetried, busy_waits AS busyWaits,
+                not_before AS notBefore, output, error
+         FROM flow_step WHERE org_id = ? AND run_id = ? AND state = ? ORDER BY position LIMIT 1`,
+      )
+      .get(orgId, runId, state) as StepRow | undefined;
+  }
+
+  #nextReady(orgId: string, runId: string) {
+    return this.#stepWhere(orgId, runId, "ready");
+  }
+
+  #scope(orgId: string, workspaceId: string): Scope {
+    const owner = this.#db
+      .prepare("SELECT owner_id AS ownerId FROM workspace WHERE org_id = ? AND id = ?")
+      .get(orgId, workspaceId) as { ownerId: string | null } | undefined;
+    if (!owner || owner.ownerId === null) return orgId as OrgId;
+    const user = this.#db
+      .prepare("SELECT id, org_id AS orgId, email, role FROM user WHERE org_id = ? AND id = ?")
+      .get(orgId, owner.ownerId);
+    return (user as Identity | undefined) ?? (orgId as OrgId);
+  }
+
+  #jobFrom(run: OwnedRun): Job {
+    return {
+      orgId: run.orgId,
+      runId: run.id,
+      flowId: run.flowId,
+      version: run.version,
+      workspaceId: run.workspaceId,
+      input: run.input,
+      stepId: "",
+      notBefore: 0,
+      enabled: 1,
+    };
+  }
+}
+
+type Job = {
+  orgId: string;
+  runId: string;
+  flowId: string;
+  version: number;
+  workspaceId: string;
+  input: string;
+  stepId: string;
+  notBefore: number;
+  enabled: number;
+};
+
+type OwnedFlow = {
+  orgId: OrgId;
+  actor: string | null;
+  id: string;
+  workspaceId: string;
+  enabled: number;
+  enabledVersion: number | null;
+};
+
+type OwnedRun = {
+  orgId: OrgId;
+  actor: string | null;
+  id: string;
+  flowId: string;
+  version: number;
+  workspaceId: string;
+  state: string;
+  input: string;
+};
