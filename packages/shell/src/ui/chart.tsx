@@ -34,7 +34,7 @@ export function ChartTooltipContent({
   const config = useContext(ChartContext);
   if (!active || !payload?.length) return null;
   return (
-    <div className="ag-chart-tooltip">
+    <div className="ag-chart-tooltip" role="status" aria-live="polite" aria-atomic="true">
       <strong>{label}</strong>
       {payload.map((item) => (
         <div className="ag-chart-tooltip-row" key={String(item.dataKey)}>
