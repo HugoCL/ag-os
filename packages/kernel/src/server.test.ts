@@ -5,12 +5,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { StoreApi } from "@ag-os/protocol";
+import type { ExitReason, FlowApi, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import {
+  GuestMethodNotFound,
   LOCAL_AUTH_NONCE,
   LOCAL_AUTH_PROOF,
   LOCAL_AUTH_SERVER_NONCE,
@@ -19,6 +21,7 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
+import { SAVE_BACKOFF_MS } from "./flows.ts";
 import { Kernel } from "./kernel.ts";
 import { appRunner, startLocalOwner } from "./server.ts";
 import { Store } from "./store.ts";
@@ -209,4 +212,93 @@ test("answers GET /health with 204", async (t) => {
     signal: AbortSignal.timeout(2000),
   });
   assert.equal(response.status, 204);
+});
+
+test("a pending start retry does not invoke anything after shutdown begins", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let spawns = 0;
+  let allowStart = false;
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn() {
+      spawns += 1;
+      const { promise, resolve } = Promise.withResolvers<ExitReason>();
+      return {
+        exited: promise,
+        stop: async () => resolve("stopped"),
+        invoke: async (_invocation, method) => {
+          if (method === "init") throw new GuestMethodNotFound();
+          return "ok";
+        },
+      };
+    },
+    async shutdown() {
+      allowStart = true;
+      t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+      for (let turn = 0; turn < 20; turn++) await setImmediate();
+    },
+  };
+  const kernel = await startLocalOwner({
+    devLocalOwner: true,
+    dir,
+    port: 0,
+    drivers: { container: () => driver },
+    storeOptions: { freeDiskFraction: () => 1 },
+  });
+  t.after(() => kernel.close().catch(() => {}));
+  const origin = `http://127.0.0.1:${kernel.address.port}`;
+  const token = readFileSync(join(dir, "owner.token"), "utf8").trim();
+  const clientNonce = "b".repeat(64);
+  const challengeResponse = await fetch(`${origin}${LOCAL_CHALLENGE_PATH}`, {
+    headers: { origin, [LOCAL_AUTH_NONCE]: clientNonce },
+  });
+  const serverNonce = challengeResponse.headers.get(LOCAL_AUTH_SERVER_NONCE);
+  assert.ok(serverNonce);
+  const socket = new WebSocket(`${origin.replace("http", "ws")}/rpc`, {
+    headers: {
+      origin,
+      [LOCAL_AUTH_NONCE]: clientNonce,
+      [LOCAL_AUTH_SERVER_NONCE]: serverNonce,
+      [LOCAL_AUTH_PROOF]: localOwnerProof(token, { origin, clientNonce, serverNonce }, "client"),
+    },
+  });
+  await once(socket, "open");
+  t.after(() => socket.close());
+  const api = newWebSocketRpcSession<StoreApi & FlowApi & ProcessApi>(socket as unknown as globalThis.WebSocket);
+  const workspace = await api.createWorkspace("Taller");
+  const bundle = await api.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const created = await api.createApp("Notas", workspace.id, bundle.id, "container");
+  await api.startApp(created.id);
+  assert.equal(spawns, 1, "control: the driver is running before shutdown");
+  const flow = await api.flowCreate(workspace.id, "Falla", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId: created.id, method: "put", arguments: [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  await api.flowEnable(flow.id);
+  const prepare = DatabaseSync.prototype.prepare;
+  let starts = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql !== "UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?") return statement;
+    const run = statement.run;
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      if (allowStart) return Reflect.apply(run, statement, args);
+      starts += 1;
+      throw new Error("sqlite refuses");
+    };
+    return statement;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const running = api.flowRun(flow.id, null);
+  running.catch(() => {});
+  for (let turn = 0; turn < 50 && starts < 1; turn++) await setImmediate();
+  assert.equal(starts, 1, "control: the start write failed and a retry is waiting");
+  const spawnedBeforeShutdown = spawns;
+  await kernel.close();
+  assert.equal(spawns, spawnedBeforeShutdown, "a pending start retry does not invoke anything after shutdown begins");
 });

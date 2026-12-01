@@ -163,6 +163,7 @@ export class Flows {
   #retryCancels: Array<() => void> = [];
   /** Start-retry timers, keyed by run, so a pause or a drop can stop them. */
   #startAborts = new Map<string, Array<() => void>>();
+  #drainWaiters: Array<() => void> = [];
 
   constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
     this.#db = db;
@@ -182,6 +183,14 @@ export class Flows {
     const cancel = this.#retryCancels;
     this.#retryCancels = [];
     for (const stop of cancel) stop();
+  }
+
+  /** Resolves when every step that was already in flight has finished. Shutdown cancels retries first. */
+  drain(): Promise<void> {
+    if (this.#busy.size === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.#drainWaiters.push(resolve);
+    });
   }
 
   /** Startup only. Reads the effect marker on each `started` step and never reads the audit log or invokes an App. */
@@ -561,7 +570,7 @@ export class Flows {
             this.#failures.set(job.runId, saveFailure(error));
           })
           .finally(() => {
-            this.#busy.delete(job.runId);
+            this.#releaseBusy(job.runId);
             this.#launch();
             this.#wake(job.runId);
           });
@@ -752,6 +761,14 @@ export class Flows {
     const next = list.filter((item) => item !== abort);
     if (next.length === 0) this.#startAborts.delete(runId);
     else this.#startAborts.set(runId, next);
+  }
+
+  #releaseBusy(runId: string) {
+    this.#busy.delete(runId);
+    if (this.#busy.size > 0) return;
+    const waiters = this.#drainWaiters;
+    this.#drainWaiters = [];
+    for (const resolve of waiters) resolve();
   }
 
   /** Drops a start retry and the held-out mark so a later resume is scheduled normally. */

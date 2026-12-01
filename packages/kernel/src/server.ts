@@ -285,6 +285,8 @@ function createControl(options: ServerOptions) {
         });
     } finally {
       try {
+        store.flows.close();
+        await store.flows.drain();
         await kernel.shutdown();
       } finally {
         try {
