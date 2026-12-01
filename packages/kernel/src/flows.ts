@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type {
   AppId,
   AuditEvent,
-  AuditKind,
   FlowInfo,
   FlowRunSummary,
   FlowRunView,
@@ -13,8 +12,20 @@ import type {
   OrgId,
 } from "@ag-os/protocol";
 import { parseJsonValue, StoreInputError } from "@ag-os/protocol";
+import type { Audit } from "./audit.ts";
+import { type ChangeHashes, type ChangeScope, meets } from "./change-sets.ts";
 import { applyGrowth } from "./data-requirements.ts";
-import { executionOrder, type FlowSpec, flowLinks, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
+import {
+  type ChangeWatch,
+  dueSchedule,
+  executionOrder,
+  type FlowSpec,
+  flowLinks,
+  MINUTE_MS,
+  parseFlowSpec,
+  resolveArguments,
+  type TriggerNode,
+} from "./flow-spec.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import type { FlowAttempt } from "./kernel.ts";
 import { transaction } from "./migrations.ts";
@@ -92,14 +103,6 @@ export type FlowRunner = (
   onInvocation: (invocationId: string) => void,
 ) => Promise<FlowAttempt>;
 
-type AuditWrite = (
-  org: OrgId,
-  kind: AuditKind,
-  subject: string,
-  detail: JsonValue | null,
-  actor?: AuditEvent["actorId"],
-) => void;
-
 type StepRow = {
   id: string;
   runId: string;
@@ -119,6 +122,7 @@ type StepRow = {
 const unavailable = () => new StoreInputError("Ese flujo no está disponible.");
 const notRunnable = () => new StoreInputError("El flujo está deshabilitado.");
 const flowBusy = () => new StoreInputError("El workspace no admite otra ejecución (flow_busy).");
+const TRIGGER_POLL_MS = 1_000;
 
 const actorOf = (actor: string | null): AuditEvent["actorId"] =>
   actor === null ? "local-owner" : (actor as AuditEvent["actorId"]);
@@ -150,7 +154,8 @@ export function markFlowEffect(db: DatabaseSync, orgId: string, stepId: string):
  */
 export class Flows {
   #db: DatabaseSync;
-  #audit: AuditWrite;
+  #audit: Audit;
+  #hashes: ChangeHashes;
   #now: () => number;
   #manual: boolean;
   #run: FlowRunner | undefined;
@@ -163,6 +168,7 @@ export class Flows {
     Array<{ resolve: () => void; reject: (error: StoreInputError) => void; hearsFailure: boolean }>
   >();
   #timer: NodeJS.Timeout | undefined;
+  #triggerTimer: NodeJS.Timeout | undefined;
   /** Consecutive background-pump read failures. Reset when a pump finishes. */
   #pumpFailures = 0;
   #pumpRetry: NodeJS.Timeout | undefined;
@@ -177,9 +183,10 @@ export class Flows {
   /** Start-retry timers, keyed by run, so a pause or a drop can stop them. */
   #startAborts = new Map<string, Array<() => void>>();
 
-  constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
+  constructor(db: DatabaseSync, audit: Audit, hashes: ChangeHashes, now?: () => number) {
     this.#db = db;
     this.#audit = audit;
+    this.#hashes = hashes;
     this.#now = now ?? (() => Date.now());
     this.#manual = now !== undefined;
   }
@@ -195,6 +202,14 @@ export class Flows {
    */
   pumpInBackground(): void {
     if (this.#closed) return;
+    if (!this.#pumpRetry) {
+      try {
+        this.#scanTriggers();
+        this.#armTriggers();
+      } catch (error) {
+        this.#failPump(error);
+      }
+    }
     if (this.#pumping) {
       try {
         this.#launch();
@@ -204,10 +219,10 @@ export class Flows {
       return;
     }
     this.#pumping = true;
-    void this.pump().then(
+    void this.#pumpSteps().then(
       () => {
         this.#pumping = false;
-        this.#pumpFailures = 0;
+        if (!this.#pumpRetry) this.#pumpFailures = 0;
       },
       (error: unknown) => {
         this.#pumping = false;
@@ -225,6 +240,15 @@ export class Flows {
     this.#armPumpRetry(delay);
   }
 
+  #armTriggers(): void {
+    if (this.#manual || this.#closed || this.#triggerTimer) return;
+    const delay = TRIGGER_POLL_MS - (this.#now() % TRIGGER_POLL_MS);
+    this.#triggerTimer = setTimeout(() => {
+      this.#triggerTimer = undefined;
+      this.pumpInBackground();
+    }, delay).unref();
+  }
+
   #armPumpRetry(ms: number): void {
     if (this.#closed) return;
     if (this.#pumpRetry) clearTimeout(this.#pumpRetry);
@@ -240,6 +264,8 @@ export class Flows {
     this.#closed = true;
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
+    if (this.#triggerTimer) clearTimeout(this.#triggerTimer);
+    this.#triggerTimer = undefined;
     if (this.#pumpRetry) clearTimeout(this.#pumpRetry);
     this.#pumpRetry = undefined;
     const cancel = this.#retryCancels;
@@ -313,7 +339,7 @@ export class Flows {
 
   create(scope: Scope, workspaceId: unknown, name: unknown, spec: unknown): FlowInfo {
     const owned = this.#workspace(scope, workspaceId);
-    const parsed = parseFlowSpec(spec, this.#appIds(owned.org, owned.workspaceId));
+    const parsed = this.#parseSpec(owned.org, owned.workspaceId, spec);
     const id = randomUUID();
     const now = this.#now();
     transaction(this.#db, () => {
@@ -324,20 +350,20 @@ export class Flows {
         )
         .run(owned.org, id, owned.workspaceId, nameFrom(name), now, now);
       this.#insertVersion(owned.org, id, 1, parsed, now);
-      this.#audit(owned.org, "flow.create", id, { name: nameFrom(name), version: 1 }, actorOf(owned.actor));
+      this.#audit.append(owned.org, "flow.create", id, { name: nameFrom(name), version: 1 }, actorOf(owned.actor));
     });
     return this.#info(owned.org, id);
   }
 
   update(scope: Scope, flowId: unknown, spec: unknown): FlowInfo {
     const flow = this.#ownedFlow(scope, flowId);
-    const parsed = parseFlowSpec(spec, this.#appIds(flow.orgId, flow.workspaceId));
+    const parsed = this.#parseSpec(flow.orgId, flow.workspaceId, spec);
     const now = this.#now();
     transaction(this.#db, () => {
       const version = this.#nextVersion(flow.orgId, flow.id);
       this.#insertVersion(flow.orgId, flow.id, version, parsed, now);
       this.#db.prepare("UPDATE flow SET updated_at = ? WHERE org_id = ? AND id = ?").run(now, flow.orgId, flow.id);
-      this.#audit(flow.orgId, "flow.update", flow.id, { version }, actorOf(flow.actor));
+      this.#audit.append(flow.orgId, "flow.update", flow.id, { version }, actorOf(flow.actor));
     });
     return this.#info(flow.orgId, flow.id);
   }
@@ -345,36 +371,50 @@ export class Flows {
   async enable(scope: Scope, flowId: unknown, version?: unknown): Promise<FlowInfo> {
     const flow = this.#ownedFlow(scope, flowId);
     const selected = this.#version(flow, version ?? this.#nextVersion(flow.orgId, flow.id) - 1);
-    const parsed = parseFlowSpec(JSON.parse(selected.spec) as unknown, this.#appIds(flow.orgId, flow.workspaceId));
+    const parsed = this.#parseSpec(flow.orgId, flow.workspaceId, JSON.parse(selected.spec));
     const now = this.#now();
     const resumed = transaction(this.#db, () => {
-      const seen = new Set<string>();
-      const links: { upstreamAppId: string; downstreamAppId: string }[] = [];
-      for (const link of flowLinks(parsed)) {
-        const key = `${link.upstreamAppId}\0${link.downstreamAppId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        links.push(link);
-      }
+      const links = flowLinks(parsed);
       if (links.length > 0) {
         applyGrowth(this.#db, flow.orgId, { kind: "flow-link", links }, () => {
-          const insert = this.#db.prepare(
+          const appLink = this.#db.prepare(
             `INSERT INTO flow_link
                (org_id, upstream_app_id, downstream_app_id, flow_id, version, recorded_at)
              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
           );
+          const resourceLink = this.#db.prepare(
+            `INSERT INTO flow_resource_link
+               (org_id, upstream_resource_id, downstream_app_id, flow_id, version, recorded_at)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+          );
           for (const link of links) {
-            insert.run(flow.orgId, link.upstreamAppId, link.downstreamAppId, flow.id, selected.version, now);
+            if ("upstreamAppId" in link) {
+              appLink.run(flow.orgId, link.upstreamAppId, link.downstreamAppId, flow.id, selected.version, now);
+            } else {
+              resourceLink.run(
+                flow.orgId,
+                link.upstreamResourceId,
+                link.downstreamAppId,
+                flow.id,
+                selected.version,
+                now,
+              );
+            }
           }
         });
       }
       this.#db
         .prepare("UPDATE flow SET enabled = 1, enabled_version = ?, updated_at = ? WHERE org_id = ? AND id = ?")
         .run(selected.version, now, flow.orgId, flow.id);
-      this.#audit(flow.orgId, "flow.enable", flow.id, { version: selected.version }, actorOf(flow.actor));
+      this.#audit.append(flow.orgId, "flow.enable", flow.id, { version: selected.version }, actorOf(flow.actor));
+      if (flow.enabled !== 1 || flow.enabledVersion !== selected.version) {
+        const trigger = parsed.nodes.find((node) => node.kind !== "app.invoke");
+        if (trigger && trigger.kind !== "trigger.manual") this.#resetTrigger(flow, selected.version, trigger, now);
+      }
       return this.#resume(flow.orgId, flow.workspaceId);
     });
     await Promise.all(resumed.map((id) => this.#untilSettled(id)));
+    if (this.#closed) throw stopping();
     return this.#info(flow.orgId, flow.id);
   }
 
@@ -399,7 +439,7 @@ export class Flows {
              SELECT 1 FROM flow_step s WHERE s.org_id = flow_run.org_id AND s.run_id = flow_run.id AND s.state = 'started')`,
         )
         .run(now, flow.orgId, flow.id);
-      this.#audit(flow.orgId, "flow.disable", flow.id, null, actorOf(flow.actor));
+      this.#audit.append(flow.orgId, "flow.disable", flow.id, null, actorOf(flow.actor));
       this.#resume(flow.orgId, flow.workspaceId);
       return rows.map((row) => row.id);
     });
@@ -415,32 +455,208 @@ export class Flows {
     const inputText = JSON.stringify(parsedInput.value);
     if (exceedsOutputLimit(inputText)) throw new StoreInputError("La entrada del flujo supera 1 MiB.");
     const version = this.#version(flow, flow.enabledVersion);
-    const spec = parseFlowSpec(JSON.parse(version.spec) as unknown, this.#appIds(flow.orgId, flow.workspaceId));
-    const order = executionOrder(spec);
-    const runId = randomUUID();
+    const spec = this.#parseSpec(flow.orgId, flow.workspaceId, JSON.parse(version.spec));
+    if (!spec.nodes.some((node) => node.kind === "trigger.manual")) {
+      throw new StoreInputError("El flujo no tiene un disparador manual.");
+    }
     const now = this.#now();
     this.prune();
-    transaction(this.#db, () => {
+    const runId = transaction(this.#db, () => {
       if (this.#enabledNow(flow.orgId, flow.id) !== version.version) throw notRunnable();
-      const active = this.#count(flow.orgId, flow.workspaceId, "active");
-      const waiting = this.#count(flow.orgId, flow.workspaceId, "waiting");
-      if (active >= MAX_IN_FLIGHT || waiting >= MAX_WAITING) throw flowBusy();
-      this.#db
-        .prepare(
-          `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-        )
-        .run(flow.orgId, runId, flow.id, version.version, flow.workspaceId, inputText, now, now);
-      const insert = this.#db.prepare(
-        `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
-      );
-      for (const [position, nodeId] of order.entries()) {
-        insert.run(flow.orgId, randomUUID(), runId, nodeId, position);
-      }
-      this.#audit(flow.orgId, "flow.run", runId, { flowId: flow.id, version: version.version }, actorOf(flow.actor));
+      if (!this.#hasRunRoom(flow)) throw flowBusy();
+      return this.#enqueue({ ...flow, version: version.version }, spec, inputText, now, {
+        kind: "manual",
+        actor: flow.actor,
+      });
     });
     await this.#untilSettled(runId);
     return this.show(scope, runId);
+  }
+
+  #hasRunRoom(flow: FlowWorkspace): boolean {
+    return (
+      this.#count(flow.orgId, flow.workspaceId, "active") < MAX_IN_FLIGHT &&
+      this.#count(flow.orgId, flow.workspaceId, "waiting") < MAX_WAITING
+    );
+  }
+
+  #enqueue(flow: RunFlow, spec: FlowSpec, input: string, now: number, source: RunSource): string {
+    const id = randomUUID();
+    this.#db
+      .prepare(
+        `INSERT INTO flow_run
+         (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at, scheduled_at, change_pending)
+       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        flow.orgId,
+        id,
+        flow.id,
+        flow.version,
+        flow.workspaceId,
+        input,
+        now,
+        now,
+        source.kind === "schedule" ? source.at : null,
+        Number(source.kind === "change"),
+      );
+    const insert = this.#db.prepare(
+      `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+    );
+    for (const [position, nodeId] of executionOrder(spec).entries()) {
+      insert.run(flow.orgId, randomUUID(), id, nodeId, position);
+    }
+    this.#audit.append(
+      flow.orgId,
+      "flow.run",
+      id,
+      { flowId: flow.id, version: flow.version },
+      source.kind === "manual" ? actorOf(source.actor) : "kernel",
+    );
+    return id;
+  }
+
+  #resetTrigger(flow: OwnedFlow, version: number, trigger: AutomaticTrigger, now: number): void {
+    let cursor = this.#audit.head(flow.orgId);
+    if (trigger.kind === "trigger.schedule") {
+      const last = this.#db
+        .prepare(
+          "SELECT max(cursor) AS cursor FROM flow_trigger WHERE org_id = ? AND flow_id = ? AND kind = 'trigger.schedule'",
+        )
+        .get(flow.orgId, flow.id)?.cursor;
+      cursor = Math.max(Math.floor(now / MINUTE_MS) * MINUTE_MS, typeof last === "number" ? last : -Infinity);
+    }
+    this.#db
+      .prepare(
+        `INSERT INTO flow_trigger (org_id, flow_id, version, kind, cursor) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (org_id, flow_id, version) DO UPDATE SET cursor = excluded.cursor`,
+      )
+      .run(flow.orgId, flow.id, version, trigger.kind, cursor);
+  }
+
+  #scanTriggers(): void {
+    if (this.#closed) return;
+    const now = this.#now();
+    const minute = Math.floor(now / MINUTE_MS) * MINUTE_MS;
+    const flows = this.#db
+      .prepare(
+        `SELECT f.org_id AS orgId, f.id, f.workspace_id AS workspaceId, t.version, t.kind, t.cursor
+       FROM flow_trigger t
+       JOIN flow f ON f.org_id = t.org_id AND f.id = t.flow_id AND f.enabled_version = t.version
+       WHERE f.enabled = 1 AND (t.kind = 'trigger.change' OR t.cursor < ?)`,
+      )
+      .all(minute) as TriggerFlow[];
+    for (const flow of flows) {
+      transaction(this.#db, () => {
+        const current = this.#db
+          .prepare(
+            `SELECT f.last_scheduled_run_at AS lastScheduledRunAt FROM flow f JOIN flow_trigger t
+             ON t.org_id = f.org_id AND t.flow_id = f.id AND t.version = f.enabled_version
+             WHERE f.org_id = ? AND f.id = ? AND f.enabled = 1 AND t.version = ? AND t.cursor = ?`,
+          )
+          .get(flow.orgId, flow.id, flow.version, flow.cursor);
+        if (!current) return;
+        if (flow.kind === "trigger.change") this.#scanChanges(flow, now);
+        else this.#scanSchedule(flow, now, minute, current.lastScheduledRunAt as number | null);
+      });
+    }
+  }
+
+  #scanSchedule(flow: TriggerFlow, now: number, minute: number, lastScheduledRunAt: number | null): void {
+    const spec = this.#spec(flow.orgId, flow.id, flow.version);
+    const trigger = spec.nodes.find((node) => node.kind === "trigger.schedule");
+    if (!trigger) throw new Error("Falta el disparador de horario.");
+    const { count, latest } = dueSchedule(trigger.cron, flow.cursor, minute);
+    if (latest !== undefined) {
+      const room = this.#hasRunRoom(flow);
+      if (room && lastScheduledRunAt !== null && now - lastScheduledRunAt < MINUTE_MS) return;
+      if (count > 1) {
+        this.#audit.append(
+          flow.orgId,
+          "flow.schedule.skipped",
+          flow.id,
+          {
+            version: flow.version,
+            reason: "missed",
+            count: count - 1,
+            after: new Date(flow.cursor).toISOString(),
+            before: new Date(latest).toISOString(),
+          },
+          "kernel",
+        );
+      }
+      if (room) {
+        this.#enqueue(flow, spec, "null", now, { kind: "schedule", at: latest });
+        this.#db
+          .prepare("UPDATE flow SET last_scheduled_run_at = ? WHERE org_id = ? AND id = ?")
+          .run(now, flow.orgId, flow.id);
+      } else {
+        this.#audit.append(
+          flow.orgId,
+          "flow.schedule.skipped",
+          flow.id,
+          {
+            version: flow.version,
+            reason: "flow_busy",
+            count: 1,
+            scheduledAt: new Date(latest).toISOString(),
+          },
+          "kernel",
+        );
+      }
+    }
+    this.#moveTriggerCursor(flow, minute);
+  }
+
+  #scanChanges(flow: TriggerFlow, now: number): void {
+    const head = this.#audit.head(flow.orgId);
+    if (head <= flow.cursor) return;
+    const pending = this.#db
+      .prepare(
+        `SELECT 1 FROM flow_run
+       WHERE org_id = ? AND flow_id = ? AND change_pending = 1 AND state IN ('active', 'paused')`,
+      )
+      .get(flow.orgId, flow.id);
+    if (pending) return;
+    const spec = this.#spec(flow.orgId, flow.id, flow.version);
+    const trigger = spec.nodes.find((node) => node.kind === "trigger.change");
+    if (!trigger) throw new Error("Falta el disparador de cambios.");
+    const watch = this.#changeScope(flow.orgId, trigger.watch);
+    let count = 0;
+    for (const write of this.#audit.dataWrites(flow.orgId, flow.cursor, head)) {
+      if (meets(write, watch)) count++;
+    }
+    if (count > 0 && !this.#hasRunRoom(flow)) return;
+    const anchor = this.#audit.prunedThrough(flow.orgId);
+    if (flow.cursor < anchor) {
+      this.#audit.append(
+        flow.orgId,
+        "flow.trigger.gap",
+        flow.id,
+        {
+          version: flow.version,
+          after: flow.cursor,
+          retainedFrom: anchor + 1,
+        },
+        "kernel",
+      );
+    }
+    if (count > 0) this.#enqueue(flow, spec, JSON.stringify({ count }), now, { kind: "change" });
+    this.#moveTriggerCursor(flow, head);
+  }
+
+  #changeScope(orgId: OrgId, watch: ChangeWatch): ChangeScope {
+    if (watch.kind === "kv") {
+      return { orgId, entries: watch.keys.map((key) => this.#hashes.kvKey(orgId, watch.resourceId, key)) };
+    }
+    const appId = watch.appId as AppId;
+    return { orgId, appId, entries: watch.tables.map((table) => this.#hashes.table(orgId, appId, table)) };
+  }
+
+  #moveTriggerCursor(flow: TriggerFlow, cursor: number): void {
+    this.#db
+      .prepare("UPDATE flow_trigger SET cursor = ? WHERE org_id = ? AND flow_id = ? AND version = ?")
+      .run(cursor, flow.orgId, flow.id, flow.version);
   }
 
   runs(scope: Scope, flowId: unknown): FlowRunSummary[] {
@@ -480,7 +696,7 @@ export class Flows {
       this.#db
         .prepare("UPDATE flow_run SET state = ?, updated_at = ? WHERE org_id = ? AND id = ?")
         .run(next, this.#now(), run.orgId, run.id);
-      this.#audit(
+      this.#audit.append(
         run.orgId,
         "flow.retry",
         step.id,
@@ -502,7 +718,7 @@ export class Flows {
         if (!step) throw new StoreInputError("La ejecución no tiene un paso en espera.");
         transition("ready", "failed");
         this.#failStep(run, step, "El dueño canceló la ejecución.");
-        this.#audit(
+        this.#audit.append(
           run.orgId,
           "flow.drop",
           step.id,
@@ -516,7 +732,7 @@ export class Flows {
         if (!step) throw new StoreInputError("La ejecución no tiene un paso en espera.");
         transition("unknown", "failed");
         this.#failStep(run, step, "El dueño canceló la ejecución.");
-        this.#audit(
+        this.#audit.append(
           run.orgId,
           "flow.drop",
           step.id,
@@ -533,6 +749,11 @@ export class Flows {
 
   /** Runs every due step that is not already in flight, and waits for the runs this call started. */
   async pump(): Promise<void> {
+    this.#scanTriggers();
+    return this.#pumpSteps();
+  }
+
+  async #pumpSteps(): Promise<void> {
     const watched = new Set<string>();
     for (;;) {
       if (this.#closed) throw stopping();
@@ -903,7 +1124,7 @@ export class Flows {
       this.#failRun(job, step, "El paso ya no está en el flujo.");
       return;
     }
-    if (node.kind === "trigger.manual") {
+    if (node.kind !== "app.invoke") {
       const text = JSON.stringify(JSON.parse(job.input) as JsonValue);
       if (exceedsOutputLimit(text)) {
         transition("ready", "failed");
@@ -913,6 +1134,11 @@ export class Flows {
       }
       transition("ready", "done");
       this.#save(job, step, "done", null, text);
+      if (node.kind === "trigger.change") {
+        this.#db
+          .prepare("UPDATE flow_run SET change_pending = 0 WHERE org_id = ? AND id = ?")
+          .run(job.orgId, job.runId);
+      }
       this.#advance(job);
       return;
     }
@@ -977,7 +1203,7 @@ export class Flows {
     this.#db
       .prepare("UPDATE flow_step SET state = ?, error = ?, output = ? WHERE org_id = ? AND id = ?")
       .run(state, error, output, job.orgId, step.id);
-    this.#audit(
+    this.#audit.append(
       job.orgId as OrgId,
       "flow.step",
       step.id,
@@ -1298,6 +1524,14 @@ export class Flows {
     );
   }
 
+  #parseSpec(orgId: OrgId, workspaceId: string, spec: unknown): FlowSpec {
+    const resources = this.#db
+      .prepare("SELECT id FROM resource WHERE org_id = ? AND workspace_id = ? AND type = 'kv'")
+      .all(orgId, workspaceId)
+      .map((row) => row.id as string);
+    return parseFlowSpec(spec, this.#appIds(orgId, workspaceId), new Set(resources));
+  }
+
   #enabledNow(orgId: string, flowId: string) {
     const row = this.#db
       .prepare("SELECT enabled, enabled_version AS version FROM flow WHERE org_id = ? AND id = ?")
@@ -1397,6 +1631,12 @@ type OwnedFlow = {
   enabled: number;
   enabledVersion: number | null;
 };
+
+type FlowWorkspace = Pick<OwnedFlow, "orgId" | "workspaceId">;
+type RunFlow = Pick<OwnedFlow, "id"> & FlowWorkspace & { version: number };
+type AutomaticTrigger = Exclude<TriggerNode, { kind: "trigger.manual" }>;
+type TriggerFlow = RunFlow & { kind: AutomaticTrigger["kind"]; cursor: number };
+type RunSource = { kind: "manual"; actor: string | null } | { kind: "change" } | { kind: "schedule"; at: number };
 
 type OwnedRun = {
   orgId: OrgId;

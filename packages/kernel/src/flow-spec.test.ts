@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StoreInputError } from "@ag-os/protocol";
-import { parseFlowSpec, resolveArguments } from "./flow-spec.ts";
+import { dueSchedule, parseFlowSpec, resolveArguments } from "./flow-spec.ts";
 
 const apps = new Set(["app-a", "app-b", "app-c"]);
 
@@ -193,4 +193,47 @@ test("control: the same pointer to a graph predecessor is accepted", () => {
   const parsed = parseFlowSpec(spec(), apps);
   const add = parsed.nodes.find((node) => node.id === "add");
   assert.equal(add?.kind, "app.invoke");
+});
+
+test("schedule triggers accept bounded five-field UTC cron and reject hostile input", () => {
+  const withCron = (cron: unknown) => {
+    const flow = spec();
+    return { ...flow, nodes: [{ id: "start", kind: "trigger.schedule", cron }, ...flow.nodes.slice(1)] };
+  };
+  for (const cron of ["* * * * *", "0 8 * * 1-5", "0,15,30,45 */2 1 * 7", "0 0 29 2 *"]) {
+    assert.deepEqual(parseFlowSpec(withCron(cron), apps).nodes[0], { id: "start", kind: "trigger.schedule", cron });
+  }
+  for (const cron of [
+    null,
+    "@hourly",
+    "* * * * * *",
+    "*/0 * * * *",
+    "*/9999999999999 * * * *",
+    "60 * * * *",
+    "* * 0 * *",
+    "* * * 13 *",
+    "* * * * 8",
+    "8-2 * * * *",
+    "* * * * MON",
+    "* * * * *\n0",
+    "* * * * *\0",
+    "*".repeat(100_000),
+  ]) {
+    assert.throws(() => parseFlowSpec(withCron(cron), apps), StoreInputError);
+  }
+});
+
+test("cron computes leap dates and combines restricted month days and weekdays in UTC", () => {
+  assert.deepEqual(dueSchedule("0 8 29 2 *", Date.UTC(2024, 1, 29, 8), Date.UTC(2032, 1, 29, 8)), {
+    count: 2,
+    latest: Date.UTC(2032, 1, 29, 8),
+  });
+  assert.deepEqual(dueSchedule("0 9 2 1 7", Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 4, 9)), {
+    count: 2,
+    latest: Date.UTC(2026, 0, 4, 9),
+  });
+  assert.deepEqual(dueSchedule("*/15 0 * * *", Date.UTC(2026, 0, 1, 23, 59), Date.UTC(2026, 0, 2, 0, 30)), {
+    count: 3,
+    latest: Date.UTC(2026, 0, 2, 0, 30),
+  });
 });
