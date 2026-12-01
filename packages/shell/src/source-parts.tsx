@@ -109,7 +109,7 @@ export function SourcePicker({
               />
             ))}
             {Array.from({ length: unavailable }, (_, index) => `hidden-${index}`).map((key) => (
-              <Checkbox key={key} className="source-unavailable" label="No disponible para ti" disabled />
+              <Checkbox key={key} label="No disponible para ti" disabled />
             ))}
           </fieldset>
         )}

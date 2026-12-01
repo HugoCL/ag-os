@@ -192,7 +192,7 @@ export function AppList({
           </ul>
         ))}
       {apps && onCreate && (
-        <Button icon="plus" className="app-create" onClick={onCreate}>
+        <Button icon="plus" onClick={onCreate}>
           Crear app
         </Button>
       )}
@@ -260,7 +260,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         <Alert tone="warning" title="App privada. Las apps con datos de fuentes no se pueden compartir." />
       ) : (
         (view || access) && (
-          <Button variant="outline" icon="share-2" className="app-share" onClick={onShare}>
+          <Button variant="outline" icon="share-2" onClick={onShare}>
             Compartir como Blueprint
           </Button>
         )
@@ -459,12 +459,7 @@ function AccessPanel({
         </>
       )}
       {access.alternate && (
-        <Button
-          variant="outline"
-          className="app-access-restore"
-          aria-disabled={busy}
-          onClick={() => void update("restore")}
-        >
+        <Button variant="outline" aria-disabled={busy} onClick={() => void update("restore")}>
           Volver al inicio de sesión principal
         </Button>
       )}

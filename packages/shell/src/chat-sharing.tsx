@@ -512,7 +512,6 @@ export function SharedBlueprint({ id, loginPath, brand }: { id: string; loginPat
   const loaded = typeof view === "object";
   return (
     <ShellFrame
-      className="shared-page"
       title={loaded ? view.title : <BrandTitle brand={brand} />}
       actions={
         <a className="ag-btn ag-btn-ghost ag-btn-sm" href="/shell/apps">
@@ -592,7 +591,6 @@ export function SharedChat({ id, loginPath, brand }: { id: string; loginPath: st
   const loaded = typeof view === "object";
   return (
     <ShellFrame
-      className="shared-page"
       title={loaded ? view.title : <BrandTitle brand={brand} />}
       actions={
         <a className="ag-btn ag-btn-ghost ag-btn-sm" href="/shell">
