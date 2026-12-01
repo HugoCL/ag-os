@@ -361,6 +361,26 @@ test("a write that the last render did not read refreshes nothing, and the same 
   one.stream.close();
 });
 
+test("a grant made while the view has not rendered refreshes it for writes to that resource", async (t) => {
+  const f = await fixture(t);
+  const sibling = f.checklist("Otra");
+  const resource = f.store.createResource(f.ana.user, f.workspace.id, "kv");
+  f.store.createGrant(f.ana.user, sibling, resource.id, "OTHER", ["get", "put"]);
+  const { process } = f.store.startProcess(f.ana.user, sibling);
+  const stream = await f.stream();
+  const id = (await stream.next("stream")).data.id as string;
+  const { live } = (await (await f.open(f.appId, id)).json()) as { live: string };
+  // The control: before the grant, the other App's write to the resource refreshes nothing.
+  await f.store.dispatch(f.org, process.id, "OTHER", "put", ["k", 1]);
+  assert.deepEqual(await stream.since("stale", 250), []);
+  // The grant refreshes the view, and its reload fails before it renders: here, it never loads.
+  f.store.createGrant(f.ana.user, f.appId, resource.id, "SHARED", ["get", "put"]);
+  assert.equal((await stream.next("stale")).data.live, live);
+  await f.store.dispatch(f.org, process.id, "OTHER", "put", ["k", 2]);
+  assert.equal((await stream.next("stale")).data.live, live);
+  stream.close();
+});
+
 test("a view that loads with the live view id of another session loads without refresh and changes nothing", async (t) => {
   const f = await fixture(t);
   const sibling = f.checklist("Otra");

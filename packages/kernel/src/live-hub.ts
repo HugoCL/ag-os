@@ -93,7 +93,7 @@ type View = {
   decide: () => AccessDecision;
   /** The read set of the last render. Until one ends, the whole App. */
   reads: ChangeSet;
-  /** The resources that the App held a grant to when the last render started, or when the live view opened. */
+  /** The resources that the App held a grant to at the last render start, grant change, or open of the live view. */
   granted: ReadonlySet<string>;
   /** A write met the read set and no push has settled it. */
   marked: boolean;
@@ -125,7 +125,7 @@ function sameSequences(before: ChangeSequences, after: ChangeSequences) {
 /**
  * Whether a write set reaches the read set of a live view. A whole-App read set stands for any resource that the App
  * may have read, which is only those it holds a grant to: a write of another App elsewhere in the org reaches nothing.
- * A grant or a revoke is a write of the App itself, so it refreshes the view, and the next render resolves them again.
+ * A grant or a revoke is a write of the App itself, so it refreshes the view and its grants are taken again then.
  */
 function reaches(write: ChangeSet, view: View) {
   if (!meets(write, view.reads)) return false;
