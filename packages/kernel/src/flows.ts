@@ -156,7 +156,7 @@ export class Flows {
   #run: FlowRunner | undefined;
   /** Runs whose current step is in flight. A run has at most one. */
   #busy = new Set<string>();
-  /** A save the scheduler gave up on. The waiter of that run receives it. */
+  /** A save the scheduler gave up on. Only an owner already waiting receives it, and a pause drops it. */
   #failures = new Map<string, Error>();
   #waiters = new Map<string, Array<{ resolve: () => void; reject: (error: StoreInputError) => void }>>();
   #timer: NodeJS.Timeout | undefined;
@@ -460,7 +460,7 @@ export class Flows {
 
   async retry(scope: Scope, runId: unknown): Promise<FlowRunView> {
     const run = this.#ownedRun(scope, runId);
-    transaction(this.#db, () => {
+    const state = transaction(this.#db, () => {
       if (run.state !== "blocked") throw new StoreInputError("El paso no está en un estado desconocido.");
       const step = this.#stepWhere(run.orgId, run.id, "unknown");
       if (!step) throw new StoreInputError("El paso no está en un estado desconocido.");
@@ -473,10 +473,10 @@ export class Flows {
         .run(run.orgId, step.id);
       const enabled = this.#enabledNow(run.orgId, run.flowId) !== null;
       const room = this.#count(run.orgId, run.workspaceId, "active") < MAX_IN_FLIGHT;
-      const state = enabled && room ? "active" : "paused";
+      const next = enabled && room ? "active" : "paused";
       this.#db
         .prepare("UPDATE flow_run SET state = ?, updated_at = ? WHERE org_id = ? AND id = ?")
-        .run(state, this.#now(), run.orgId, run.id);
+        .run(next, this.#now(), run.orgId, run.id);
       this.#audit(
         run.orgId,
         "flow.retry",
@@ -484,7 +484,9 @@ export class Flows {
         { flowId: run.flowId, runId: run.id, decision: "retry" },
         actorOf(run.actor),
       );
+      return next;
     });
+    if (state === "paused") this.#forgetFailure(run.id);
     await this.#untilSettled(run.id);
     return this.show(scope, run.id);
   }
@@ -569,7 +571,7 @@ export class Flows {
           reject(stopping());
           return;
         }
-        const cancel = this.#listen(runId, resolve, reject);
+        const cancel = this.#listen(runId, resolve, reject, true);
         if (this.#closed) {
           cancel();
           reject(stopping());
@@ -583,8 +585,13 @@ export class Flows {
     }
   }
 
-  #listen(runId: string, resolve: () => void, reject: (error: StoreInputError) => void): () => void {
-    const entry = { resolve, reject };
+  #listen(
+    runId: string,
+    resolve: () => void,
+    reject: (error: StoreInputError) => void,
+    hearsFailure = false,
+  ): () => void {
+    const entry = { resolve, reject, hearsFailure };
     const list = this.#waiters.get(runId) ?? [];
     list.push(entry);
     this.#waiters.set(runId, list);
@@ -648,7 +655,8 @@ export class Flows {
         started.push(job.runId);
         void this.#execute(job)
           .catch((error: unknown) => {
-            this.#failures.set(job.runId, saveFailure(error));
+            const waiting = this.#waiters.get(job.runId) ?? [];
+            if (waiting.some((waiter) => waiter.hearsFailure)) this.#failures.set(job.runId, saveFailure(error));
           })
           .finally(() => {
             this.#releaseBusy(job.runId);
@@ -867,8 +875,13 @@ export class Flows {
     this.#busy.delete(runId);
   }
 
+  #forgetFailure(runId: string) {
+    this.#failures.delete(runId);
+  }
+
   /** Drops a start retry and the held-out mark so a later resume is scheduled normally. */
   #releaseStart(runId: string) {
+    this.#forgetFailure(runId);
     this.#unstartable.delete(runId);
     const aborts = this.#startAborts.get(runId) ?? [];
     this.#startAborts.delete(runId);
@@ -989,6 +1002,7 @@ export class Flows {
       this.#db
         .prepare("UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND id = ?")
         .run(now, job.orgId, job.runId);
+      this.#forgetFailure(job.runId);
       this.#resume(job.orgId, job.workspaceId);
     }
   }

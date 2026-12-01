@@ -2374,3 +2374,99 @@ test("a busy step retries on its timer while another run is still in flight", { 
   const paired = await scenario(true);
   assert.ok(Math.abs(alone - paired) < 1_500, `control: alone ${alone}ms, alongside the slow run ${paired}ms`);
 });
+
+test("enabling a flow again resolves after a background run exhausted its save backoff", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const flow = store.flows.create(org, workspace.id, "Fondo", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId: local.id, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  await store.flows.enable(org, flow.id);
+  let invokes = 0;
+  store.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    invokes += 1;
+    const invocationId = `inv-${method}`;
+    onInvocation(invocationId);
+    return done(null, invocationId);
+  });
+  const runId = randomUUID();
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+  ).run(org, runId, flow.id, flow.version, workspace.id, now, now);
+  const step = db.prepare(
+    `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+  );
+  step.run(org, randomUUID(), runId, "start", 0);
+  step.run(org, randomUUID(), runId, "write", 1);
+  const prepare = DatabaseSync.prototype.prepare;
+  let recover = false;
+  let starts = 0;
+  let failureWrites = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    const started = sql === "UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?";
+    const settled = sql.includes("UPDATE flow_step SET state = ?, error = ?, output = ?");
+    if (!started && !settled) return statement;
+    const run = statement.run;
+    const ownerOf = prepare.call(
+      this,
+      `SELECT r.flow_id AS flowId FROM flow_step s
+       JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id WHERE s.id = ?`,
+    );
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      if (recover) return Reflect.apply(run, statement, args);
+      const stepId = started ? args[1] : args[4];
+      const row = typeof stepId === "string" ? (ownerOf.get(stepId) as { flowId: string } | undefined) : undefined;
+      if (row?.flowId !== flow.id) return Reflect.apply(run, statement, args);
+      if (started) {
+        starts += 1;
+        throw new Error("sqlite refuses");
+      }
+      if (args[0] === "failed") {
+        failureWrites += 1;
+        throw new Error("sqlite refuses");
+      }
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  store.flows.pumpInBackground();
+  await flush();
+  assert.equal(starts, 1);
+  for (const delay of SAVE_BACKOFF_MS) {
+    t.mock.timers.tick(delay);
+    await flush();
+  }
+  await flush();
+  assert.equal(starts, SAVE_BACKOFF_MS.length + 1, "the background run exhausts the save backoff");
+  assert.equal(failureWrites, 1, "the failure write is still outstanding");
+  assert.equal(store.flows.show(org, runId).state, "active");
+  assert.equal(invokes, 0, "the App is not invoked when the start cannot be recorded");
+  recover = true;
+  store.flows.disable(org, flow.id);
+  assert.equal(store.flows.show(org, runId).state, "paused");
+  const enabling = store.flows.enable(org, flow.id).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  for (let turn = 0; turn < 40 && store.flows.show(org, runId).state !== "done"; turn += 1) await flush();
+  assert.equal(store.flows.show(org, runId).state, "done", "the resumed run completes");
+  assert.equal(await enabling, undefined, "enable resolves");
+  assert.equal(invokes, 1);
+  assert.deepEqual(unhandled, []);
+});
