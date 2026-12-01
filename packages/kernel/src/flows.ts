@@ -719,7 +719,7 @@ export class Flows {
     scope: Scope,
     flowId: unknown,
     version?: unknown,
-  ): { flow: FlowInfo; version: number; latest: number; spec: FlowSpec } {
+  ): { flow: FlowInfo; version: number; latest: number; spec: FlowSpec; sourced: boolean } {
     const flow = this.#ownedFlow(scope, flowId);
     const latest = this.#nextVersion(flow.orgId, flow.id) - 1;
     const selected = this.#version(flow, version ?? latest);
@@ -728,6 +728,7 @@ export class Flows {
       version: selected.version,
       latest,
       spec: JSON.parse(selected.spec) as FlowSpec,
+      sourced: requirementsOf(this.#db, flow.orgId, { kind: "flow", id: flow.id }).length > 0,
     };
   }
 

@@ -271,6 +271,7 @@ test("a sourced chat's requirements are copied onto the flow in the confirm's tr
   const flow = f.store.flows.confirmProposal(f.owner, proposal.id, "Correo", flowOf(appId));
   assert.equal(flow.enabled, false);
   assert.deepEqual(requirementsOf(f.db, f.org, { kind: "flow", id: flow.id }), [northRequirement]);
+  assert.equal(f.store.flows.read(f.owner, flow.id).sourced, true, "the canvas can warn before Activar");
   assert.deepEqual(effectiveRequirements(f.db, f.org, appId), [], "the disabled flow grows no App");
   assert.equal(f.version(appId), 0);
   assert.equal(f.count("flow_requirement_link"), 0);
