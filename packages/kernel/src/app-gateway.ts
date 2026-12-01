@@ -459,10 +459,11 @@ export function createAppGateway(options: {
       if (now === "not_owner") return { status: "denied", code: "not_owner", message: "No tienes acceso a esta app." };
       return { status: "allowed", level: "owner" };
     };
-    // A stream and its live views work only for this App session, on this App Gateway, at this App origin.
-    const binding: LiveBinding = { session: sha256(session), surface: "gateway", origin };
+    // A stream and its live views work only for this App session, on this App Gateway, at this App origin. Only a
+    // live route and a load that names a live view need it.
+    const binding = (): LiveBinding => ({ session: sha256(session), surface: "gateway", origin });
     if (url.pathname === LIVE_PATH || url.pathname.startsWith(`${LIVE_PATH}/`)) {
-      return serveLive(request, response, url, grant, session, binding, decide);
+      return serveLive(request, response, url, grant, session, binding(), decide);
     }
 
     const checklist = access.isChecklist(publication);
@@ -501,7 +502,7 @@ export function createAppGateway(options: {
         ...(liveId !== null && LIVE_VIEW_ID.test(liveId)
           ? {
               onStart: () => {
-                seen.render = live.beginRender(liveId, binding, publication.org, publication.appId);
+                seen.render = live.beginRender(liveId, binding(), publication.org, publication.appId);
               },
               onReadSet: (reads: ChangeSet) => {
                 seen.reads = reads;
