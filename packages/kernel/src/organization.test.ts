@@ -1173,6 +1173,9 @@ test("the agent proposes a flow in a chat, only the owner reaches it, and the co
   assert.equal((await post(`flows/${carried.flow.id}/enable`)).status, 200);
   const privateView = (await (await get(`apps/${appId}`)).json()) as { private?: true; capacity: number };
   assert.deepEqual([privateView.private, privateView.capacity], [true, 20]);
+  // The toggle route bounds the index by the same capacity.
+  assert.equal((await post(`apps/${appId}/toggle`, { index: 20, done: true })).status, 400);
+  assert.equal((await post(`apps/${appId}/toggle`, { index: 0, done: true })).status, 200, "control");
 });
 
 test("only the owner reads an older version of a flow through the Shell", async (t) => {
