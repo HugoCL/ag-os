@@ -1,13 +1,14 @@
 import { defaultPreset, presets } from "virtual:ag-os-theme";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
-import { destinationPath, destinationTitle, promoteDraft, railCurrent, viewAt } from "./destination.ts";
-import { rejectedPrompt } from "./draft.ts";
+import { destinationPath, destinationTitle, type Named, promoteDraft, railCurrent, viewAt } from "./destination.ts";
+import { draftFocus, rejectedPrompt } from "./draft.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
 import { restoreTheme, saveTheme, type ThemeSelection, themeStorageKey } from "./theme.ts";
@@ -35,9 +36,17 @@ import {
   useCopy,
 } from "./ui";
 import "virtual:ag-os-theme.css";
-import "./legacy.css";
+import "./signed-out.css";
 
 const loginPath = "/auth/shell/login";
+/** The width at which an open draft replaces the chat. Same value as `ui.css`. */
+const draftReplacesChat = "(width <= 900px)";
+const subscribeDraftNarrow = (notify: () => void) => {
+  const query = window.matchMedia(draftReplacesChat);
+  query.addEventListener("change", notify);
+  return () => query.removeEventListener("change", notify);
+};
+const isDraftNarrow = () => window.matchMedia(draftReplacesChat).matches;
 const suggestions = ["Ayúdame a organizar mis ideas", "Explícame algo nuevo", "Dame ideas para empezar"];
 
 type Workspace = { id: string; name: string };
@@ -135,6 +144,30 @@ function ChatThread({
   const [externallySourced, setExternallySourced] = useState(false);
   const [agent, setAgent] = useState<ChatAgent | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
+  const draftOpener = useRef<HTMLButtonElement>(null);
+  const chatLayout = useRef<HTMLDivElement | null>(null);
+  const draftNarrow = useSyncExternalStore(subscribeDraftNarrow, isDraftNarrow);
+  const draftLayout = useRef({ narrow: draftNarrow, open: draftOpen });
+  // Chromium drops focus from a control the crossing hides before any resize or media event fires.
+  const droppedFromLayout = useRef(false);
+  // A ref callback, because the layout mounts only once the chat has loaded.
+  const watchLayout = useCallback((element: HTMLDivElement) => {
+    chatLayout.current = element;
+    const noteDrop = (event: FocusEvent) => {
+      const control = event.target instanceof HTMLElement ? event.target : null;
+      if (!event.relatedTarget && control && !control.checkVisibility()) droppedFromLayout.current = true;
+    };
+    const noteFocus = () => {
+      droppedFromLayout.current = false;
+    };
+    element.addEventListener("focusout", noteDrop);
+    element.addEventListener("focusin", noteFocus);
+    return () => {
+      chatLayout.current = null;
+      element.removeEventListener("focusout", noteDrop);
+      element.removeEventListener("focusin", noteFocus);
+    };
+  }, []);
   const appDraft = appDrafts.findLast(({ state }) => state === "previewed");
   const sourceWorkspaceId = chatId ? null : workspaceId;
   const [sourceSelection, setSourceSelection] = useState<SourceSelection>({
@@ -293,8 +326,21 @@ function ChatThread({
   useEffect(() => {
     if (!draftOpen) return;
     document.getElementById("app-draft-heading")?.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
+    if (window.matchMedia(draftReplacesChat).matches) window.scrollTo(0, 0);
   }, [draftOpen]);
+
+  useEffect(() => {
+    const now = { narrow: draftNarrow, open: draftOpen };
+    const active = document.activeElement;
+    const hidden = droppedFromLayout.current
+      ? active === document.body
+      : active instanceof HTMLElement && Boolean(chatLayout.current?.contains(active)) && !active.checkVisibility();
+    const target = appDraft ? draftFocus(draftLayout.current, now, hidden) : null;
+    draftLayout.current = now;
+    if (target) droppedFromLayout.current = false;
+    if (target === "opener") draftOpener.current?.focus();
+    if (target === "heading") document.getElementById("app-draft-heading")?.focus({ preventScroll: true });
+  }, [draftNarrow, draftOpen, appDraft]);
 
   const busy = status === "submitted" || status === "streaming";
   const agentOff = agent?.enabled === false;
@@ -391,8 +437,12 @@ function ChatThread({
 
   const lastMessage = messages.at(-1);
   return (
-    <div className={appDraft ? `chat-layout has-draft ${draftOpen ? "draft-open" : ""}` : "chat-layout"}>
-      <div className="chat-thread">
+    <div
+      ref={watchLayout}
+      className="ag-chat-layout"
+      data-draft={appDraft ? (draftOpen ? "open" : "closed") : undefined}
+    >
+      <div className="ag-chat-thread">
         {started ? (
           <Conversation ref={conversation}>
             {messages.map((message) => {
@@ -461,9 +511,15 @@ function ChatThread({
           </ConversationEmptyState>
         )}
         {appDraft && (
-          <button type="button" className="draft-open-button" onClick={() => setDraftOpen(true)}>
+          <Button
+            ref={draftOpener}
+            variant="outline"
+            size="sm"
+            className="ag-draft-open"
+            onClick={() => setDraftOpen(true)}
+          >
             Ver app en borrador
-          </button>
+          </Button>
         )}
         <PromptInput
           ref={composer}
@@ -493,11 +549,18 @@ function ChatThread({
           key={appDraft.id}
           draft={appDraft}
           externallySourced={externallySourced}
-          onBack={() => setDraftOpen(false)}
+          onBack={() => {
+            // The control that was pressed is hidden now: focus goes to the one that opens the draft again.
+            flushSync(() => setDraftOpen(false));
+            draftOpener.current?.focus();
+          }}
           onCancel={() => {
-            setAppDrafts((current) => current.filter(({ id }) => id !== appDraft.id));
-            setDraftOpen(false);
-            setNotice("Borrador cancelado.");
+            flushSync(() => {
+              setAppDrafts((current) => current.filter(({ id }) => id !== appDraft.id));
+              setDraftOpen(false);
+              setNotice("Borrador cancelado.");
+            });
+            composer.current?.querySelector("textarea")?.focus();
           }}
         />
       )}
@@ -550,6 +613,7 @@ function Shell() {
   const { destination } = view;
   const [railOpen, setRailOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTarget>();
+  const [openApp, setOpenApp] = useState<Named>();
   const [headingFocusChatId, setHeadingFocusChatId] = useState<string>();
   const navigation = useRef(0);
 
@@ -710,15 +774,15 @@ function Shell() {
           }
         >
           {logoutAlert}
-          <section className="empty" aria-labelledby="welcome-heading">
-            <p className="eyebrow">Chat</p>
+          <section className="signed-out" aria-labelledby="welcome-heading">
+            <p className="signed-out-eyebrow">Chat</p>
             <h1 id="welcome-heading">Te damos la bienvenida</h1>
             {session === "loading" && <p role="status">Comprobando la sesión…</p>}
             {session === "error" && <p role="alert">No se pudo comprobar la sesión.</p>}
             {session !== "loading" && (
               <>
-                <p className="muted">Inicia sesión para conversar con el asistente.</p>
-                <a className="primary" href={loginPath}>
+                <p className="ag-muted">Inicia sesión para conversar con el asistente.</p>
+                <a className="signed-out-login" href={loginPath}>
                   Iniciar sesión
                 </a>
               </>
@@ -735,7 +799,7 @@ function Shell() {
       <ShellFrame
         railOpen={railOpen}
         onRailOpenChange={setRailOpen}
-        title={destinationTitle(destination, railChats, railApps)}
+        title={destinationTitle(destination, railChats, railApps, openApp)}
         actions={
           destination.kind === "chat" && (
             <Button
@@ -809,6 +873,7 @@ function Shell() {
             key={destination.appId}
             id={destination.appId}
             onShare={() => setShareDialog({ kind: "blueprint", id: destination.appId })}
+            onLoad={setOpenApp}
           />
         ) : (
           <ChatThread
@@ -841,12 +906,13 @@ if (root) {
       defaultPreset,
     );
   }
+  const brand = presets.find(({ id }) => id === document.documentElement.dataset.theme) ?? presets[0];
   createRoot(root).render(
     sharedId ? (
       shareKind === "blueprints" ? (
-        <SharedBlueprint id={sharedId} loginPath={loginPath} />
+        <SharedBlueprint id={sharedId} loginPath={loginPath} brand={brand} />
       ) : (
-        <SharedChat id={sharedId} loginPath={loginPath} />
+        <SharedChat id={sharedId} loginPath={loginPath} brand={brand} />
       )
     ) : (
       <Shell />

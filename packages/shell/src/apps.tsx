@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
-import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { liveViews, lostAccess, serialLoads } from "./live.ts";
-import { UiSurface } from "./ui-surface";
+import { Alert, AppCard, Artifact, Badge, Button, Card, Field, Icon, Input, Select, Skeleton, UiSurface } from "./ui";
 import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
@@ -22,9 +22,11 @@ type AppAccess = {
   providers: { id: string; label: string; linked: boolean }[];
 };
 
-function checklist(title: string, items: string[]): UiSurfaceV1 {
-  return { version: 1, blocks: [{ kind: "checklist", title, items }] };
-}
+/** The kernel's 409 codes for a draft whose sources forbid an app, in the words the panel uses. */
+const refusals = new Map([
+  ["source_restricted", "Este chat usó fuentes externas; no se puede crear la app."],
+  ["source_unavailable", "La selección de la fuente ya no está disponible."],
+]);
 
 function post(path: string, body: Record<string, unknown> = {}) {
   return fetch(path, {
@@ -48,6 +50,8 @@ export function AppDraftPanel({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmationRefused, setConfirmationRefused] = useState(false);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
   const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
@@ -56,9 +60,16 @@ export function AppDraftPanel({
     try {
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
       if (action === "confirm" && response.status === 409) {
-        const refusal = (await response.json()) as { code?: string };
-        if (refusal.code === "source_restricted" || refusal.code === "source_unavailable") {
-          setConfirmationRefused(true);
+        const refusal = refusals.get(((await response.json()) as { code?: string }).code ?? "");
+        if (refusal) {
+          // Crear app goes away. If it still had focus, Cancelar borrador is the decision left; focus that moved on
+          // since the press, such as into the composer, stays where it is.
+          const hadFocus = document.activeElement === createButton.current;
+          flushSync(() => {
+            setConfirmationRefused(true);
+            setError(refusal);
+          });
+          if (hadFocus) cancelButton.current?.focus();
           return;
         }
       }
@@ -73,14 +84,41 @@ export function AppDraftPanel({
   }
 
   return (
-    <aside className="app-draft" aria-labelledby="app-draft-heading">
-      <button type="button" className="draft-back" onClick={onBack}>
-        Volver al chat
-      </button>
-      <h2 id="app-draft-heading" tabIndex={-1}>
-        App en borrador
-      </h2>
-      <p className="muted" role="status">
+    <Artifact
+      className="ag-draft"
+      titleId="app-draft-heading"
+      title={draft.spec.title}
+      badge={<Badge tone="signal">Borrador</Badge>}
+      description="Solo lectura. No se ha creado ninguna app."
+      actions={
+        <Button variant="ghost" size="sm" className="ag-draft-back" onClick={onBack}>
+          Volver al chat
+        </Button>
+      }
+      footer={
+        <>
+          {error && (
+            <p className="ag-error" role="alert">
+              {error}
+            </p>
+          )}
+          <Button
+            ref={cancelButton}
+            variant="outline"
+            aria-disabled={pending || undefined}
+            onClick={() => void decide("cancel")}
+          >
+            Cancelar borrador
+          </Button>
+          {!blocked && (
+            <Button ref={createButton} aria-disabled={pending || undefined} onClick={() => void decide("confirm")}>
+              Crear app
+            </Button>
+          )}
+        </>
+      }
+    >
+      <p className="ag-hint" role="status">
         {draft.sourced
           ? blocked
             ? "La selección de la fuente ya no está disponible."
@@ -90,23 +128,9 @@ export function AppDraftPanel({
             : "Revisa la lista antes de crear la app."}
       </p>
       {!(draft.sourced && blocked) && (
-        <UiSurface
-          surface={checklist(draft.spec.title, draft.spec.items)}
-          checklistItem={(text) => (draft.sourced ? <span className="source-excerpt">{text}</span> : text)}
-        />
+        <UiSurface checklist={{ title: "Tareas", items: draft.spec.items.map((text) => ({ text })) }} />
       )}
-      <div className="app-actions">
-        {!blocked && (
-          <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
-            Confirmar
-          </button>
-        )}
-        <button type="button" disabled={pending} onClick={() => void decide("cancel")}>
-          Cancelar
-        </button>
-      </div>
-      {error && <p role="alert">{error}</p>}
-    </aside>
+    </Artifact>
   );
 }
 
@@ -124,41 +148,54 @@ export function AppList({
 }) {
   const section = useRef<HTMLElement>(null);
   return (
-    <section ref={section} className="empty app-list-view" aria-label="Apps" tabIndex={-1}>
+    <section ref={section} className="app-list-view" aria-label="Apps" tabIndex={-1}>
       {failed ? (
-        <>
-          <p role="alert">No se pudieron cargar las apps.</p>
-          <button
-            type="button"
-            onClick={() => {
-              // Reintentar goes away while the list loads; focus waits on the list's section.
-              section.current?.focus();
-              onRetry();
-            }}
-          >
-            Reintentar
-          </button>
-        </>
+        <Alert
+          tone="destructive"
+          title="No se pudieron cargar las apps."
+          action={
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                // Reintentar goes away while the list loads; focus waits on the list's section.
+                section.current?.focus();
+                onRetry();
+              }}
+            >
+              Reintentar
+            </Button>
+          }
+        />
       ) : (
-        !apps && <p role="status">Cargando apps…</p>
+        !apps && (
+          <>
+            <p className="ag-hint" role="status">
+              Cargando apps…
+            </p>
+            <div className="app-list-skeleton">
+              <Skeleton height="4.75rem" radius="var(--radius-lg)" />
+              <Skeleton height="4.75rem" radius="var(--radius-lg)" />
+            </div>
+          </>
+        )
       )}
       {apps &&
         (apps.length === 0 ? (
-          <p className="muted">Aún no tienes apps.</p>
+          <p className="ag-muted">Aún no tienes apps.</p>
         ) : (
           <ul className="app-list">
             {apps.map((app) => (
               <li key={app.id}>
-                <a href={`/shell/apps/${app.id}`}>{app.name}</a>
-                {app.private && <span className="muted"> · Privada</span>}
+                <AppCard name={app.name} href={`/shell/apps/${app.id}`} sourced={app.private ?? false} />
               </li>
             ))}
           </ul>
         ))}
       {apps && onCreate && (
-        <button type="button" className="primary" onClick={onCreate}>
+        <Button icon="plus" onClick={onCreate}>
           Crear app
-        </button>
+        </Button>
       )}
     </section>
   );
@@ -171,13 +208,25 @@ async function failure(response: Response, fallback: string) {
   return body?.code === "busy" && typeof body.error === "string" ? body.error : fallback;
 }
 
-export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
+export function RunningApp({
+  id,
+  onShare,
+  onLoad,
+}: {
+  id: string;
+  onShare: () => void;
+  /** The app's own title, once it loads, for the bar. */
+  onLoad: (app: { id: string; title: string }) => void;
+}) {
   const [view, setShownView] = useState<Checklist>();
   const [updates, setUpdates] = useState(0);
   const latest = useRef<string>(undefined);
   /** The last title on screen. The App keeps its name after it closes. */
   const title = useRef<string>(undefined);
   const [access, setAccess] = useState<AppAccess>();
+  /** Why the App did not open: it is gone, or its first load failed with this text. */
+  const [unavailable, setUnavailable] = useState<"missing" | { failed: string }>();
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const [lost, setLost] = useState(false);
@@ -186,8 +235,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   const reload = useRef(() => {});
   const shown = useRef(false);
   const section = useRef<HTMLElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
-  const focusHeading = useRef(false);
+  const focusSection = useRef(false);
   const path = `/shell/api/apps/${id}`;
   const setView = useCallback((next: Checklist | undefined) => {
     latest.current = next && JSON.stringify(next);
@@ -196,24 +244,30 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   }, []);
   const limit = view?.private ? 100 : 20;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Reintentar bumps `attempt` to load the app again.
   useEffect(() => {
     const controller = new AbortController();
     let watch: ReturnType<typeof liveViews.watch> | undefined;
+    setUnavailable(undefined);
 
     function lose() {
       watch?.stop();
       watch = undefined;
       controller.abort();
-      // Focus inside the view would fall to the page when the view goes; it moves to the heading instead.
-      focusHeading.current = section.current?.contains(document.activeElement) ?? false;
+      // Focus inside the view would fall to the page when the view goes; it moves to the view's section instead.
+      focusSection.current = section.current?.contains(document.activeElement) ?? false;
       setView(undefined);
       setLost(true);
     }
 
     async function failed(response?: Response) {
-      const fallback = shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.";
-      const show = shown.current ? setRefreshError : setError;
-      show(response ? await failure(response, fallback) : fallback);
+      if (shown.current) {
+        const fallback = "No se pudo actualizar la lista.";
+        setRefreshError(response ? await failure(response, fallback) : fallback);
+      } else {
+        const fallback = "No se pudo abrir la app.";
+        setUnavailable({ failed: response ? await failure(response, fallback) : fallback });
+      }
       return false;
     }
 
@@ -233,8 +287,9 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
           // A reload that changes what is on screen came from someone else. Assistive tech hears it once.
           if (shown.current && JSON.stringify(next) !== latest.current) setUpdates((count) => count + 1);
           setView(next);
-          // The first view replaces the error of an earlier failed load. Later ones keep the error of an action.
-          if (!shown.current) setError("");
+          onLoad({ id, title: next.title });
+          // The first view replaces the failure of an earlier load.
+          setUnavailable(undefined);
           setRefreshError("");
           shown.current = true;
           return true;
@@ -250,7 +305,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
     void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
         if (response.status === 404) {
-          setError("App no disponible. No tienes permiso para verla o ya no existe.");
+          setUnavailable("missing");
         } else if (response.status === 204) {
           // A preview refreshes when its state changes. A published App is served by its own origin instead.
           watch = liveViews.watch(id, { reload: loads.stale, lost: lose });
@@ -262,7 +317,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError("No se pudo abrir la app.");
+        if (!controller.signal.aborted) setUnavailable({ failed: "No se pudo abrir la app." });
       });
     return () => {
       controller.abort();
@@ -270,10 +325,10 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       reload.current = () => {};
       shown.current = false;
     };
-  }, [id, path, setView]);
+  }, [id, path, attempt, onLoad, setView]);
 
   useEffect(() => {
-    if (lost && focusHeading.current) heading.current?.focus();
+    if (lost && focusSection.current) section.current?.focus();
   }, [lost]);
 
   async function mutate(action: "toggle" | "add", body: Record<string, unknown>) {
@@ -298,79 +353,103 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
     }
   }
 
+  const back = (
+    <a className="ag-btn ag-btn-ghost ag-btn-sm app-back" href="/shell/apps">
+      Volver a tus apps
+    </a>
+  );
+
   if (lost) {
     return (
-      <section className="app-view" aria-labelledby="app-heading">
-        <a href="/shell/apps">Volver a tus apps</a>
-        <h1 id="app-heading" ref={heading} tabIndex={-1}>
-          {title.current ?? "App"}
-        </h1>
-        <p role="alert">Ya no tienes acceso a esta app.</p>
+      <section ref={section} className="app-view" aria-label={title.current ?? "App"} tabIndex={-1}>
+        {back}
+        <Alert tone="destructive" title="Ya no tienes acceso a esta app." />
       </section>
     );
   }
 
+  const loading = !view && !access && !unavailable;
   return (
-    <section ref={section} className="app-view" aria-labelledby="app-heading">
-      <a href="/shell/apps">Volver a tus apps</a>
-      <h1 id="app-heading">{view?.title ?? "App"}</h1>
+    <section ref={section} className="app-view" aria-label={title.current ?? "App"} tabIndex={-1}>
+      {back}
       {view?.private ? (
-        <p className="muted">App privada. Las apps con datos de fuentes no se pueden compartir.</p>
+        <Alert tone="warning" title="App privada. Las apps con datos de fuentes no se pueden compartir." />
       ) : (
         (view || access) && (
-          <button type="button" onClick={onShare}>
+          <Button variant="outline" icon="share-2" onClick={onShare}>
             Compartir como Blueprint
-          </button>
+          </Button>
         )
       )}
-      {error && <p role="alert">{error}</p>}
-      {refreshError && refreshError !== error && <p role="alert">{refreshError}</p>}
+      {unavailable === "missing" && (
+        <Alert tone="destructive" title="App no disponible. No tienes permiso para verla o ya no existe." />
+      )}
+      {typeof unavailable === "object" && (
+        <Alert
+          tone="destructive"
+          title={unavailable.failed}
+          action={
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                // Reintentar goes away while the app loads; focus waits on the view's section.
+                section.current?.focus();
+                setAttempt((count) => count + 1);
+              }}
+            >
+              Reintentar
+            </Button>
+          }
+        />
+      )}
+      {error && <Alert tone="destructive" title={error} />}
+      {refreshError && refreshError !== error && <Alert tone="destructive" title={refreshError} />}
       <p className="ag-sr" role="status">
         {updates > 0 && <span key={updates}>La lista cambió.</span>}
       </p>
-      {!view && !access && !error && <p role="status">Cargando app…</p>}
+      {loading && (
+        <>
+          <p className="ag-hint" role="status">
+            Cargando app…
+          </p>
+          <div className="app-skeleton">
+            <Skeleton width="40%" />
+            <Skeleton />
+            <Skeleton />
+          </div>
+        </>
+      )}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (
         <>
-          {view.items.length === 0 && <p className="muted">Todavía no hay tareas.</p>}
+          {view.items.length === 0 && <p className="ag-muted">Todavía no hay tareas.</p>}
           <UiSurface
-            surface={checklist(
-              "Tareas",
-              view.items.map((item) => item.text),
-            )}
-            checklistItem={(label, index) => (
-              <label className="app-check">
-                <input
-                  type="checkbox"
-                  checked={view.items[index]?.done ?? false}
-                  disabled={pending}
-                  onChange={(event) => void mutate("toggle", { index, done: event.target.checked })}
-                />
-                {view.private ? <span className="source-excerpt">{label}</span> : label}
-              </label>
-            )}
+            checklist={{ title: "Tareas", items: view.items }}
+            onToggle={(index, done) => void mutate("toggle", { index, done })}
+            disabled={pending}
           />
           {view.items.length < limit ? (
             <form
-              className="app-actions"
+              className="app-add"
               onSubmit={(event) => {
                 event.preventDefault();
                 if (!pending && text.trim()) void mutate("add", { text });
               }}
             >
-              <input
+              <Input
                 aria-label="Nueva tarea"
                 placeholder="Nueva tarea"
                 maxLength={120}
                 value={text}
                 onChange={(event) => setText(event.target.value)}
               />
-              <button type="submit" disabled={pending || !text.trim()}>
+              <Button type="submit" aria-disabled={pending || !text.trim() || undefined}>
                 Añadir
-              </button>
+              </Button>
             </form>
           ) : (
-            <p className="muted">La lista llegó al límite de {limit} tareas.</p>
+            <p className="ag-muted">La lista llegó al límite de {limit} tareas.</p>
           )}
         </>
       )}
@@ -451,60 +530,69 @@ function AccessPanel({
     }
   }
 
+  const label = access.alternate
+    ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
+    : "Principal";
+  const busy = pending || undefined;
   return (
-    <section aria-labelledby="app-access-heading">
-      <h2 id="app-access-heading">Acceso a la app</h2>
-      <a href={access.origin}>Abrir app</a>
-      <p>
-        Inicio de sesión:{" "}
-        {access.alternate
-          ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
-          : "Principal"}
-        .
-      </p>
+    <Card
+      className="app-access"
+      aria-labelledby="app-access-heading"
+      title={<span id="app-access-heading">Acceso a la app</span>}
+      description={`Inicio de sesión: ${label}.`}
+      action={
+        <a className="ag-btn ag-btn-outline ag-btn-sm" href={access.origin}>
+          <Icon name="external-link" />
+          Abrir app
+        </a>
+      }
+    >
       {access.providers.length === 0 ? (
-        <p className="muted">No hay proveedores alternativos para esta app.</p>
+        <p className="ag-muted">No hay proveedores alternativos para esta app.</p>
       ) : (
         <>
-          <label>
-            Proveedor
-            <select value={selected} disabled={pending} onChange={(event) => setSelected(event.target.value)}>
-              {access.providers.map(({ id, label, linked }) => (
-                <option key={id} value={id}>
-                  {label}
-                  {linked ? " (vinculado)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="app-actions">
-            <button
-              type="button"
-              disabled={pending || !provider || provider.linked}
+          <Field label="Proveedor">
+            <Select
+              value={selected}
+              disabled={pending}
+              onValueChange={setSelected}
+              options={access.providers.map(({ id, label, linked }) => ({
+                value: id,
+                label: `${label}${linked ? " (vinculado)" : ""}`,
+              }))}
+            />
+          </Field>
+          <div className="app-access-actions">
+            <Button
+              variant="outline"
+              aria-disabled={busy || !provider || provider.linked || undefined}
               onClick={() => void update("link")}
             >
               Vincular cuenta
-            </button>
-            <button
-              type="button"
-              disabled={pending || !provider?.linked || access.active === selected}
+            </Button>
+            <Button
+              aria-disabled={busy || !provider?.linked || access.active === selected || undefined}
               onClick={() => void update("activate")}
             >
               Activar
-            </button>
-            <button type="button" disabled={pending || !provider?.linked} onClick={() => void update("unlink")}>
+            </Button>
+            <Button
+              variant="outline"
+              aria-disabled={busy || !provider?.linked || undefined}
+              onClick={() => void update("unlink")}
+            >
               Desvincular
-            </button>
+            </Button>
           </div>
         </>
       )}
       {access.alternate && (
-        <button type="button" disabled={pending} onClick={() => void update("restore")}>
+        <Button variant="outline" aria-disabled={busy} onClick={() => void update("restore")}>
           Volver al inicio de sesión principal
-        </button>
+        </Button>
       )}
-      {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert">{error}</p>}
-    </section>
+      {notice && <Alert tone="success" title={notice} />}
+      {error && <Alert tone="destructive" title={error} />}
+    </Card>
   );
 }

@@ -1,8 +1,52 @@
-/* An app name can be one long word; it wraps inside the reading column instead of running past the panel. */
-.app-list a {
-  overflow-wrap: anywhere;
+.app-list-view,
+.app-view {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: var(--space-4);
+  min-width: 0;
 }
-/* Focus rests here only while Reintentar is replaced by the list; the list itself is not a control. */
-.app-list-view:focus {
+.app-list,
+.app-list-skeleton {
+  display: grid;
+  gap: var(--space-3);
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.app-view > * {
+  width: 100%;
+}
+.app-view > .ag-btn {
+  width: auto;
+}
+.app-back {
+  margin-inline-start: -0.625rem;
+}
+.app-skeleton {
+  display: grid;
+  gap: var(--space-3);
+}
+.app-add {
+  display: flex;
+  gap: var(--space-2);
+}
+.app-access-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.app-access .ag-card-body {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+}
+.app-access .ag-card-body > :not(.ag-btn) {
+  width: 100%;
+}
+/* Focus rests here while Reintentar is replaced by what it loads, or once an app closes. Neither view is a control. */
+.app-list-view:focus,
+.app-view:focus {
   outline: none;
 }
