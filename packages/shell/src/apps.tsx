@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { AppSpec } from "../../agent/src/app-spec";
+import { type AppSpec, composeChecklist, type SalesSnapshot } from "../../agent/src/app-spec";
 import { type Checklist, canAdd } from "./app-view.ts";
+import { Composition, type CompositionView } from "./composition";
 import { liveViews, lostAccess, serialLoads } from "./live.ts";
 import { Alert, AppCard, Artifact, Badge, Button, Card, Field, Icon, Input, Select, Skeleton, UiSurface } from "./ui";
 import "./apps.css";
@@ -13,6 +14,7 @@ export type AppDraft = {
   spec: AppSpec;
   appId: string | null;
   sourced?: true;
+  snapshot?: SalesSnapshot;
 };
 
 type AppAccess = {
@@ -52,7 +54,13 @@ export function AppDraftPanel({
   const [confirmationRefused, setConfirmationRefused] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const createButton = useRef<HTMLButtonElement>(null);
-  const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
+  const blocked =
+    confirmationRefused ||
+    (draft.spec.version === 2
+      ? externallySourced && !draft.snapshot
+      : draft.sourced
+        ? draft.spec.items.length === 0
+        : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
     setPending(true);
@@ -119,16 +127,23 @@ export function AppDraftPanel({
       }
     >
       <p className="ag-hint" role="status">
-        {draft.sourced
-          ? blocked
-            ? "La selección de la fuente ya no está disponible."
-            : "Solo estas filas se copiarán a tu app privada."
-          : blocked
-            ? "Este chat usó fuentes externas; no se puede crear la app."
-            : "Revisa la lista antes de crear la app."}
+        {draft.spec.version === 2
+          ? draft.snapshot
+            ? "La app usará una fuente autorizada que podrás actualizar."
+            : "Revisa los componentes antes de crear la app."
+          : draft.sourced
+            ? blocked
+              ? "La selección de la fuente ya no está disponible."
+              : "Solo estas filas se copiarán a tu app privada."
+            : blocked
+              ? "Este chat usó fuentes externas; no se puede crear la app."
+              : "Revisa la lista antes de crear la app."}
       </p>
       {!(draft.sourced && blocked) && (
-        <UiSurface checklist={{ title: "Tareas", items: draft.spec.items.map((text) => ({ text })) }} />
+        <Composition
+          spec={draft.spec.version === 2 ? draft.spec : composeChecklist(draft.spec.title, draft.spec.items)}
+          snapshot={draft.snapshot ?? null}
+        />
       )}
     </Artifact>
   );
@@ -209,6 +224,83 @@ async function failure(response: Response, fallback: string) {
 }
 
 export function RunningApp({
+  id,
+  onShare,
+  onLoad,
+}: {
+  id: string;
+  onShare: () => void;
+  onLoad: (app: { id: string; title: string }) => void;
+}) {
+  const [legacy, setLegacy] = useState(false);
+  const [view, setView] = useState<CompositionView>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const path = `/shell/api/compositions/${id}`;
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch(path, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (response.status === 404) return setLegacy(true);
+        if (!response.ok) {
+          setError((await response.json()).error ?? "No se pudo abrir la app.");
+          return;
+        }
+        const next = (await response.json()) as CompositionView;
+        setView(next);
+        onLoad({ id, title: next.spec.title });
+      } catch {
+        if (!controller.signal.aborted) setError("No se pudo abrir la app.");
+      }
+    })();
+    return () => controller.abort();
+  }, [id, path, onLoad]);
+
+  async function act(action: "add" | "toggle" | "refresh", body: Record<string, unknown> = {}) {
+    if (pending) return false;
+    setPending(true);
+    setError("");
+    try {
+      const response = await post(`${path}/${action}`, body);
+      if (!response.ok) {
+        if (response.status === 403 || response.status === 401) setView(undefined);
+        setError((await response.json().catch(() => null))?.error ?? "No se pudo actualizar la app.");
+        return false;
+      }
+      setView((await response.json()) as CompositionView);
+      return true;
+    } catch {
+      setError("No se pudo actualizar la app.");
+      return false;
+    } finally {
+      setPending(false);
+    }
+  }
+  if (legacy) return <LegacyRunningApp id={id} onShare={onShare} onLoad={onLoad} />;
+  return (
+    <section className="app-view">
+      {error && <Alert tone="destructive" title={error} />}
+      {!view && !error && <Skeleton />}
+      {view && (
+        <>
+          <header className="composition-header">
+            <h1>{view.spec.title}</h1>
+            {view.snapshot && (
+              <Button disabled={pending} onClick={() => void act("refresh")}>
+                Actualizar
+              </Button>
+            )}
+          </header>
+          <Composition {...view} act={act} pending={pending} />
+        </>
+      )}
+    </section>
+  );
+}
+
+function LegacyRunningApp({
   id,
   onShare,
   onLoad,

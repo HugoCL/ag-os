@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { appSpecSchema, text } from "./app-spec.ts";
+import { checklistSpecSchema, text } from "./app-spec.ts";
 
 const maxProfileBytes = 131_072;
 const maxOperatorProfiles = 100;
@@ -34,7 +34,7 @@ export const agentProfileSchema = z.strictObject({
     .max(4)
     .refine(distinct),
   starters: z.array(plainText(200)).max(4),
-  appStarters: z.array(appSpecSchema).max(4),
+  appStarters: z.array(checklistSpecSchema).max(4),
 });
 
 export type AgentProfile = z.infer<typeof agentProfileSchema>;

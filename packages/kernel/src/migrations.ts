@@ -732,6 +732,35 @@ export const migrations = [
     ALTER TABLE chat_turn ADD COLUMN display_surfaces TEXT NOT NULL DEFAULT '[]'
       CHECK (json_valid(display_surfaces) AND json_type(display_surfaces) = 'array');
   `,
+  `
+    CREATE TABLE composed_app (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      spec TEXT NOT NULL CHECK (json_valid(spec)),
+      binding TEXT CHECK (json_valid(binding)),
+      snapshot TEXT CHECK (json_valid(snapshot)),
+      app_id TEXT,
+      resource_id TEXT,
+      CHECK (resource_id IS NULL OR app_id IS NOT NULL),
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, app_id),
+      UNIQUE (org_id, resource_id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, app_id) REFERENCES app(org_id, id) ON DELETE CASCADE,
+      FOREIGN KEY (org_id, resource_id) REFERENCES resource(org_id, id)
+    ) STRICT;
+    CREATE INDEX composed_app_chat ON composed_app(org_id, chat_id, owner_id);
+  `,
+  `
+    ALTER TABLE composed_app ADD COLUMN context_requirements TEXT
+      CHECK (json_valid(context_requirements) AND json_type(context_requirements) = 'array');
+  `,
+  `
+    ALTER TABLE composed_app ADD COLUMN source_query TEXT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

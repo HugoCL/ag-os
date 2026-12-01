@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appSpecSchema } from "./app-spec.ts";
+import { z } from "zod";
+import * as specs from "./app-spec.ts";
+
+const { appSpecSchema } = specs;
 
 const spec = { version: 1, kind: "checklist", title: " Mudanza ", items: [" Cajas "] };
 
@@ -20,4 +23,89 @@ test("an AppSpec is a bounded versioned checklist, not code or grants", () => {
   ]) {
     assert.equal(appSpecSchema.safeParse({ ...spec, ...changes }).success, false);
   }
+});
+
+test("an AppSpec composes catalog blocks without code or live values", () => {
+  const blocks = [
+    { kind: "stat", title: "Ingresos", binding: "sales", metric: "revenue" },
+    { kind: "table", title: "Incidencias", binding: "state", collection: "incidents" },
+    { kind: "form", title: "Nueva incidencia", binding: "state", collection: "incidents", label: "Descripción" },
+  ];
+  const spec = { version: 2, title: "Operaciones", sections: [{ columns: [{ blocks }] }] };
+  assert.deepEqual(appSpecSchema.parse(spec), spec);
+  for (const block of [
+    { kind: "iframe" },
+    { ...blocks[0], value: 4500 },
+    { ...blocks[0], endpoint: "https://example.test" },
+    { ...blocks[2], binding: "sales" },
+  ]) {
+    assert.equal(appSpecSchema.safeParse({ ...spec, sections: [{ columns: [{ blocks: [block] }] }] }).success, false);
+  }
+  assert.equal(appSpecSchema.safeParse({ ...spec, sections: Array(9).fill(spec.sections[0]) }).success, false);
+});
+
+test("multi-field forms bound labels, options and collection row shape", () => {
+  const form = {
+    kind: "form",
+    title: "Registrar",
+    binding: "state",
+    collection: "incidents",
+    fields: [
+      { kind: "text", label: "Incidencia" },
+      { kind: "select", label: "Impacto", options: ["Alto", "Bajo"] },
+    ],
+  };
+  const parse = (...blocks: unknown[]) =>
+    specs.compositionSpecSchema.safeParse({ version: 2, title: "App", sections: [{ columns: [{ blocks }] }] });
+  assert.equal(parse(form).success, true);
+  for (const fields of [
+    [],
+    Array(7).fill(form.fields[0]),
+    [form.fields[0], form.fields[0]],
+    [{ kind: "select", label: "Impacto", options: ["Alto", " Alto "] }],
+    [{ kind: "select", label: "Impacto", options: Array(13).fill("Alto") }],
+  ]) {
+    assert.equal(parse({ ...form, fields }).success, false);
+  }
+  assert.equal(parse({ ...form, label: "Antiguo" }).success, false);
+  assert.equal(parse(form, form).success, false);
+  assert.equal(
+    parse(form, { kind: "checklist", title: "Tareas", binding: "state", collection: "incidents", items: [] }).success,
+    false,
+  );
+});
+
+test("the model schema requires exactly one form shape", () => {
+  const schema = z.toJSONSchema(specs.compositionSpecSchema, { target: "draft-7" });
+  const variants: unknown[] = [];
+  function visit(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    const node = value as {
+      properties?: { kind?: { const?: string } };
+      required?: string[];
+      additionalProperties?: boolean;
+    };
+    if (node.properties?.kind?.const === "form") {
+      assert.equal(node.additionalProperties, false);
+      const keys = Object.keys(node.properties);
+      const required = node.required ?? [];
+      variants.push({
+        allows: keys.filter((key) => key === "label" || key === "fields"),
+        requires: required.filter((key) => key === "label" || key === "fields"),
+      });
+    }
+    for (const child of Object.values(value)) visit(child);
+  }
+  visit(schema);
+  assert.deepEqual(variants, [
+    { allows: ["label"], requires: ["label"] },
+    { allows: ["fields"], requires: ["fields"] },
+  ]);
+});
+
+test("sales snapshots accept bounded numbers, not numeric strings or duplicate rows", () => {
+  const row = { month: "2026-01", region: "Norte", revenue: 12500, target: 15000, orders: 30 };
+  assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [row] }).success, true);
+  assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [{ ...row, revenue: "12500" }] }).success, false);
+  assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [row, row] }).success, false);
 });

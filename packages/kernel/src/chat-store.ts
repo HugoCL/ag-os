@@ -353,6 +353,9 @@ export class ChatStore {
       this.#db
         .prepare("DELETE FROM app_draft WHERE org_id = ? AND owner_id = ? AND chat_id = ? AND state <> 'confirmed'")
         .run(user.orgId, user.id, chatId);
+      this.#db
+        .prepare("DELETE FROM composed_app WHERE org_id = ? AND owner_id = ? AND chat_id = ? AND app_id IS NULL")
+        .run(user.orgId, user.id, chatId);
       this.#db.prepare("DELETE FROM chat_turn WHERE org_id = ? AND chat_id = ?").run(user.orgId, chatId);
       this.#db
         .prepare("DELETE FROM chat WHERE org_id = ? AND owner_id = ? AND id = ?")

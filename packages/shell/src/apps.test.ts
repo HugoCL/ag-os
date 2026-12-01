@@ -30,6 +30,41 @@ const panel = (overrides: Partial<AppDraft> = {}, externallySourced = false) =>
 const buttons = (markup: string) =>
   [...markup.matchAll(/<button[^>]*>(?:<[^>]+>)*([^<]+)<\/button>/g)].map(([, label]) => label);
 
+test("a form draft previews read-only fields and matching table headers", () => {
+  const markup = panel({
+    spec: {
+      version: 2,
+      title: "Operaciones",
+      sections: [
+        {
+          columns: [
+            {
+              blocks: [
+                {
+                  kind: "form",
+                  binding: "state",
+                  collection: "incidents",
+                  title: "Registrar",
+                  fields: [
+                    { kind: "text", label: "Incidencia" },
+                    { kind: "text", label: "Servicio" },
+                    { kind: "select", label: "Impacto", options: ["Alto", "Bajo"] },
+                  ],
+                },
+                { kind: "table", binding: "state", collection: "incidents", title: "Incidencias" },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.match(markup, /Incidencia · Servicio · Impacto/);
+  assert.match(markup, /<section class="composition-table" tabindex="0" role="region" aria-label="Incidencias">/);
+  assert.match(markup, /<th scope="col">Incidencia<\/th><th scope="col">Servicio<\/th><th scope="col">Impacto<\/th>/);
+  assert.doesNotMatch(markup, /<input|role="combobox"/);
+});
+
 test("a draft is an Artifact: its title, a signal Borrador badge, the trust line and the decision in its footer", () => {
   const markup = panel();
   assert.match(

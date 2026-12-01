@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { type AppSpec, appSpecSchema } from "@ag-os/agent";
+import { type ChecklistSpec as AppSpec, checklistSpecSchema as appSpecSchema } from "@ag-os/agent";
 import type { AppId, Identity, WorkspaceId } from "@ag-os/protocol";
 import type { createChatSources } from "./chat-sources.ts";
 import {

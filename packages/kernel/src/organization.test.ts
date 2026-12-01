@@ -52,18 +52,26 @@ const driver: RuntimeDriver = {
     // Like the guest shim, the fake guest calls under the invocation that it is running.
     const current = new AsyncLocalStorage<string>();
     let checklist: Record<string, (...args: JsonValue[]) => Promise<JsonValue>> | undefined;
-    if (spec.bundle.entry === "checklist-app.js") {
+    if (["checklist-app.js", "composed-app.js"].includes(spec.bundle.entry)) {
       const bytes = spec.bundle.files.get(spec.bundle.entry);
       assert.ok(bytes);
       const { default: App } = await import(`data:text/javascript;base64,${Buffer.from(bytes).toString("base64")}`);
-      const call = async (method: string, args: JsonValue[]) => {
-        const result = await calls.call(current.getStore() as string, "ITEMS", method, args);
+      const call = async (binding: string, method: string, args: JsonValue[]) => {
+        const result = await calls.call(current.getStore() as string, binding, method, args);
         if (result.status !== "done") throw new Error("Unexpected guest refusal");
         return result.value;
       };
-      checklist = new App({
-        ITEMS: { get: (...args: JsonValue[]) => call("get", args), put: (...args: JsonValue[]) => call("put", args) },
-      });
+      checklist = new App(
+        Object.fromEntries(
+          spec.bindings.map((binding) => [
+            binding,
+            {
+              get: (...args: JsonValue[]) => call(binding, "get", args),
+              put: (...args: JsonValue[]) => call(binding, "put", args),
+            },
+          ]),
+        ),
+      );
     }
     return {
       exited: promise,
@@ -95,7 +103,7 @@ const inventory = {
   credentialEnv: "AGOS_MCP_CREDENTIAL_TEST",
 };
 
-async function inventoryMcp(t: TestContext, dir: string) {
+async function inventoryMcp(t: TestContext, dir: string, result?: (query: unknown) => object) {
   const { makeCerts }: { makeCerts(dir: string, hosts: string[]): Buffer } = await import(
     new URL("./tls-proxy.mjs", import.meta.url).href
   );
@@ -124,7 +132,11 @@ async function inventoryMcp(t: TestContext, dir: string) {
         });
       }
       if (method === "tools/call" && params?.name === inventory.method) {
-        return send({ content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }] });
+        return send(
+          result?.(params.arguments?.query) ?? {
+            content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }],
+          },
+        );
       }
       return response.writeHead(400).end();
     },
@@ -396,6 +408,174 @@ test("a chat share grants one named user an immutable snapshot and can be revoke
   const unconfigured = await issue(`${sourced}/share`, afterSource.version);
   assert.equal(unconfigured.status, 403, "with no source policy no recipient can read the source");
   assert.deepEqual(await unconfigured.json(), { error: "Esta persona no puede leer todas las fuentes de este chat" });
+});
+
+test("a composition shares persisted state between a form and a table", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("ops-owner@example.test");
+  const call = (path: string, body?: object) =>
+    app.request(`/shell/api/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const { chat } = (await (await call("chats", {})).json()) as { chat: { id: string } };
+  const stream = await call(`chats/${chat.id}/messages`, {
+    prompt: "Crea una app de incidencias",
+    requestId: "ops-composition",
+  });
+  assert.match(await stream.text(), /"kind":"form"/);
+  const { drafts } = (await (await call(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  assert.ok(drafts[0]);
+  const { appId } = (await (await call(`drafts/${drafts[0].id}/confirm`, {})).json()) as { appId: string };
+  const route = `compositions/${appId}`;
+  assert.equal((await call(`${route}/add`, { collection: "unknown", text: "No debe guardarse" })).status, 400);
+  assert.equal((await call(`${route}/add`, { collection: "incidents", text: "Inventario sin conciliar" })).status, 200);
+  const view = (await (await call(route)).json()) as { state: object };
+  assert.deepEqual(view.state, { incidents: [{ text: "Inventario sin conciliar", done: false }] });
+});
+
+test("a composition form saves one row with its text and select fields", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("ops-owner@example.test");
+  const call = (path: string, body?: object) =>
+    app.request(`/shell/api/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const { chat } = (await (await call("chats", {})).json()) as { chat: { id: string } };
+  const stream = await call(`chats/${chat.id}/messages`, {
+    prompt: "Crea una app de incidencias con campos",
+    requestId: "ops-fields",
+  });
+  await stream.text();
+  const { drafts } = (await (await call(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  assert.ok(drafts[0], "the model can propose a form with text and select fields");
+  const { appId } = (await (await call(`drafts/${drafts[0].id}/confirm`, {})).json()) as { appId: string };
+  const route = `compositions/${appId}`;
+  for (const values of [
+    ["Caída", "API"],
+    ["Caída", "API", "Crítico"],
+    [" ", "API", "Alto"],
+    ["Caída", "x".repeat(121), "Alto"],
+  ]) {
+    assert.equal((await call(`${route}/add`, { collection: "incidents", values })).status, 400);
+  }
+  assert.equal((await call(`${route}/add`, { collection: "incidents", text: "No debe guardarse" })).status, 400);
+  assert.equal(
+    (await call(`${route}/add`, { collection: "incidents", values: [" Caída ", "API", "Alto"] })).status,
+    200,
+  );
+  const view = (await (await call(route)).json()) as { state: object };
+  assert.deepEqual(view.state, { incidents: [{ values: ["Caída", "API", "Alto"] }] });
+});
+
+test("a sales dashboard refreshes only while its owner can read the bound source", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const dir = mkdtempSync(join(homedir(), ".agos-sales-policy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policyFile = join(dir, "sources.json");
+  let calls = 0;
+  let revenue = 12345;
+  const salesQuery = "Crea un dashboard de ventas solo para la región Norte";
+  const { endpoint, caFile } = await inventoryMcp(t, dir, (query) => {
+    calls++;
+    return {
+      content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }],
+      structuredContent: {
+        rows: [
+          { month: "2026-01", region: query === salesQuery ? "Norte" : "Todas", revenue, target: 15000, orders: 30 },
+        ],
+      },
+    };
+  });
+  writeFileSync(policyFile, "[]");
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint, undefined, { policyFile, caFile });
+  const owner = await app.signIn("sales-owner@example.test");
+  const stranger = await app.signIn("sales-stranger@example.test");
+  const call = (path: string, body?: object, cookie = owner) =>
+    app.request(`/shell/api/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const { chat } = (await (await call("chats", {})).json()) as { chat: { id: string; workspaceId: string } };
+  const user = await (await app.rpc({ cookie: owner })).whoAmI();
+  const sales = {
+    ...inventory,
+    endpoint,
+    format: "sales-v1",
+    grants: [{ orgId: user.orgId, workspaceId: chat.workspaceId, userId: user.id }],
+  };
+  const previousSource = { ...sales, id: "previous-inventory", format: undefined };
+  writeFileSync(policyFile, JSON.stringify([sales, previousSource]));
+  const earlier = await call(`chats/${chat.id}/messages`, {
+    prompt: "¿Cuántas cajas hay?",
+    sourceIds: [previousSource.id],
+    requestId: "earlier-source",
+  });
+  assert.match(await earlier.text(), /"references":\[\{"id":"[^"]+","label":"Inventario"/);
+  calls = 0;
+  const stream = await call(`chats/${chat.id}/messages`, {
+    prompt: salesQuery,
+    sourceIds: [sales.id],
+    requestId: "dashboard",
+  });
+  assert.match(await stream.text(), /"toolName":"proposeSourcedApp"/);
+  const { drafts } = (await (await call(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  assert.ok(drafts[0]);
+  const confirmed = await call(`drafts/${drafts[0].id}/confirm`, {});
+  assert.equal(confirmed.status, 200);
+  const { appId } = (await confirmed.json()) as { appId: string };
+  const view = `compositions/${appId}`;
+  assert.match(await (await call(view)).text(), /12345/);
+  assert.equal(calls, 1);
+  revenue = 24680;
+  assert.equal((await call(`${view}/refresh`, {}, stranger)).status, 404);
+  const refreshed = await (await call(`${view}/refresh`, {})).text();
+  assert.match(refreshed, /24680/);
+  assert.match(refreshed, /"region":"Norte"/);
+  assert.equal(calls, 2);
+  writeFileSync(policyFile, JSON.stringify([sales]));
+  for (const response of [await call(view), await call(`${view}/refresh`, {})]) {
+    assert.equal(response.status, 403);
+    assert.doesNotMatch(await response.text(), /12345|24680/);
+  }
+  assert.equal(calls, 2, "revoking an earlier source prevents any MCP refresh");
+  writeFileSync(policyFile, JSON.stringify([previousSource]));
+  const denied = await call(`${view}/refresh`, {});
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(await denied.text(), /12345|24680/);
+  assert.equal(calls, 2, "revoking the directly bound source also prevents refresh");
+
+  writeFileSync(policyFile, JSON.stringify([sales, previousSource]));
+  const newDraft = await call(`chats/${chat.id}/messages`, {
+    prompt: salesQuery,
+    sourceIds: [sales.id],
+    requestId: "dashboard-to-delete",
+  });
+  assert.match(await newDraft.text(), /"toolName":"proposeSourcedApp"/);
+  const { drafts: pending } = (await (await call(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  assert.ok(pending[0]);
+  const deleted = await app.request(`/shell/api/chats/${chat.id}`, {
+    method: "DELETE",
+    headers: { cookie: owner, origin: app.origin },
+  });
+  assert.equal(deleted.status, 204);
+  assert.equal((await call(`drafts/${pending[0].id}/confirm`, {})).status, 404);
+  assert.match(await (await call(view)).text(), /24680/, "chat deletion leaves the confirmed app intact");
 });
 
 test("a sourced chat share opens only while the recipient can read every source the chat read", async (t) => {

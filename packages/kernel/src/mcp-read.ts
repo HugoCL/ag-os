@@ -1,3 +1,4 @@
+import { type SalesSnapshot, salesSnapshotSchema } from "@ag-os/agent";
 import { createMCPClient } from "@ai-sdk/mcp";
 import { sourceRows } from "./source-rows.ts";
 
@@ -12,9 +13,18 @@ export type ReadConnector = (input: {
   query: string;
   signal: AbortSignal;
   allowed: () => boolean;
-}) => Promise<{ excerpt: string; rows?: string[] }>;
+  format?: "sales-v1";
+}) => Promise<{ excerpt: string; rows?: string[]; sales?: SalesSnapshot }>;
 
-export const readConnector: ReadConnector = async ({ endpoint, credential, method, query, signal, allowed }) => {
+export const readConnector: ReadConnector = async ({
+  endpoint,
+  credential,
+  method,
+  query,
+  signal,
+  allowed,
+  format,
+}) => {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)]);
   let received = 0;
   const client = await createMCPClient({
@@ -73,6 +83,11 @@ export const readConnector: ReadConnector = async ({ endpoint, credential, metho
       excerpt.includes(credential)
     ) {
       throw new Error("Resultado no válido.");
+    }
+    if (format === "sales-v1") {
+      const sales = salesSnapshotSchema.safeParse(result.structuredContent);
+      if (!sales.success || JSON.stringify(sales.data).includes(credential)) throw new Error("Resultado no válido.");
+      return { excerpt, sales: sales.data };
     }
     const rows = sourceRows(result.structuredContent, credential);
     return rows ? { excerpt, rows } : { excerpt };

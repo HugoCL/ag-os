@@ -1,6 +1,6 @@
 import { type FormEvent, type ReactNode, type Ref, useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { AppSpec } from "../../agent/src/app-spec";
+import type { ChecklistSpec } from "../../agent/src/app-spec";
 import {
   Alert,
   Badge,
@@ -21,7 +21,7 @@ import {
 import "./sharing.css";
 
 type Snapshot = { title: string; messages: { role: "user" | "assistant"; text: string }[] };
-type BlueprintSpec = Pick<AppSpec, "version" | "kind" | "title">;
+type BlueprintSpec = Pick<ChecklistSpec, "version" | "kind" | "title">;
 type Preview = ({ snapshot: Snapshot; sources: string[] } | { spec: BlueprintSpec }) & { version: string };
 type Grant = { id: string; title: string; recipientEmail: string; createdAt: number; revokedAt: number | null };
 export type ShareTarget = { kind: "chat" | "blueprint"; id?: string };
