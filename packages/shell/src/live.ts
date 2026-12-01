@@ -75,17 +75,45 @@ export function createLiveViews(deps: LiveDeps) {
   let failures = 0;
   let retry: unknown = null;
   let linger: unknown = null;
+  /** The opens and closes of each App, one after another. */
+  const queues = new Map<string, Promise<void>>();
 
-  function close(view: View) {
-    if (!view.live) return;
-    void deps
-      .fetch(`/shell/api/apps/${view.appId}/live/${view.live}`, { method: "DELETE", keepalive: true })
-      .catch(() => {});
-    view.live = null;
+  /**
+   * Runs the step after the earlier opens and closes of the same App. The kernel holds one live view per App on a
+   * stream and an open replaces it, so an older open that reached it last would take the place of the newer one.
+   */
+  function serial(appId: string, step: () => Promise<void>) {
+    // With nothing before it, the step starts at once, so a close as the page goes still sends its request.
+    const before = queues.get(appId);
+    const run = (before ? before.then(step) : step()).catch(() => {});
+    queues.set(appId, run);
+    void run.finally(() => {
+      if (queues.get(appId) === run) queues.delete(appId);
+    });
   }
 
-  async function open(view: View) {
+  function remove(appId: string, live: string) {
+    return deps.fetch(`/shell/api/apps/${appId}/live/${live}`, { method: "DELETE", keepalive: true }).then(
+      () => {},
+      () => {},
+    );
+  }
+
+  function close(view: View) {
+    const live = view.live;
+    if (!live) return;
+    view.live = null;
+    serial(view.appId, () => remove(view.appId, live));
+  }
+
+  function open(view: View) {
     const on = stream;
+    serial(view.appId, () => opening(view, on));
+  }
+
+  async function opening(view: View, on: string | null) {
+    // A newer stream opens the view again, and a view that the person left needs none.
+    if (on !== stream || view.stopped) return;
     let response: Response;
     try {
       response = await deps.fetch(`/shell/api/apps/${view.appId}/live`, {
@@ -100,7 +128,7 @@ export function createLiveViews(deps: LiveDeps) {
     // An open that a newer stream or the person's leaving overtook is dropped. A closed stream took its views along.
     if (on !== stream) return;
     if (view.stopped) {
-      if (id) close({ ...view, live: id });
+      if (id) await remove(view.appId, id);
       return;
     }
     if (id) {
@@ -116,7 +144,7 @@ export function createLiveViews(deps: LiveDeps) {
     if (event.type === "stream") {
       stream = field(event.data, "id") ?? null;
       failures = 0;
-      for (const view of views) void open(view);
+      for (const view of views) open(view);
       return;
     }
     const live = field(event.data, "live");
@@ -190,7 +218,7 @@ export function createLiveViews(deps: LiveDeps) {
       views.add(view);
       if (linger !== null) deps.clearTimeout(linger);
       linger = null;
-      if (stream) void open(view);
+      if (stream) open(view);
       else start();
       return {
         live: () => view.live,

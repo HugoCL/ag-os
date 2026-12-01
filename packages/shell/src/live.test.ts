@@ -5,9 +5,16 @@ import { createLiveViews, lingerMs, retryMs, serverEvents } from "./live.ts";
 const encoder = new TextEncoder();
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** A kernel of fakes: each `GET /shell/api/live` is one stream the test writes to, and each open answers `opens`. */
+/**
+ * A kernel of fakes: each `GET /shell/api/live` is one stream the test writes to, and each open answers `opens`. `hub`
+ * holds the live view of each App as the kernel does: an open replaces it, and a close removes only the id it names.
+ * With `holdOpens`, each open waits in `held` until the test lets it reach the kernel.
+ */
 function fixture() {
   const requests: string[] = [];
+  const hub = new Map<string, string>();
+  const held: (() => void)[] = [];
+  let holdOpens = false;
   const streams: { send: (text: string) => void; end: () => void }[] = [];
   const timers: { run: () => void; ms: number }[] = [];
   const opens: (() => Response | Promise<Response>)[] = [];
@@ -29,7 +36,21 @@ function fixture() {
         streams.push({ send: (text) => controller.enqueue(encoder.encode(text)), end: () => controller.close() });
         return new Response(body, { status: 200 });
       }
-      if (method === "POST") return opens.shift()?.() ?? Response.json({ live: `live-${++next}` });
+      const [, , , , app = "", , closing] = String(input).split("/");
+      if (method === "POST") {
+        const arrive = () => {
+          const answer = opens.shift()?.() ?? Response.json({ live: `live-${++next}` });
+          if (answer instanceof Response && answer.ok)
+            void answer
+              .clone()
+              .json()
+              .then(({ live }) => hub.set(app, live));
+          return answer;
+        };
+        if (!holdOpens) return arrive();
+        return new Promise((resolve) => held.push(() => resolve(arrive())));
+      }
+      if (hub.get(app) === closing) hub.delete(app);
       return new Response(null, { status: 204 });
     },
     setTimeout: (run, ms) => {
@@ -49,6 +70,11 @@ function fixture() {
   const push = (type: string, live: string) => streams.at(-1)?.send(`event: ${type}\ndata: {"live":"${live}"}\n\n`);
   return {
     requests,
+    hub,
+    held,
+    holdOpens: () => {
+      holdOpens = true;
+    },
     streams,
     timers,
     opens,
@@ -232,6 +258,33 @@ test("a live view that opens after the person left is closed at once", async () 
   assert.equal(f.requests.at(-1), "DELETE /shell/api/apps/a/live/late");
   assert.deepEqual(f.events, []);
 });
+
+for (const order of ["oldest", "newest"] as const) {
+  test(`returning to an App while its first open is in flight keeps the live view the kernel holds, ${order} open first`, async () => {
+    const f = fixture();
+    f.holdOpens();
+    const first = f.watch("a");
+    await tick();
+    f.stream("s1");
+    await tick();
+    // The person leaves while the open is in flight, and comes back while the stream lingers.
+    first.stop();
+    const again = f.watch("a");
+    await tick();
+    // The kernel takes the opens that reach it in this order, each one replacing the live view of the App.
+    while (f.held.length) {
+      const arrive = order === "oldest" ? f.held.shift() : f.held.pop();
+      arrive?.();
+      for (let step = 0; step < 6; step++) await tick();
+    }
+    assert.ok(again.live(), "the screen holds a live view");
+    assert.equal(again.live(), f.hub.get("a"), "the one the kernel holds");
+    f.events.length = 0;
+    f.push("stale", again.live() as string);
+    await tick();
+    assert.deepEqual(f.events, ["reload a"]);
+  });
+}
 
 test("serverEvents reads events split across chunks and skips keepalives", async () => {
   const chunks = ["event: st", 'ale\ndata: {"live":"x"}\n', "\n: keepalive\n\n", 'data: {"a":1}\r\n\r\n'];
