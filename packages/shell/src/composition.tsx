@@ -51,8 +51,16 @@ function Chart({ block, rows }: { block: Extract<AppBlock, { kind: "chart" }>; r
           aria-label={block.title}
         >
           <CartesianGrid vertical={false} />
-          <XAxis dataKey="month" tickLine={false} axisLine={false} tickMargin={10} minTickGap={24} />
+          <XAxis
+            dataKey="month"
+            tick={{ fill: "var(--muted-foreground)" }}
+            tickLine={false}
+            axisLine={false}
+            tickMargin={10}
+            minTickGap={24}
+          />
           <YAxis
+            tick={{ fill: "var(--muted-foreground)" }}
             tickLine={false}
             axisLine={false}
             width={64}
