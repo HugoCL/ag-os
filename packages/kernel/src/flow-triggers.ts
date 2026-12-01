@@ -55,6 +55,9 @@ export class FlowTriggers {
 
   /** Sets the cursor of a version that was just enabled. A change trigger starts at the audit head. */
   reset(flow: { orgId: OrgId; id: string }, version: number, trigger: AutomaticTrigger, now: number): void {
+    // An enabled version starts fresh, so no turn held for this flow can fire.
+    const prefix = `${flow.orgId}\0${flow.id}\0`;
+    for (const key of [...this.#held.keys()]) if (key.startsWith(prefix)) this.#held.delete(key);
     let cursor = this.#audit.head(flow.orgId);
     if (trigger.kind === "trigger.schedule") {
       const last = this.#db
@@ -86,20 +89,33 @@ export class FlowTriggers {
       )
       .all(minute) as ScannedFlow[];
     for (const flow of flows) {
-      transaction(this.#db, () => {
-        const current = this.#db
-          .prepare(
-            `SELECT f.last_scheduled_run_at AS lastScheduledRunAt FROM flow f JOIN flow_trigger t
-             ON t.org_id = f.org_id AND t.flow_id = f.id AND t.version = f.enabled_version
-             WHERE f.org_id = ? AND f.id = ? AND f.enabled = 1 AND t.version = ? AND t.cursor = ?`,
-          )
-          .get(flow.orgId, flow.id, flow.version, flow.cursor);
-        if (!current) return;
-        if (flow.kind === "trigger.change") this.#scanChanges(flow, now);
-        else this.#scanSchedule(flow, now, minute, current.lastScheduledRunAt as number | null);
-      });
+      // The held turns change only once the scan's transaction commits, so a rollback keeps the turn it held.
+      this.#afterCommit = [];
+      try {
+        transaction(this.#db, () => {
+          const current = this.#db
+            .prepare(
+              `SELECT f.last_scheduled_run_at AS lastScheduledRunAt FROM flow f JOIN flow_trigger t
+               ON t.org_id = f.org_id AND t.flow_id = f.id AND t.version = f.enabled_version
+               WHERE f.org_id = ? AND f.id = ? AND f.enabled = 1 AND t.version = ? AND t.cursor = ?`,
+            )
+            .get(flow.orgId, flow.id, flow.version, flow.cursor);
+          if (!current) {
+            const key = heldKey(flow);
+            this.#afterCommit.push(() => this.#held.delete(key));
+            return;
+          }
+          if (flow.kind === "trigger.change") this.#scanChanges(flow, now);
+          else this.#scanSchedule(flow, now, minute, current.lastScheduledRunAt as number | null);
+        });
+        for (const apply of this.#afterCommit) apply();
+      } finally {
+        this.#afterCommit = [];
+      }
     }
   }
+
+  #afterCommit: Array<() => void> = [];
 
   #scanSchedule(flow: ScannedFlow, now: number, minute: number, lastScheduledRunAt: number | null): void {
     const spec = this.#host.spec(flow.orgId, flow.id, flow.version);
@@ -111,7 +127,9 @@ export class FlowTriggers {
       const key = heldKey(flow);
       const held = this.#held.get(key);
       if (room && lastScheduledRunAt !== null && now - lastScheduledRunAt < MINUTE_MS) {
-        if (count === 1 && (held === undefined || held <= flow.cursor)) this.#held.set(key, latest);
+        if (count === 1 && (held === undefined || held <= flow.cursor)) {
+          this.#afterCommit.push(() => this.#held.set(key, latest));
+        }
         return;
       }
       if (room && held !== undefined && held > flow.cursor && held < latest) {
@@ -209,7 +227,7 @@ export class FlowTriggers {
   #moveCursor(flow: TriggeredFlow, cursor: number): void {
     const key = heldKey(flow);
     const held = this.#held.get(key);
-    if (held !== undefined && held <= cursor) this.#held.delete(key);
+    if (held !== undefined && held <= cursor) this.#afterCommit.push(() => this.#held.delete(key));
     this.#db
       .prepare("UPDATE flow_trigger SET cursor = ? WHERE org_id = ? AND flow_id = ? AND version = ?")
       .run(cursor, flow.orgId, flow.id, flow.version);

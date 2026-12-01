@@ -3301,3 +3301,46 @@ test("a schedule deferred only by the one-minute floor fires with its original t
   assert.deepEqual(scheduled(), [60_000, 2 * 60_000, 3 * 60_000]);
   assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
 });
+
+test("a held schedule turn survives a replay whose cursor write rolls back", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const { store, org, workspace, db } = fixture(t, () => now);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Minutos",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }),
+  );
+  await store.flows.enable(org, flow.id);
+  const scheduled = () =>
+    db
+      .prepare("SELECT scheduled_at FROM flow_run WHERE flow_id = ? ORDER BY scheduled_at")
+      .all(flow.id)
+      .map((row) => (row.scheduled_at as number) - start);
+  // The 00:01 turn runs late, so the floor holds the 00:02 turn.
+  now = start + 60_000 + 59_002;
+  await store.flows.pump();
+  now = start + 2 * 60_000 + 59_001;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  // The replay of the held turn fails at its cursor write, after 00:03 is also due. The transaction rolls back.
+  let refuse = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuse && sql.startsWith("UPDATE flow_trigger SET cursor")) {
+      refuse = false;
+      throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+    }
+    return prepare.call(this, sql);
+  });
+  t.mock.method(console, "error", () => {});
+  now = start + 3 * 60_000 + 2;
+  await store.flows.pump().catch(() => {});
+  assert.equal(refuse, false, "the cursor write was refused once");
+  assert.deepEqual(scheduled(), [60_000], "the rolled-back replay started no run");
+  // The retry still fires the held 00:02 turn with its own time, and skips nothing.
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+});
