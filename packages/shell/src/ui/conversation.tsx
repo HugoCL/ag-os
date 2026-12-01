@@ -28,6 +28,7 @@ const emptyTitle = (
 );
 
 export type ConversationEmptyStateProps = Omit<HTMLAttributes<HTMLElement>, "title"> & {
+  /** `null` leaves the label out, for a title that already says where the person is. */
   eyebrow?: ReactNode;
   /** Two tones: wrap the last word in `<em>` and it turns ink. */
   title?: ReactNode;
@@ -47,7 +48,7 @@ export function ConversationEmptyState({
 }: ConversationEmptyStateProps) {
   return (
     <section className={cx("ag-empty", className)} aria-labelledby={titleId} {...props}>
-      <p className="ag-label">{eyebrow}</p>
+      {eyebrow === null ? null : <p className="ag-label">{eyebrow}</p>}
       <h2 className="ag-empty-title" id={titleId} tabIndex={titleId ? -1 : undefined}>
         {title}
       </h2>

@@ -1,0 +1,85 @@
+/* What the copy includes, read before the recipient is chosen. */
+.share-terms {
+  display: grid;
+  gap: var(--space-3);
+  font: 400 0.875rem / 1.55 var(--font-sans);
+}
+.share-terms p,
+.share-terms ul {
+  margin: 0;
+}
+.share-terms ul {
+  margin-top: var(--space-2);
+  padding-inline-start: var(--space-5);
+}
+/* The copy scrolls in its own box, so the recipient field stays close to the terms. */
+.share-preview {
+  display: grid;
+  gap: var(--space-3);
+  max-height: 18rem;
+  padding: var(--space-4);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--background);
+}
+.share-preview:focus-visible {
+  outline-offset: -2px;
+}
+.share-issued {
+  display: grid;
+  gap: var(--space-3);
+}
+.share-dialog .ag-dialog-footer > form {
+  display: contents;
+}
+.share-grants {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.share-grants > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding-block: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.share-grants > li + li {
+  border-top: 1px solid var(--border);
+}
+.share-grants > li:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.share-grant {
+  display: grid;
+  gap: 0.125rem;
+  min-width: 0;
+  font: 400 0.875rem / 1.45 var(--font-sans);
+}
+.share-grant strong {
+  font-weight: 600;
+}
+
+/* The recipient's pages: the panel alone, with no rail. */
+.shared-blueprint,
+.shared-install {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+}
+.shared-blueprint > p {
+  margin: 0;
+}
+.shared-install {
+  width: 100%;
+  margin-top: var(--space-3);
+}
+.shared-install > .ag-field,
+.shared-install > .ag-alert {
+  max-width: 24rem;
+}

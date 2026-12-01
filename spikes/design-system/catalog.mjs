@@ -102,6 +102,7 @@ export const components = [
 
 - The list is a \`popover\` with \`radius-lg\` and \`shadow-overlay\`. The row under the pointer or the keyboard is \`accent\`; the chosen one is semibold with a check. It opens upward when there is no room below.
 - Full keyboard: arrows, Home and End move; Enter or Space choose; Escape closes; typing jumps to a match. Focus stays on the trigger, which is a \`combobox\` pointing at a \`listbox\`.
+- \`onValueChange\` fires only when the value changes. Confirming the option already chosen closes the list and fires nothing, so a caller can key work to the value, such as a request ID that a retry must reuse.
 - \`variant="field"\` (default) looks like an \`Input\` and belongs in a \`Field\`. \`variant="ghost"\` is a word and a chevron for a toolbar, as in the composer's model picker; give it an \`aria-label\`.
 - A \`description\` under an option is for telling similar choices apart, not for help text.
 - Two or three exclusive options read better as a segmented control (\`ThemeSettings\` shows the pattern). More than about twelve wants a search field, which this is not.`,
@@ -203,7 +204,9 @@ export const components = [
 - The browser traps focus and closes on Escape; \`onOpenChange(false)\` fires either way.
 - One decision per dialog. The primary action sits last in the footer and names the outcome.
 - It takes \`radius-xl\` and \`shadow-overlay\`, like everything that sits above the page.
-- \`inline\` renders it in the flow for documentation, as below. Product code never sets it.`,
+- \`inline\` renders it in the flow for documentation, as below. Product code never sets it.
+- The Shell also takes \`dismissible\` (default true). Pass false while the dialog's work must finish first, such as a source preview on its way: Escape does nothing and Cerrar is \`aria-disabled\`.
+- In the Shell's share dialogs the terms come before the recipient field, and the one ink button in the footer names the outcome: Crear enlace privado, then Copiar enlace once the link exists.`,
     `render(<A.Dialog inline size="lg" title="Compartir chat" description="Crea una copia de solo lectura para una persona de tu organización." footer={<><A.Button variant="outline">Cancelar</A.Button><A.Button>Crear enlace</A.Button></>}>
   <A.Field label="Correo de la persona"><A.Input type="email" placeholder="nombre@empresa.com" /></A.Field>
   <A.Alert title="La copia no se actualiza">Los mensajes nuevos no aparecerán en ella.</A.Alert>
@@ -272,7 +275,8 @@ render(<div style={{display:"flex",flexDirection:"column",height:420,width:"100%
 - The question is set in two tones. The lead-in is \`muted-foreground\`; wrap the word that matters in \`<em>\` and it turns ink. This replaces bold and italic as the display emphasis: one \`<em>\` per title, at its end.
 - It is the only place \`text-display\` appears. Keep the question to one line on a desktop.
 - When the chat starts an app, change the question, not the layout: "¿Qué app quieres <em>crear?</em>".
-- In the Shell the bar's \`h1\` already names the chat, so the question is an \`h2\`. \`titleId\` gives it an id and makes it a focus target.`,
+- In the Shell the bar's \`h1\` already names the chat, so the question is an \`h2\`. \`titleId\` gives it an id and makes it a focus target.
+- The Shell's \`eyebrow={null}\` leaves the label out, for a title that already says where the person is, such as "Chat compartido" on a shared chat's sign-in screen.`,
     `render(<A.ConversationEmptyState description="Escribe una pregunta o empieza con una idea.">
   <A.Suggestions items={["Ayúdame a organizar mis ideas","Crea una app de lista para la mudanza","Explícame algo nuevo"]} />
 </A.ConversationEmptyState>);`,
@@ -439,9 +443,9 @@ render(<Demo />);`,
   ],
   [
     "Artifact", AI, 380, true,
-    `A generated thing with its own title bar, beside or inside the chat: an AppDraft, a preview, a document. Pass \`title\`, optional \`description\` and \`badge\`, \`actions\` for the bar, \`footer\`, \`onClose\`, and the content as children.
+    `A generated thing with its own title bar, beside or inside the chat: an AppDraft, a preview, a document. Pass \`title\`, optional \`description\` and \`badge\`, \`actions\` for the bar, \`footer\`, \`onClose\`, and the content as children. In the Shell, \`titleId\` makes the title a focus target, and the bar holds "Volver al chat" instead of \`onClose\`.
 
-- This is the Shell's draft panel: a second inset panel next to the chat, with the same \`radius-xl\` and hairline.
+- This is the Shell's draft panel: a second inset panel next to the chat, with the same \`radius-xl\` and hairline. At 900px and below it replaces the chat, and "Volver al chat" returns to it.
 - Mark what the agent just made with a \`signal\` badge: "Borrador".
 - The footer holds the decision: "Crear app" primary, "Cancelar borrador" beside it.
 - State the trust boundary in the description: "Solo lectura. No se ha creado ninguna app."`,
@@ -463,7 +467,7 @@ render(<Demo />);`,
   /* ---------------- Generative UI ---------------- */
   [
     "UiSurface", G, 520, true,
-    `Renders a UiSurface payload: the versioned, bounded list of blocks a model proposes through the \`displayUi\` tool. Pass the validated \`surface\` (\`{version, blocks}\`); optionally \`checklistItem(text, index)\` to draw each checklist row yourself and \`onChoice(block, ids)\` for a \`choice\` block.
+    `Renders a UiSurface payload: the versioned, bounded list of blocks a model proposes through the \`displayUi\` tool. Pass the validated \`surface\` (\`{version, blocks}\`); optionally \`checklistItem(text, index)\` to draw each checklist row yourself and \`onChoice(block, ids)\` for a \`choice\` block. The Shell's UiSurface takes no \`checklistItem\`: its \`surface\` is a \`ModelSurface\` that only \`parseModelSurface\` returns, and a draft or a running app passes \`checklist\` instead (\`{title, items}\`, rows of \`{text, done}\`, at most 100), with \`onToggle(index, next)\` and \`disabled\` while a running app saves.
 
 - Validate with the catalog schema (\`uiSurfaceSchema\`) before you render. The component trusts the shape it is given, and shows "No se pudo mostrar la vista generada." for a missing surface or an unknown \`kind\`.
 - The model supplies words and numbers only. It cannot send markup, styles, URLs or actions, and every block draws with the Shell's tokens, so a generated view re-themes with the preset.
@@ -490,7 +494,8 @@ render(<Demo />);`,
 
 - Read-only in a chat and in a draft: each row shows an empty, hairline box, so it reads as a checklist that is not live yet.
 - In a running app the host passes \`checked\` (booleans) and \`onToggle(index, next)\`, and the rows become real checkboxes. The model never sets that state; the app's own storage does.
-- \`renderItem(text, index)\` replaces a row entirely.`,
+- \`renderItem(text, index)\` replaces a row entirely.
+- The Shell's ChecklistBlock takes no \`renderItem\`. It takes \`disabled\` while a toggle is saving: the boxes ignore input and keep focus (\`aria-disabled\`, not \`disabled\`).`,
     `function Demo(){ const [c,setC]=React.useState([true,false,false]);
   return <>
     <A.ChecklistBlock title="Semana 1 (vista previa)" items={["Pedir cajas","Avisar al edificio","Contratar el camión"]} />
@@ -570,8 +575,9 @@ render(<div style={{width:"100%",height:520,margin:-20,minWidth:"calc(100% + 40p
 
 - The mark is the app's initial on \`secondary\`. Generated apps have no logo, and a letter is more honest than a stock icon.
 - Visibility is always written out with an icon: Privada, Compartida, Blueprint.
-- \`sourced\` marks an app holding rows copied from an approved source. Such an app cannot be shared, and the card says why before anyone tries.
-- The name is the link. Keep \`actions\` to one or two icon buttons.`,
+- \`sourced\` marks an app with effective source requirements, possibly inherited: its own Data requirements, or ones it inherits through a Resource it reads or a Flow link (GLOSSARY, ADR 0017). Such an app cannot be shared, and the card says why before anyone tries.
+- The name is the link. Keep \`actions\` to one or two icon buttons.
+- The Shell's app list has one heading above it, the bar's \`h1\`, so the name is an \`h2\`. Every app the list shows belongs to the person, so each reads Privada today; \`sourced\` comes from the kernel's \`private\` flag, which is set when the app's effective requirements are not empty.`,
     `render(<>
   <A.AppCard name="Lista para la mudanza" description="8 tareas, 3 hechas" updated="Actualizada hoy" href="#" actions={<A.Button variant="ghost" size="icon" aria-label="Compartir"><A.Icon name="share-2" /></A.Button>} />
   <A.AppCard name="Inventario de bodega" visibility="private" sourced updated="Hace 3 días" href="#" />

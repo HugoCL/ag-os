@@ -63,13 +63,17 @@ export function destinationPath(destination: Destination): string {
   }
 }
 
-type Named = { id: string; title: string };
+export type Named = { id: string; title: string };
 
-/** The bar's title. A chat or an app missing from its list, or still loading, gets a generic name. */
+/**
+ * The bar's title. An open app's own title wins, once the app has loaded it; then its name in the app list. A chat or
+ * an app missing from its list, or still loading, gets a generic name.
+ */
 export function destinationTitle(
   destination: Destination,
   chats: readonly Named[],
   apps: readonly Named[] | undefined,
+  openApp?: Named,
 ): string {
   switch (destination.kind) {
     case "new-chat":
@@ -81,7 +85,11 @@ export function destinationTitle(
     case "apps":
       return "Apps";
     case "app":
-      return apps?.find(({ id }) => id === destination.appId)?.title ?? "App";
+      return (
+        (openApp?.id === destination.appId ? openApp.title : undefined) ??
+        apps?.find(({ id }) => id === destination.appId)?.title ??
+        "App"
+      );
     case "flows":
     case "flow":
       return "Flujos";

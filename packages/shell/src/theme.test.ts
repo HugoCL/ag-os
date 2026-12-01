@@ -228,7 +228,8 @@ test("the build emits the whole token contract per preset, and radius steps scal
 });
 
 test("both fonts ship as local woff2 files with font-display swap and a licence", () => {
-  const css = readFileSync(new URL("./theme.css", import.meta.url), "utf8");
+  const sheet = new URL("./ui/ui.css", import.meta.url);
+  const css = readFileSync(sheet, "utf8");
   const faces = [...css.matchAll(/@font-face \{([^}]*)\}/g)].map((m) => m[1] ?? "");
   assert.deepEqual(
     faces.map((face) => face.match(/font-family: "([^"]+)"/)?.[1]),
@@ -237,12 +238,12 @@ test("both fonts ship as local woff2 files with font-display swap and a licence"
   const notice = readFileSync(new URL("../NOTICE", import.meta.url), "utf8");
   for (const face of faces) {
     const src = face.match(/src: url\("([^"]+)"\) format\("woff2"\)/)?.[1] ?? "";
-    assert.match(src, /^\.\.\/fonts\/[\w-]+\.woff2$/);
-    assert.ok(readFileSync(new URL(src, import.meta.url)).byteLength > 10_000, src);
+    assert.match(src, /^\.\.\/\.\.\/fonts\/[\w-]+\.woff2$/);
+    assert.ok(readFileSync(new URL(src, sheet)).byteLength > 10_000, src);
     assert.match(face, /font-display: swap/);
     const licence = src.replace("-Variable.woff2", "-OFL.txt");
-    assert.match(readFileSync(new URL(licence, import.meta.url), "utf8"), /SIL Open Font License, Version 1\.1/);
-    assert.ok(notice.includes(licence.slice(3)), licence);
+    assert.match(readFileSync(new URL(licence, sheet), "utf8"), /SIL Open Font License, Version 1\.1/);
+    assert.ok(notice.includes(licence.replace("../../", "")), licence);
   }
   assert.doesNotMatch(css, /url\(["']?(https?:)?\/\//);
 });

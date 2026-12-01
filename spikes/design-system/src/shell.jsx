@@ -6,7 +6,7 @@ const visibility = {
   blueprint: { label: "Blueprint", icon: "blocks", tone: "primary" },
 };
 
-/** One App in a list: its name, who can see it, and whether it holds data from an approved source. */
+/** One App in a list: its name, who can see it, and whether it has effective source requirements. */
 export function AppCard({ name, description, visibility: v = "private", sourced = false, updated, href, actions, className }) {
   const vis = visibility[v] || visibility.private;
   const Title = href ? "a" : "span";

@@ -51,6 +51,7 @@ export interface SelectProps {
   options: Array<string | SelectOption>;
   value?: string;
   defaultValue?: string;
+  /** Fires only when the value changes; confirming the option already chosen does not fire it. */
   onValueChange?: (value: string) => void;
   /** Shown while nothing is chosen. Defaults to "Selecciona…". */
   placeholder?: string;
@@ -138,6 +139,8 @@ export interface DialogProps {
   size?: "sm" | "md" | "lg";
   /** Documentation only: render in the flow instead of as a modal. */
   inline?: boolean;
+  /** The Shell: false while the dialog's work must finish first; Escape and Cerrar do nothing. */
+  dismissible?: boolean;
   className?: string;
   children?: React.ReactNode;
 }
@@ -167,6 +170,7 @@ export interface ConversationProps extends React.HTMLAttributes<HTMLDivElement> 
 export declare function Conversation(props: ConversationProps): React.ReactElement;
 
 export interface ConversationEmptyStateProps {
+  /** The Shell: `null` leaves the label out. */
   eyebrow?: React.ReactNode;
   /** Wrap the last word in <em> to set it in ink; the rest is grey. */
   title?: React.ReactNode;
@@ -438,7 +442,7 @@ export interface AppCardProps {
   name: string;
   description?: React.ReactNode;
   visibility?: "private" | "shared" | "blueprint";
-  /** The app holds rows copied from an approved source and cannot be shared. */
+  /** The app has effective source requirements, possibly inherited, so it cannot be shared. */
   sourced?: boolean;
   updated?: string;
   href?: string;

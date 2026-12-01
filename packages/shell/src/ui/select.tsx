@@ -10,6 +10,7 @@ export type SelectProps = FieldControlProps & {
   options: ReadonlyArray<string | SelectOption>;
   value?: string | undefined;
   defaultValue?: string | undefined;
+  /** Fires only when the value changes; confirming the option already chosen does not fire it. */
   onValueChange?: (value: string) => void;
   /** Shown while nothing is chosen. */
   placeholder?: string;
@@ -75,7 +76,7 @@ export function Select({
   const choose = (index: number) => {
     const item = items[index];
     if (!item || item.disabled) return;
-    setCurrent(item.value);
+    if (index !== selected) setCurrent(item.value);
     close();
     trigger.current?.focus();
   };

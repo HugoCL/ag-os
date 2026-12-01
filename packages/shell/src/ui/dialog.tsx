@@ -9,6 +9,8 @@ type DialogContent = {
   footer?: ReactNode;
   /** `sm` for settings, `md` for sources, `lg` for sharing. */
   size?: "sm" | "md" | "lg";
+  /** False while the dialog's work must finish first: Escape and Cerrar do nothing. */
+  dismissible?: boolean;
   className?: string;
   children?: ReactNode;
 };
@@ -30,7 +32,7 @@ export type DialogProps = DialogContent &
 
 /** A modal on the native <dialog>: the browser traps focus and Escape closes it. */
 export function Dialog(props: DialogProps) {
-  const { title, description, footer, size = "md", className, children } = props;
+  const { title, description, footer, size = "md", dismissible = true, className, children } = props;
   const ref = useRef<HTMLDialogElement>(null);
   // The close event arrives a task after close(), so a close the parent asked for is marked to be swallowed.
   const closingFromProp = useRef(false);
@@ -62,6 +64,7 @@ export function Dialog(props: DialogProps) {
           variant="ghost"
           size="icon"
           aria-label="Cerrar"
+          aria-disabled={!dismissible || undefined}
           onClick={() => (props.inline ? props.onOpenChange?.(false) : ref.current?.close())}
         >
           <Icon name="x" />
@@ -88,6 +91,9 @@ export function Dialog(props: DialogProps) {
     <dialog
       ref={ref}
       {...shared}
+      onCancel={(event) => {
+        if (!dismissible) event.preventDefault();
+      }}
       onClose={() => {
         if (closingFromProp.current) closingFromProp.current = false;
         else onOpenChange(false);
