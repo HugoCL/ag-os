@@ -32,7 +32,7 @@ test("visibility is written out with an icon, and private is the default", () =>
   assert.deepEqual(badges(card({ visibility: "blueprint" })), [["primary", svg("blocks"), "Blueprint"]]);
 });
 
-test("an app that holds data from sources carries a warning badge beside its visibility", () => {
+test("an app with effective source requirements carries a warning badge beside its visibility", () => {
   assert.deepEqual(badges(card({ sourced: true })), [
     ["neutral", svg("lock"), "Privada"],
     ["warning", svg("database"), "Con datos de fuentes"],

@@ -81,7 +81,7 @@ test("a failed load is a destructive Alert with Reintentar, and a list loaded ea
   assert.match(list({ failed: true, apps: [{ id: "a1", name: "Lista" }] }), /class="ag-app"/);
 });
 
-test("each app is an AppCard: private, and marked when it holds data from sources", () => {
+test("each app is an AppCard: private, and marked when it has effective source requirements", () => {
   const markup = list({
     apps: [
       { id: "a1", name: "Lista de mudanza" },
