@@ -47,6 +47,7 @@ export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as c
 export const FAILURE_RETRY_MS = 30_000;
 /** What a waiter hears when the kernel closes. */
 export const KERNEL_STOPPING = "El kernel se está deteniendo.";
+export const INPUT_TOO_LARGE = "La entrada del flujo supera 1 MiB.";
 
 const stopping = () => new StoreInputError(KERNEL_STOPPING);
 
@@ -480,7 +481,7 @@ export class Flows {
     const parsedInput = parseJsonValue(input);
     if (!parsedInput.ok) throw new StoreInputError("La entrada del flujo no es JSON.");
     const inputText = JSON.stringify(parsedInput.value);
-    if (exceedsOutputLimit(inputText)) throw new StoreInputError("La entrada del flujo supera 1 MiB.");
+    if (exceedsOutputLimit(inputText)) throw new StoreInputError(INPUT_TOO_LARGE);
     const version = this.#version(flow, flow.enabledVersion);
     const spec = this.#parseSpec(flow.orgId, flow.workspaceId, JSON.parse(version.spec));
     if (!spec.nodes.some((node) => node.kind === "trigger.manual")) {

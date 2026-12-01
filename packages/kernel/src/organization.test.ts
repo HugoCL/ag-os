@@ -23,6 +23,7 @@ import WebSocket from "ws";
 import { AppDrafts } from "./app-drafts.ts";
 import { key, sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
+import { MAX_OUTPUT_BYTES } from "./flows.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
@@ -1079,6 +1080,38 @@ test("only the owner reads an older version of a flow through the Shell", async 
     assert.equal(refused.status, 409);
     assert.deepEqual(await refused.json(), { error: "Esa versión no existe." });
   }
+});
+
+test("a manual run takes an input up to the engine's limit, and a larger one gets its Spanish refusal", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const cookie = await app.signIn("owner@example.test");
+  const call = (method: string, path: string, body?: unknown) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const spec = { version: 1, nodes: [{ id: "start", kind: "trigger.manual" }], edges: [] };
+  const created = await call("POST", "flows", { name: "Entrada", spec });
+  const { flow } = (await created.json()) as { flow: { id: string } };
+  assert.equal((await call("POST", `flows/${flow.id}/enable`, {})).status, 200);
+
+  const input = { notas: "x".repeat(20 * 1024) };
+  const ran = await call("POST", `flows/${flow.id}/run`, { input });
+  assert.equal(ran.status, 200, "a 20 KiB input runs");
+  const { run } = (await ran.json()) as { run: { state: string; steps: { output: unknown }[] } };
+  assert.equal(run.state, "done");
+  assert.deepEqual(run.steps[0]?.output, input);
+
+  // Control: an input over the engine's 1 MiB gets the refusal the run dialog shows.
+  const over = await call("POST", `flows/${flow.id}/run`, { input: "x".repeat(MAX_OUTPUT_BYTES) });
+  assert.equal(over.status, 413);
+  assert.deepEqual(await over.json(), { error: "La entrada del flujo supera 1 MiB." });
+  // The other actions keep their small limit.
+  const enable = await call("POST", `flows/${flow.id}/enable`, { relleno: "x".repeat(20 * 1024) });
+  assert.equal(enable.status, 413);
 });
 
 test("a first flow without a workspace lands in the owner's personal workspace", async (t) => {
