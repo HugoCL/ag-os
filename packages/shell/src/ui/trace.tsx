@@ -100,49 +100,71 @@ const toolStates: Record<ToolPart["state"], { label: string; tone: Tone; live?: 
   "output-denied": { label: "Denegada", tone: "neutral" },
 };
 
-const hasInput = (input: unknown) =>
-  input !== undefined && !(typeof input === "object" && input !== null && Object.keys(input).length === 0);
-
-function ToolSection({ label, error, children }: { label: string; error?: boolean; children: string }) {
+function ToolSection({ label, children }: { label: string; children: string }) {
   return (
     <div className="ag-tool-section">
       <p className="ag-label">{label}</p>
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: the box scrolls, so a keyboard must be able to reach it. */}
-      <pre className={cx("ag-tool-pre", error && "ag-tool-error")} tabIndex={0}>
+      <pre className="ag-tool-pre" tabIndex={0}>
         {children}
       </pre>
     </div>
   );
 }
 
-/** What an open line shows. It is its own component so that a closed line never reads or formats the part. */
-function ToolDetail({ part }: { part: ToolPart }) {
-  const input = hasInput(part.input);
-  return (
-    <>
-      {input ? <ToolSection label="Parámetros">{formatValue(part.input)}</ToolSection> : null}
-      {part.state === "output-error" ? (
-        <ToolSection label="Error" error>
-          {part.errorText}
-        </ToolSection>
-      ) : part.state === "output-available" ? (
-        <ToolSection label="Resultado">{formatValue(part.output)}</ToolSection>
-      ) : input ? null : (
-        <p className="ag-tool-note">Sin detalles todavía.</p>
-      )}
-    </>
-  );
+/** A detail of a tool call that the caller has validated and allows a person to see. */
+export type ToolField = { label: string; value: unknown };
+
+/** Checks a completed part and returns what a person may see of it, or undefined to show nothing. */
+export type ToolDetails = (part: ToolPart) => ToolField[] | undefined;
+
+const toolFailed = "La herramienta no pudo terminar.";
+
+const allowed = (part: ToolPart, details: ToolDetails | undefined) => {
+  if (part.state !== "output-available" || !details) return undefined;
+  try {
+    return details(part);
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * What an open line shows. It is its own component so that a closed line never reads the part. The model's arguments,
+ * the output and `errorText` are never shown as they are: only fields that `details` validated, once the call completed.
+ */
+function ToolDetail({ part, details }: { part: ToolPart; details: ToolDetails | undefined }) {
+  if (part.state === "output-error") {
+    return (
+      <p className="ag-error">
+        <Icon name="circle-alert" size={14} />
+        {toolFailed}
+      </p>
+    );
+  }
+  const fields = allowed(part, details);
+  if (fields?.length) {
+    return fields.map(({ label, value }) => (
+      <ToolSection key={label} label={label}>
+        {formatValue(value)}
+      </ToolSection>
+    ));
+  }
+  const done = part.state === "output-available" || part.state === "output-denied";
+  return <p className="ag-tool-note">{done ? "Sin detalles que mostrar." : "Sin detalles todavía."}</p>;
 }
 
 export type ToolProps = DisclosureProps & {
-  /** An AI SDK tool part. Only its name, state, input, output and errorText are shown. */
+  /** An AI SDK tool part. The line shows its name and state; nothing else of the part is shown unless `details` allows it. */
   part: ToolPart;
+  /** The fields a person may see once the call completed, validated by the caller. Without it, an open line has none. */
+  details?: ToolDetails | undefined;
   /** A human title instead of the code name. */
   title?: ReactNode;
 };
 
 /** One tool call as a line of the trace: its code name and its state as a dot and a word. Opens on error. */
-export function Tool({ part, title, defaultOpen, className, ...props }: ToolProps) {
+export function Tool({ part, details, title, defaultOpen, className, ...props }: ToolProps) {
   const state = toolStates[part.state];
   return (
     <Disclosure
@@ -156,7 +178,7 @@ export function Tool({ part, title, defaultOpen, className, ...props }: ToolProp
       defaultOpen={defaultOpen ?? part.state === "output-error"}
       {...props}
     >
-      <ToolDetail part={part} />
+      <ToolDetail part={part} details={details} />
     </Disclosure>
   );
 }

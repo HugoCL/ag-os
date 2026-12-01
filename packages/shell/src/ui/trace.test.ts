@@ -40,70 +40,109 @@ test("each tool state reads as a dot and a Spanish word, never colour alone", ()
   assert.doesNotMatch(tool({ state: "output-available", output: true }), /ag-status-live/);
 });
 
+const opened = (part: ToolPart, details?: (part: ToolPart) => { label: string; value: unknown }[] | undefined) =>
+  html(createElement(Tool, { part, details, defaultOpen: true }));
+
 test("a tool opens by default only when it failed, and the trigger says so with aria-expanded", () => {
   const failed = tool({ state: "output-error", errorText: "No se pudo generar la respuesta." });
   assert.equal(expanded(failed), "true");
   const controls = failed.match(/aria-controls="([^"]+)"/)?.[1];
   assert.ok(controls && failed.includes(`id="${controls}"`), "aria-controls names the open content");
-  assert.match(failed, /<p class="ag-label">Error<\/p><pre class="ag-tool-pre ag-tool-error" tabindex="0">No se pudo/);
+  assert.match(failed, /<p class="ag-error"><svg[^>]*>.*<\/svg>La herramienta no pudo terminar.<\/p>/);
 
   const done = tool({ state: "output-available", output: true });
   assert.equal(expanded(done), "false");
   assert.doesNotMatch(done, /ag-disclosure-content|aria-controls/, "closed: no content, no dangling reference");
 
-  const opened = html(
-    createElement(Tool, {
-      part: { type: "tool-x", toolCallId: "c", state: "output-available", input: {}, output: { filas: 2 } },
-      defaultOpen: true,
-    }),
-  );
-  assert.equal(expanded(opened), "true");
-  assert.doesNotMatch(opened, /Parámetros/, "an empty input is not shown");
-  assert.match(opened, /Resultado<\/p><pre[^>]*>\{\n {2}&quot;filas&quot;: 2\n\}<\/pre>/);
-
-  const preparing = html(
-    createElement(Tool, { part: { type: "tool-x", toolCallId: "c", state: "input-streaming" }, defaultOpen: true }),
-  );
+  const preparing = opened({ type: "tool-x", toolCallId: "c", state: "input-streaming", input: undefined });
+  assert.equal(expanded(preparing), "true");
   assert.match(preparing, /<p class="ag-tool-note">Sin detalles todavía.<\/p>/, "an open line is never empty");
+  assert.match(
+    opened({ type: "tool-x", toolCallId: "c", state: "output-available", input: {}, output: 1 }),
+    /<p class="ag-tool-note">Sin detalles que mostrar.<\/p>/,
+  );
 });
 
-test("a tool shows its name, state, input, output and error text, and nothing else the part carries", () => {
-  const markup = html(
-    createElement(Tool, {
-      defaultOpen: true,
-      part: {
-        type: "dynamic-tool",
-        toolName: "lookup",
-        toolCallId: "call-secret-id",
-        title: "titulo-oculto",
-        providerExecuted: true,
-        toolMetadata: { token: "metadata-oculta" },
-        state: "output-available",
-        input: { consulta: "cajas" },
-        output: "18 cajas",
-        callProviderMetadata: { agos: { credential: "credencial-oculta" } },
-        resultProviderMetadata: { agos: { raw: "carga-oculta" } },
-      },
-    }),
-  );
-  assert.match(markup, /lookup/);
-  assert.match(markup, /&quot;consulta&quot;: &quot;cajas&quot;/);
-  assert.match(markup, /18 cajas/);
-  for (const hidden of ["call-secret-id", "titulo-oculto", "metadata-oculta", "credencial-oculta", "carga-oculta"]) {
-    assert.ok(!markup.includes(hidden), `${hidden} stays out of the page`);
+test("a tool shows only its name and state: never its input, output, error text or anything else the part carries", () => {
+  const leak = "Proveedor Acme: 18 cajas";
+  const parts: ToolPart[] = [
+    {
+      type: "dynamic-tool",
+      toolName: "lookup",
+      toolCallId: "call-secret-id",
+      title: "titulo-oculto",
+      providerExecuted: true,
+      toolMetadata: { token: "metadata-oculta" },
+      state: "output-available",
+      input: { consulta: leak },
+      output: leak,
+      callProviderMetadata: { agos: { credential: "credencial-oculta" } },
+      resultProviderMetadata: { agos: { raw: "carga-oculta" } },
+    },
+    { type: "tool-x", toolCallId: "c", state: "input-streaming", input: { consulta: leak }, rawInput: leak },
+    { type: "tool-x", toolCallId: "c", state: "input-available", input: { consulta: leak } },
+    { type: "tool-x", toolCallId: "c", state: "output-error", input: { consulta: leak }, errorText: leak },
+  ];
+  for (const part of parts) {
+    const markup = opened(part);
+    assert.match(markup, /ag-tool-note|La herramienta no pudo terminar/, part.state);
+    for (const hidden of [
+      leak,
+      "call-secret-id",
+      "titulo-oculto",
+      "metadata-oculta",
+      "credencial-oculta",
+      "carga-oculta",
+    ]) {
+      assert.ok(!markup.includes(hidden), `${part.state}: ${hidden} stays out of the page`);
+    }
   }
+});
+
+test("details: shown only once the call completed, and a check that throws shows nothing", () => {
+  let checks = 0;
+  const details = () => {
+    checks++;
+    return [{ label: "Título", value: "Mudanza" }];
+  };
+  const input = { title: "Mudanza" };
+  for (const state of ["input-streaming", "input-available", "output-denied"] as const) {
+    const part = { type: "tool-x", toolCallId: "c", state, input, approval: { id: "a", approved: false } } as ToolPart;
+    assert.doesNotMatch(opened(part, details), /Mudanza/, state);
+  }
+  assert.doesNotMatch(
+    opened({ type: "tool-x", toolCallId: "c", state: "output-error", input, errorText: "x" }, details),
+    /Mudanza/,
+  );
+  assert.equal(checks, 0, "a call that has not completed is never checked");
+  const done = { type: "tool-x", toolCallId: "c", state: "output-available", input, output: true } as const;
+  assert.match(
+    opened(done, details),
+    /<p class="ag-label">Título<\/p><pre class="ag-tool-pre" tabindex="0">Mudanza<\/pre>/,
+  );
+  assert.equal(html(createElement(Tool, { part: done, details })).includes("Mudanza"), false, "closed");
+  assert.equal(checks, 1, "a closed line never runs the check");
+  const throwing = () => {
+    throw new Error("no");
+  };
+  assert.match(opened(done, throwing), /Sin detalles que mostrar./);
+  assert.match(
+    opened(done, () => undefined),
+    /Sin detalles que mostrar./,
+  );
 });
 
 test("a closed tool line never reads its detail, and an open one survives any value", () => {
   let reads = 0;
-  const input = Object.defineProperty({}, "consulta", {
+  const value = Object.defineProperty({}, "consulta", {
     enumerable: true,
     get() {
       reads++;
       return "cajas";
     },
   });
-  const closed = tool({ state: "output-available", input, output: input });
+  const part = { type: "tool-x", toolCallId: "c", state: "output-available", input: value, output: value } as const;
+  const closed = html(createElement(Tool, { part, details: (part) => [{ label: "Consulta", value: part.input }] }));
   assert.equal(expanded(closed), "false");
   assert.equal(reads, 0, "nothing is read or formatted while the line is closed");
 
@@ -111,12 +150,10 @@ test("a closed tool line never reads its detail, and an open one survives any va
   cycle.self = cycle;
   let deep: unknown = cycle;
   for (let level = 0; level < 100_000; level++) deep = { a: deep };
-  const open = html(
-    createElement(Tool, {
-      part: { type: "tool-x", toolCallId: "c", state: "output-available", input: cycle, output: deep },
-      defaultOpen: true,
-    }),
-  );
+  const open = opened(part, () => [
+    { label: "Ciclo", value: cycle },
+    { label: "Hondo", value: deep },
+  ]);
   assert.match(open, /&quot;total&quot;: 43n/);
   assert.match(open, /\[circular\]/);
   assert.ok(open.length < 3 * maxFormatChars, `${open.length}`);

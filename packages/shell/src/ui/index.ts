@@ -70,6 +70,8 @@ export {
   Sources,
   type SourcesProps,
   Tool,
+  type ToolDetails,
+  type ToolField,
   type ToolPart,
   type ToolProps,
 } from "./trace";
