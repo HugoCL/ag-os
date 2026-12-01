@@ -58,7 +58,7 @@ const opened = (part: Part) => {
 const spec = { version: 1, kind: "checklist", title: "Mudanza", items: ["Cajas", "Llaves"] };
 const excerpt = "Caja 2: libros. Inventario norte: 18 cajas";
 
-test("a completed proposeApp shows its title and items, validated against the app spec", () => {
+test("a completed proposeApp reads as the draft it made and shows its title and items, validated against the app spec", () => {
   const markup = opened({
     type: "tool-proposeApp",
     toolCallId: "p",
@@ -66,6 +66,7 @@ test("a completed proposeApp shows its title and items, validated against the ap
     input: spec,
     output: {},
   });
+  assert.match(markup, /<span class="ag-disclosure-label">Borrador de app<\/span>/);
   assert.match(markup, /<p class="ag-label">Título<\/p><pre[^>]*>Mudanza<\/pre>/);
   assert.match(markup, /<p class="ag-label">Elementos<\/p><pre[^>]*>Cajas\nLlaves<\/pre>/);
 });

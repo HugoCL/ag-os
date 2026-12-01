@@ -35,12 +35,13 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Chat | A private conversation in a workspace. It contains ordered turns. |
 | Turn | A user's message and the attempt to produce a reply to it. |
 | Trace | What the agent did for a reply, shown under it in the Shell: its reasoning, each tool call with its state, and the sources it read. Each is one line that opens to its detail. It shows only what the reply's stream already sends to the browser. |
+| Artifact | The panel in the Shell that shows one thing the agent made, with its own title bar, beside the chat. Today it holds an AppDraft. At 900px and below it replaces the chat until the person goes back. |
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
 | Precise | The Shell's default look: ink on paper, one hue, a sans for people and a mono for system labels. A Theme preset carries its values. See ADR 0016. |
 | Signal | The one hue in a Theme preset. It marks the agent, selection, focus, links, and the first data series. A preset without it falls back to its primary colour. |
 | App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
 | AppDraft | An owner-scoped draft record in the kernel that holds a validated `AppSpec` and optional source provenance in state `previewed`, `cancelled`, or `confirmed`. Confirming it compiles the spec with a trusted template into a Bundle and creates one App. |
-| UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks rendered by the trusted `UiSurface` component. In chat the model produces it through `displayUi`. Draft previews and running checklist apps build it from the `AppSpec` and the checklist state. |
+| UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks rendered by the trusted `UiSurface` component. In chat the model produces it through `displayUi`, and the Shell draws it only after `parseModelSurface` checks it. Draft previews and running checklist apps pass the component an app checklist instead: rows of text and done state, at most 100, drawn with the same blocks. |
 | Chat snapshot | An immutable read-only copy of eligible chat content. |
 | Share grant | A revocable record giving one named user in the same org read-only access to an immutable Chat snapshot. Unlike a Grant, which gives an App access to a Resource through a binding, a share grant grants no access to a workspace, live chat, Bundle, or process. An App share is a separate term, and it does reach a running App. |
 | App Gateway | The trusted HTTP entry point that checks identity and app access before serving a published App. |

@@ -1,5 +1,6 @@
 import "./ui.css";
 
+export { Artifact, type ArtifactProps } from "./artifact";
 export { Badge, type BadgeProps, Status, type StatusProps, type Tone } from "./badge";
 export { Button, type ButtonProps } from "./button";
 export { Alert, type AlertProps, Avatar, type AvatarProps, Card, type CardProps } from "./card";
@@ -61,6 +62,19 @@ export {
   type ShellFrameProps,
 } from "./shell";
 export { useCopy } from "./state.ts";
+export {
+  type AppChecklist,
+  appChecklistLimit,
+  ChecklistBlock,
+  type ChecklistBlockProps,
+  type ModelSurface,
+  parseModelSurface,
+  SummaryBlock,
+  type SummaryBlockProps,
+  type UiBlock,
+  UiSurface,
+  type UiSurfaceProps,
+} from "./surface";
 export { type TabItem, Tabs, type TabsProps } from "./tabs";
 export { ThemeSettings, type ThemeSettingsProps } from "./theme-settings";
 export {
