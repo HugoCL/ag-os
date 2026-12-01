@@ -1,4 +1,5 @@
 import { type CSSProperties, type ReactNode, useState } from "react";
+import { Bar, BarChart, CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 import {
   type AppBlock,
   type AppState,
@@ -6,7 +7,9 @@ import {
   compositionBlocks,
   type SalesSnapshot,
 } from "../../agent/src/app-spec";
+import { chartNumberFormat, monthlySeries } from "./chart-data.ts";
 import { Badge, Button, Card, Field, Input, Select, UiSurface } from "./ui";
+import { ChartContainer, ChartTooltip, ChartTooltipContent } from "./ui/chart";
 
 export type CompositionView = { spec: CompositionSpec; snapshot?: SalesSnapshot | null; state?: AppState };
 type Action = (action: "add" | "toggle", body: Record<string, unknown>) => Promise<boolean>;
@@ -48,44 +51,88 @@ export function salesView(rows: SalesRows, filterFields: FilterField[], selectio
 }
 
 function Chart({ block, rows }: { block: Extract<AppBlock, { kind: "chart" }>; rows: SalesSnapshot["rows"] }) {
-  const months = [...new Set(rows.map(({ month }) => month))].sort();
-  const values = months.map((month) =>
-    sum(
-      rows.filter((row) => row.month === month),
-      block.metric,
-    ),
-  );
-  const max = Math.max(1, ...values);
-  const width = 580 / Math.max(1, months.length);
-  const points = values.map((value, index) => [30 + width * (index + 0.5), 170 - (142 * value) / max] as const);
-  const format = block.metric === "revenue" ? money : integers;
+  const data = monthlySeries(rows, block.metric);
+  const format = chartNumberFormat(block.metric);
+  const compact = chartNumberFormat(block.metric, true);
+  const CartesianChart = block.style === "bar" ? BarChart : LineChart;
+  const colors = { revenue: "var(--chart-1)", orders: "var(--chart-4)" };
+  if (!data.length) return <p className="ag-hint">Sin datos para mostrar.</p>;
   return (
-    <svg viewBox="0 0 640 208" role="img" aria-label={block.title} className="composition-chart">
-      <desc>{months.map((month, index) => `${month}: ${format.format(values[index] ?? 0)}`).join("; ")}</desc>
-      <path className="composition-gridline" d="M30 28H610 M30 99H610 M30 170H610" />
-      {block.style === "line" && (
-        <polyline
-          points={points.map((point) => point.join(",")).join(" ")}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="3"
-        />
-      )}
-      {points.map(([x, y], index) => (
-        <g key={months[index]}>
+    <>
+      <p className="ag-hint">
+        {fields[block.metric]}
+        {block.metric === "revenue" ? " · USD" : ""}
+      </p>
+      <ChartContainer config={{ value: { label: fields[block.metric], color: colors[block.metric] } }}>
+        <CartesianChart
+          accessibilityLayer
+          data={data}
+          margin={{ top: 12, right: 12, left: 0, bottom: 0 }}
+          aria-label={block.title}
+        >
+          <CartesianGrid vertical={false} />
+          <XAxis
+            dataKey="month"
+            tick={{ fill: "var(--muted-foreground)" }}
+            tickLine={false}
+            axisLine={false}
+            tickMargin={10}
+            minTickGap={24}
+          />
+          <YAxis
+            tick={{ fill: "var(--muted-foreground)" }}
+            tickLine={false}
+            axisLine={false}
+            width={64}
+            tickFormatter={(value: number) => compact.format(value)}
+            allowDecimals={false}
+          />
+          <ChartTooltip
+            content={(props) => <ChartTooltipContent {...props} format={(value) => format.format(value)} />}
+          />
           {block.style === "bar" ? (
-            <rect x={x - width * 0.31} y={y} width={width * 0.62} height={170 - y} rx="3" fill="currentColor" />
+            <Bar
+              dataKey="value"
+              fill="var(--color-value)"
+              radius={[4, 4, 0, 0]}
+              maxBarSize={56}
+              isAnimationActive={false}
+            />
           ) : (
-            <circle cx={x} cy={y} r="4" fill="currentColor" />
+            <Line
+              dataKey="value"
+              type="monotone"
+              stroke="var(--color-value)"
+              strokeWidth={2}
+              dot={{ r: 3, fill: "var(--color-value)" }}
+              activeDot={{ r: 5 }}
+              isAnimationActive={false}
+            />
           )}
-          {index % Math.ceil(months.length / 8) === 0 && (
-            <text x={x} y="197" textAnchor="middle">
-              {months[index]}
-            </text>
-          )}
-        </g>
-      ))}
-    </svg>
+        </CartesianChart>
+      </ChartContainer>
+      <details className="composition-chart-data">
+        <summary>Ver datos</summary>
+        <TableScroll title={`Datos de ${block.title}`}>
+          <table aria-label={`Datos de ${block.title}`}>
+            <thead>
+              <tr>
+                <th scope="col">Mes</th>
+                <th scope="col">{fields[block.metric]}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.map(({ month, value }) => (
+                <tr key={month}>
+                  <th scope="row">{month}</th>
+                  <td>{format.format(value)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableScroll>
+      </details>
+    </>
   );
 }
 
