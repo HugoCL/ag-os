@@ -347,3 +347,18 @@ export function serialLoads(load: () => Promise<boolean>, mounted: () => boolean
     },
   };
 }
+
+/**
+ * Whether an answer of the view route means the person lost the App: the session ended (401), the App was published (a
+ * bare 403), or access ended (404). A 403 that names a refusal is an ordinary failure. Every load of a view follows an
+ * access check that let the person in, so a loss closes the view from the first load on, and it is never retried.
+ */
+export async function lostAccess(response: Response) {
+  if (response.status === 401 || response.status === 404) return true;
+  if (response.status !== 403) return false;
+  const body = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as { code?: unknown } | null;
+  return typeof body?.code !== "string";
+}

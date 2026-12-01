@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createLiveViews, lingerMs, openTimeoutMs, retryMs, serialLoads, serverEvents } from "./live.ts";
+import { createLiveViews, lingerMs, lostAccess, openTimeoutMs, retryMs, serialLoads, serverEvents } from "./live.ts";
 
 const encoder = new TextEncoder();
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -425,6 +425,26 @@ test("serverEvents reads events split across chunks and skips keepalives", async
     { type: "stale", data: '{"live":"x"}' },
     { type: "message", data: '{"a":1}' },
   ]);
+});
+
+test("a view whose first load after its access check is refused for good closes, and a passing failure does not", async () => {
+  // `/access` let the person in, so a 401, a 404, or a bare 403 on the first load means the App was lost in between.
+  for (const response of [
+    new Response(null, { status: 401 }),
+    new Response(null, { status: 404 }),
+    new Response(null, { status: 403 }),
+    Response.json({ error: "No." }, { status: 403 }),
+  ]) {
+    assert.equal(await lostAccess(response), true, `a first load answered ${response.status} closes the view`);
+  }
+  // The control: a refusal that names its code and a failure of the server leave the view to retry.
+  for (const response of [
+    Response.json({ code: "busy", error: "Ocupada." }, { status: 403 }),
+    new Response(null, { status: 500 }),
+    Response.json({ code: "busy", error: "Ocupada." }, { status: 503 }),
+  ]) {
+    assert.equal(await lostAccess(response), false, `a first load answered ${response.status} retries`);
+  }
 });
 
 test("a load that fails still runs the one that a change queued during it, and a gone view runs none", async () => {

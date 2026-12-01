@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
-import { liveViews, serialLoads } from "./live.ts";
+import { liveViews, lostAccess, serialLoads } from "./live.ts";
 import { UiSurface } from "./ui-surface";
 import "./apps.css";
 
@@ -171,20 +171,6 @@ async function failure(response: Response, fallback: string) {
   return body?.code === "busy" && typeof body.error === "string" ? body.error : fallback;
 }
 
-/**
- * Whether a view on screen lost the App: the session ended (401), the App was published (a bare 403), or access ended
- * (404). A 403 that names a refusal is an ordinary failure.
- */
-async function lostAccess(response: Response) {
-  if (response.status === 401 || response.status === 404) return true;
-  if (response.status !== 403) return false;
-  const body = (await response
-    .clone()
-    .json()
-    .catch(() => null)) as { code?: unknown } | null;
-  return typeof body?.code !== "string";
-}
-
 export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
   const [view, setShownView] = useState<Checklist>();
   const [updates, setUpdates] = useState(0);
@@ -238,7 +224,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         try {
           const live = watch?.live();
           const response = await fetch(live ? `${path}?live=${live}` : path, { signal: controller.signal });
-          if (shown.current && (await lostAccess(response))) {
+          if (await lostAccess(response)) {
             lose();
             return true;
           }
