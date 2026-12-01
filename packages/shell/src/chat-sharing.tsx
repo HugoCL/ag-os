@@ -457,7 +457,7 @@ export type ShareGrantsViewProps = {
   onClose: () => void;
 };
 
-/** The links already sent, newest first, with Revocar acceso on each live one. Stateless, like `ShareLinkView`. */
+/** The links already sent, with Revocar acceso on each live one. Stateless, like `ShareLinkView`. */
 export function ShareGrantsView({ kind, state, grantList, onRetry, onRevoke, onClose }: ShareGrantsViewProps) {
   const blueprint = kind === "blueprint";
   return (
