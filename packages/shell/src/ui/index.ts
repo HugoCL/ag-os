@@ -63,3 +63,15 @@ export {
 export { useCopy } from "./state.ts";
 export { type TabItem, Tabs, type TabsProps } from "./tabs";
 export { ThemeSettings, type ThemeSettingsProps } from "./theme-settings";
+export {
+  Reasoning,
+  type ReasoningProps,
+  type SourceItem,
+  Sources,
+  type SourcesProps,
+  Tool,
+  type ToolDetails,
+  type ToolField,
+  type ToolPart,
+  type ToolProps,
+} from "./trace";
