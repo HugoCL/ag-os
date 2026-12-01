@@ -206,8 +206,9 @@ export function FlowEditor({
   const [tab, setTab] = useState("canvas");
   const [openRun, setOpenRun] = useState<string>();
   const [runsVersion, setRunsVersion] = useState(0);
-  // The spec of the enabled version when it is older than the latest saved one.
-  const [enabledSpec, setEnabledSpec] = useState<{ version: number; spec: FlowSpec }>();
+  // The spec of the enabled version when it is older than the latest saved one, or its failed load.
+  const [enabledSpec, setEnabledSpec] = useState<{ version: number; spec: FlowSpec | "failed" }>();
+  const [enabledLoad, setEnabledLoad] = useState(0);
   const [asking, setAsking] = useState(false);
   const [input, setInput] = useState("");
   const [inputError, setInputError] = useState<string>();
@@ -248,16 +249,17 @@ export function FlowEditor({
     detail && typeof detail === "object" && detail.flow.enabled && detail.flow.version !== detail.latest
       ? detail.flow.version
       : undefined;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `enabledLoad` asks again after a failed load.
   useEffect(() => {
     if (older === undefined) return;
     let cancelled = false;
     void request<Detail>(`/shell/api/flows/${flowId}?version=${older}`).then((result) => {
-      if (!cancelled && result.ok) setEnabledSpec({ version: result.data.version, spec: result.data.spec });
+      if (!cancelled) setEnabledSpec({ version: older, spec: result.ok ? result.data.spec : "failed" });
     });
     return () => {
       cancelled = true;
     };
-  }, [flowId, older]);
+  }, [flowId, older, enabledLoad]);
 
   useEffect(() => {
     if (canvas) saveLayout(flowId, canvas.positions);
@@ -405,7 +407,7 @@ export function FlowEditor({
               Activar
             </Button>
           )}
-          {target?.manual ? (
+          {"manual" in target && target.manual ? (
             <Button
               variant="outline"
               icon="play"
@@ -428,13 +430,32 @@ export function FlowEditor({
           ) : null}
         </div>
       </header>
-      {target?.manual ? (
+      {"manual" in target && target.manual ? (
         <p className="ag-hint flow-run-version" id="flow-run-version">
           {target.enabled
             ? `Ejecuta la versión ${target.version}.`
             : `Activa el flujo para ejecutarlo. Ejecutará la versión ${target.version}.`}
           {dirty && target.enabled ? " Los cambios sin guardar no se ejecutan." : ""}
         </p>
+      ) : null}
+      {"pending" in target && target.pending === "failed" ? (
+        <Alert
+          tone="destructive"
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setEnabledSpec(undefined);
+                setEnabledLoad((value) => value + 1);
+              }}
+            >
+              Reintentar
+            </Button>
+          }
+        >
+          No se pudo cargar la versión activa, así que Ejecutar no está disponible.
+        </Alert>
       ) : null}
       {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
       {invalid.size ? (
@@ -474,7 +495,7 @@ export function FlowEditor({
         onOpenChange={(open) => {
           if (!open && busy !== "run") setAsking(false);
         }}
-        title={`Ejecutar la versión ${target?.version ?? flow.version}`}
+        title={`Ejecutar la versión ${target.version}`}
         description="Los pasos pueden leer esta entrada con «Entrada del flujo». Déjala vacía para no enviar nada."
         size="sm"
         footer={

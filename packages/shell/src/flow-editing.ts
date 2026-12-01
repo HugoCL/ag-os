@@ -92,19 +92,22 @@ export function nextPoll(
 
 type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec };
 
+export type RunTarget =
+  | { version: number; manual: boolean; enabled: boolean }
+  | { version: number; pending: "loading" | "failed" };
+
 /**
  * The version Ejecutar runs and whether its trigger is manual. An active flow runs its enabled version, whose spec is
- * the saved latest one or `enabled`, loaded apart when it is older. An inactive flow would run its latest saved
- * version once activated. The canvas, saved or not, never decides.
+ * the saved latest one or `enabled`, loaded apart when it is older. Until that load answers, the target is pending,
+ * so a failed load is not mistaken for a version without a manual trigger. An inactive flow would run its latest
+ * saved version once activated. The canvas, saved or not, never decides.
  */
-export function runTarget(
-  detail: Detail,
-  enabled: FlowSpec | undefined,
-): { version: number; manual: boolean; enabled: boolean } | undefined {
+export function runTarget(detail: Detail, enabled: FlowSpec | "failed" | undefined): RunTarget {
   const active = detail.flow.enabled;
   const version = active ? detail.flow.version : detail.latest;
   const spec = version === detail.latest ? detail.spec : enabled;
-  if (!spec) return undefined;
+  if (spec === undefined) return { version, pending: "loading" };
+  if (spec === "failed") return { version, pending: "failed" };
   return { version, manual: spec.nodes.some((node) => node.kind === "trigger.manual"), enabled: active };
 }
 

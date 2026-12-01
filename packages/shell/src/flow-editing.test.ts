@@ -161,8 +161,6 @@ test("Ejecutar runs the enabled version's trigger, never the draft's", () => {
     manual: false,
     enabled: true,
   });
-  // An older enabled version that is not loaded yet decides nothing.
-  assert.equal(runTarget({ flow, version: 2, latest: 2, spec: manual }, undefined), undefined);
   // An inactive flow would run its latest saved version once activated.
   assert.deepEqual(runTarget({ flow: { ...flow, enabled: false }, version: 2, latest: 2, spec: manual }, undefined), {
     version: 2,
@@ -244,4 +242,14 @@ test("a run shows a manual trigger's output as the run's input, and every other 
   assert.deepEqual(stepOutput("trigger.change", 2), { label: "Salida", text: "2" });
   assert.equal(stepOutput("trigger.manual", null), undefined, "a run without input shows nothing");
   assert.equal(stepOutput("delay", null), undefined);
+});
+
+test("Ejecutar tells an enabled version that is loading or failed to load from one that is not manual", () => {
+  const manual = emptySpec();
+  const flow = { id: "f", name: "F", workspaceId: "w" as FlowInfo["workspaceId"], enabled: true, version: 1 };
+  const detail = { flow, version: 2, latest: 2, spec: manual };
+  assert.deepEqual(runTarget(detail, undefined), { version: 1, pending: "loading" });
+  assert.deepEqual(runTarget(detail, "failed"), { version: 1, pending: "failed" });
+  const scheduled: FlowSpec = { ...manual, nodes: [{ id: "inicio", kind: "trigger.schedule", cron: "0 9 * * *" }] };
+  assert.deepEqual(runTarget(detail, scheduled), { version: 1, manual: false, enabled: true }, "control: loaded");
 });
