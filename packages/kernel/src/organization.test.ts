@@ -519,6 +519,23 @@ test("a sales dashboard refreshes only while its owner can read the bound source
   assert.equal(denied.status, 403);
   assert.doesNotMatch(await denied.text(), /12345|24680/);
   assert.equal(calls, 2, "revoking the directly bound source also prevents refresh");
+
+  writeFileSync(policyFile, JSON.stringify([sales, previousSource]));
+  const newDraft = await call(`chats/${chat.id}/messages`, {
+    prompt: salesQuery,
+    sourceIds: [sales.id],
+    requestId: "dashboard-to-delete",
+  });
+  assert.match(await newDraft.text(), /"toolName":"proposeSourcedApp"/);
+  const { drafts: pending } = (await (await call(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  assert.ok(pending[0]);
+  const deleted = await app.request(`/shell/api/chats/${chat.id}`, {
+    method: "DELETE",
+    headers: { cookie: owner, origin: app.origin },
+  });
+  assert.equal(deleted.status, 204);
+  assert.equal((await call(`drafts/${pending[0].id}/confirm`, {})).status, 404);
+  assert.match(await (await call(view)).text(), /24680/, "chat deletion leaves the confirmed app intact");
 });
 
 test("a sourced chat share opens only while the recipient can read every source the chat read", async (t) => {
