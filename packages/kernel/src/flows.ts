@@ -187,10 +187,19 @@ export class Flows {
 
   /**
    * Startup and timers. A read failure is logged once and retried on the save backoff.
+   * A timer that fires while a pump is waiting still scans, so one in-flight step does not hold the others.
    * Close cancels that retry. This promise does not reject outward.
    */
   pumpInBackground(): void {
-    if (this.#closed || this.#pumping) return;
+    if (this.#closed) return;
+    if (this.#pumping) {
+      try {
+        this.#launch();
+      } catch (error) {
+        this.#failPump(error);
+      }
+      return;
+    }
     this.#pumping = true;
     void this.pump().then(
       () => {
@@ -199,14 +208,18 @@ export class Flows {
       },
       (error: unknown) => {
         this.#pumping = false;
-        if (this.#closed || isStopping(error)) return;
-        const detail = error instanceof Error ? ` ${error.message}` : "";
-        console.error(`No se pudo revisar las ejecuciones.${detail}`);
-        const delay = SAVE_BACKOFF_MS[this.#pumpFailures] ?? FAILURE_RETRY_MS;
-        this.#pumpFailures += 1;
-        this.#armPumpRetry(delay);
+        this.#failPump(error);
       },
     );
+  }
+
+  #failPump(error: unknown): void {
+    if (this.#closed || isStopping(error)) return;
+    const detail = error instanceof Error ? ` ${error.message}` : "";
+    console.error(`No se pudo revisar las ejecuciones.${detail}`);
+    const delay = SAVE_BACKOFF_MS[this.#pumpFailures] ?? FAILURE_RETRY_MS;
+    this.#pumpFailures += 1;
+    this.#armPumpRetry(delay);
   }
 
   #armPumpRetry(ms: number): void {

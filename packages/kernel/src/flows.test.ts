@@ -11,6 +11,7 @@ import type { ExitReason, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/pr
 import { DriverInterrupted, GuestError, GuestMethodNotFound, InvokeTimeout, StoreInputError } from "@ag-os/protocol";
 import { effectiveRequirements, mcpSource, recordRequirements } from "./data-requirements.ts";
 import {
+  BUSY_BACKOFF_MS,
   type FlowRunner,
   HISTORY_MS,
   MAX_IN_FLIGHT,
@@ -68,11 +69,11 @@ const done = (value: JsonValue, invocationId: string): FlowAttempt => ({
   invocationId,
 });
 
-function fixture(t: TestContext, now = () => Date.now()) {
+function fixture(t: TestContext, now = () => Date.now(), options?: { timers?: boolean }) {
   const dir = mkdtempSync(join(homedir(), ".agos-flow-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "control.sqlite");
-  const store = new Store(path, { clock: now, freeDiskFraction: () => 1 });
+  const store = new Store(path, { clock: options?.timers ? undefined : now, freeDiskFraction: () => 1 });
   const db = new DatabaseSync(path);
   t.after(async () => {
     db.close();
@@ -2280,4 +2281,96 @@ test("an app error with the silence message fails a marked step, and a timeout s
   } finally {
     await kernel.shutdown();
   }
+});
+
+test("a busy step retries on its timer while another run is still in flight", { timeout: 15_000 }, async (t) => {
+  const { store, db, org, workspace, app } = fixture(t, () => Date.now(), { timers: true });
+  const slowApp = app("Lenta");
+  const busyApp = app("Ocupada");
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "work", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "work" }],
+  });
+  const slowFlow = store.flows.create(org, workspace.id, "Lenta", spec(slowApp.id));
+  const busyFlow = store.flows.create(org, workspace.id, "Ocupada", spec(busyApp.id));
+  await store.flows.enable(org, slowFlow.id);
+  await store.flows.enable(org, busyFlow.id);
+  const plant = (flow: { id: string; version: number }) => {
+    const runId = randomUUID();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+    ).run(org, runId, flow.id, flow.version, workspace.id, now, now);
+    const step = db.prepare(
+      `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+    );
+    step.run(org, randomUUID(), runId, "start", 0);
+    step.run(org, randomUUID(), runId, "work", 1);
+    return runId;
+  };
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const scenario = async (withSlow: boolean) => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    let busyCalls = 0;
+    let busyAt = 0;
+    let retriedAt = 0;
+    let slowHeld = false;
+    store.flows.bind(async (_scope, _appId, _method, _args, actor, onInvocation) => {
+      const invocationId = `inv-${withSlow ? "pair" : "solo"}-${calls}`;
+      calls += 1;
+      onInvocation(invocationId);
+      if (actor.kind === "flow" && actor.flowId === slowFlow.id) {
+        slowHeld = true;
+        await gate;
+        slowHeld = false;
+        return done(null, invocationId);
+      }
+      busyCalls += 1;
+      if (busyCalls === 1) {
+        busyAt = Date.now();
+        return { status: "busy" };
+      }
+      retriedAt = Date.now();
+      return done(null, invocationId);
+    });
+    const busyRun = plant(busyFlow);
+    const slowRun = withSlow ? plant(slowFlow) : undefined;
+    store.flows.pumpInBackground();
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    for (let turn = 0; turn < 40 && (busyCalls < 1 || (withSlow && !slowHeld)); turn += 1) await flush();
+    assert.equal(busyCalls, 1, withSlow ? "the busy step has backed off" : "control: the busy step has backed off");
+    if (withSlow) assert.equal(slowHeld, true, "the other run is in flight");
+    const deadline = Date.now() + 2_500;
+    while (busyCalls < 2 && Date.now() < deadline) await pause(20);
+    const gap = (retriedAt === 0 ? Date.now() : retriedAt) - busyAt;
+    try {
+      const label = withSlow
+        ? "the busy step retries while the other run is still in flight"
+        : "control: the busy step retries on its timer";
+      assert.equal(busyCalls, 2, label);
+      if (withSlow) assert.equal(slowHeld, true, "the other run has not finished");
+      assert.ok(gap >= BUSY_BACKOFF_MS[0] - 100 && gap < 2_500, `${label}; the retry waited ${gap}ms`);
+    } finally {
+      release();
+    }
+    const pending = [busyRun, slowRun].filter((id): id is string => id !== undefined);
+    for (let turn = 0; turn < 150 && pending.some((id) => store.flows.show(org, id).state === "active"); turn += 1) {
+      await pause(20);
+    }
+    for (const id of pending) assert.equal(store.flows.show(org, id).state, "done");
+    for (let turn = 0; turn < 10; turn += 1) await flush();
+    return gap;
+  };
+  const alone = await scenario(false);
+  const paired = await scenario(true);
+  assert.ok(Math.abs(alone - paired) < 1_500, `control: alone ${alone}ms, alongside the slow run ${paired}ms`);
 });
