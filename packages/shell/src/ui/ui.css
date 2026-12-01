@@ -432,6 +432,20 @@
   top: auto;
   bottom: calc(100% + var(--space-1));
 }
+/* A field's list is as wide as its field, and a long option wraps inside it rather than leaving the panel. */
+.ag-select-field > .ag-select-list {
+  max-width: 100%;
+}
+.ag-select-field .ag-select-option {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ag-select-option > .ag-choice-text {
+  min-width: 0;
+}
+.ag-select-option > .ag-icon {
+  flex: none;
+}
 .ag-select-option {
   display: flex;
   align-items: center;
@@ -478,9 +492,12 @@
   justify-content: space-between;
   gap: var(--space-3);
 }
+/* A long word in the title or description wraps, so it never pushes the header's action out of the card. */
 .ag-card-heading {
   display: grid;
   gap: 0.125rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ag-card-title {
   margin: 0;
