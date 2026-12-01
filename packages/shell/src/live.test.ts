@@ -10,6 +10,10 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
  * holds the live view of each App as the kernel does: an open replaces it, and a close removes only the id it names.
  * With `holdOpens`, each open waits in `held` until the test lets it reach the kernel. With `holdCloses`, a close
  * never answers.
+ *
+ * `kernel` holds the same live views by stream, as the kernel does: an open on a stream that is gone answers 404, and a
+ * stream that ends drops its live views. With `lagDisconnects`, the kernel sees a stream end only at `noticeDisconnects`.
+ * `loads` records the live id that each reload names.
  */
 function fixture() {
   const requests: string[] = [];
@@ -17,6 +21,12 @@ function fixture() {
   const held: (() => void)[] = [];
   let holdOpens = false;
   let holdCloses = false;
+  const kernel = new Map<string, Map<string, string>>();
+  /** The id that `stream` gave each stream, by its place in `streams`. */
+  const streamIds: (string | undefined)[] = [];
+  let lag = false;
+  const lagged: (() => void)[] = [];
+  const loads: { app: string; live: string | null }[] = [];
   const streams: { send: (text: string) => void; end: () => void }[] = [];
   const timers: { run: () => void; ms: number }[] = [];
   const opens: (() => Response | Promise<Response>)[] = [];
@@ -34,19 +44,42 @@ function fixture() {
             controller = c;
           },
         });
-        init?.signal?.addEventListener("abort", () => controller.error(new Error("abort")));
-        streams.push({ send: (text) => controller.enqueue(encoder.encode(text)), end: () => controller.close() });
+        const index = streams.length;
+        const drop = () => {
+          const id = streamIds[index];
+          const run = () => id !== undefined && kernel.delete(id);
+          if (lag) lagged.push(run);
+          else run();
+        };
+        init?.signal?.addEventListener("abort", () => {
+          controller.error(new Error("abort"));
+          drop();
+        });
+        streams.push({
+          send: (text) => controller.enqueue(encoder.encode(text)),
+          end: () => {
+            controller.close();
+            drop();
+          },
+        });
         return new Response(body, { status: 200 });
       }
       const [, , , , app = "", , closing] = String(input).split("/");
       if (method === "POST") {
+        const on = (JSON.parse(String(init?.body)) as { stream: string }).stream;
         const arrive = () => {
-          const answer = opens.shift()?.() ?? Response.json({ live: `live-${++next}` });
+          const views = kernel.get(on);
+          const answer =
+            opens.shift()?.() ??
+            (views ? Response.json({ live: `live-${++next}` }) : Response.json({ error: "No." }, { status: 404 }));
           if (answer instanceof Response && answer.ok)
             void answer
               .clone()
               .json()
-              .then(({ live }) => hub.set(app, live));
+              .then(({ live }) => {
+                hub.set(app, live);
+                views?.set(app, live);
+              });
           return answer;
         };
         const answer = holdOpens ? new Promise<Response>((resolve) => held.push(() => resolve(arrive()))) : arrive();
@@ -58,6 +91,7 @@ function fixture() {
       }
       if (holdCloses) return new Promise<Response>(() => {});
       if (hub.get(app) === closing) hub.delete(app);
+      for (const views of kernel.values()) if (views.get(app) === closing) views.delete(app);
       return new Response(null, { status: 204 });
     },
     setTimeout: (run, ms) => {
@@ -71,13 +105,33 @@ function fixture() {
     },
   });
   const events: string[] = [];
-  const watch = (appId: string) =>
-    views.watch(appId, { reload: () => events.push(`reload ${appId}`), lost: () => events.push(`lost ${appId}`) });
-  const stream = (id: string) => streams.at(-1)?.send(`event: stream\ndata: {"id":"${id}"}\n\n`);
+  const watch = (appId: string) => {
+    const handle = views.watch(appId, {
+      reload: () => {
+        events.push(`reload ${appId}`);
+        loads.push({ app: appId, live: handle.live() });
+      },
+      lost: () => events.push(`lost ${appId}`),
+    });
+    return handle;
+  };
+  const stream = (id: string) => {
+    streamIds[streams.length - 1] = id;
+    kernel.set(id, new Map());
+    streams.at(-1)?.send(`event: stream\ndata: {"id":"${id}"}\n\n`);
+  };
   const push = (type: string, live: string) => streams.at(-1)?.send(`event: ${type}\ndata: {"live":"${live}"}\n\n`);
   return {
     requests,
     hub,
+    kernel,
+    loads,
+    lagDisconnects: () => {
+      lag = true;
+    },
+    noticeDisconnects: () => {
+      for (const run of lagged.splice(0)) run();
+    },
     held,
     holdOpens: () => {
       holdOpens = true;
@@ -398,6 +452,60 @@ test("returning to an App whose first open never answers opens it on the next st
   assert.ok(again.live());
   assert.equal(again.live(), f.hub.get("a"));
 });
+
+for (const late of ["before the next stream", "while the next open is in flight", "after the next open"] as const) {
+  for (const lagging of [false, true]) {
+    test(`an open that times out and reaches the kernel ${late}${lagging ? ", before the kernel sees its stream end," : ""} leaves one live view of the App, on the current stream`, async () => {
+      const f = fixture();
+      f.holdOpens();
+      if (lagging) f.lagDisconnects();
+      const first = f.watch("a");
+      await tick();
+      f.stream("s1");
+      await tick();
+      first.stop();
+      const again = f.watch("a");
+      for (let step = 0; step < 4; step++) await tick();
+      f.fire(openTimeoutMs);
+      for (let step = 0; step < 4; step++) await tick();
+      const settle = async () => {
+        for (let step = 0; step < 6; step++) await tick();
+      };
+      // The open that timed out, on `s1`, and later the one of the next stream, on `s2`.
+      const timedOut = f.held.shift();
+      assert.ok(timedOut);
+      if (late === "before the next stream") {
+        timedOut();
+        await settle();
+      }
+      f.fire(retryMs.first);
+      await tick();
+      f.stream("s2");
+      for (let step = 0; step < 4; step++) await tick();
+      assert.equal(f.held.length, 1, "the next stream opens the App once");
+      if (late === "while the next open is in flight") {
+        timedOut();
+        await settle();
+      }
+      f.held.shift()?.();
+      await settle();
+      if (late === "after the next open") {
+        timedOut();
+        await settle();
+      }
+      if (lagging) assert.ok(f.kernel.get("s1")?.has("a"), "the late open reached the old stream in the kernel");
+      f.noticeDisconnects();
+      assert.ok(again.live(), "the screen holds a live view");
+      assert.equal(again.live(), f.kernel.get("s2")?.get("a"), "the one the kernel holds on the current stream");
+      assert.equal(f.kernel.has("s1"), false, "the kernel dropped the old stream and any live view it opened late");
+      const kept = [...f.kernel.values()].filter((views) => views.has("a"));
+      assert.equal(kept.length, 1, "one live view of the App in the kernel");
+      assert.ok(f.loads.length > 0);
+      for (const load of f.loads)
+        assert.equal(load.live, again.live(), "every load names the live view of the current stream");
+    });
+  }
+}
 
 test("an open that answers in time leaves no timer behind", async () => {
   // The control of the test above.
