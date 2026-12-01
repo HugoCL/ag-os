@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
-import { Artifact, Badge, Button, UiSurface } from "./ui";
+import { Alert, AppCard, Artifact, Badge, Button, Card, Field, Icon, Input, Select, Skeleton, UiSurface } from "./ui";
 import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
@@ -147,41 +147,54 @@ export function AppList({
 }) {
   const section = useRef<HTMLElement>(null);
   return (
-    <section ref={section} className="empty app-list-view" aria-label="Apps" tabIndex={-1}>
+    <section ref={section} className="app-list-view" aria-label="Apps" tabIndex={-1}>
       {failed ? (
-        <>
-          <p role="alert">No se pudieron cargar las apps.</p>
-          <button
-            type="button"
-            onClick={() => {
-              // Reintentar goes away while the list loads; focus waits on the list's section.
-              section.current?.focus();
-              onRetry();
-            }}
-          >
-            Reintentar
-          </button>
-        </>
+        <Alert
+          tone="destructive"
+          title="No se pudieron cargar las apps."
+          action={
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                // Reintentar goes away while the list loads; focus waits on the list's section.
+                section.current?.focus();
+                onRetry();
+              }}
+            >
+              Reintentar
+            </Button>
+          }
+        />
       ) : (
-        !apps && <p role="status">Cargando apps…</p>
+        !apps && (
+          <>
+            <p className="ag-hint" role="status">
+              Cargando apps…
+            </p>
+            <div className="app-list-skeleton">
+              <Skeleton height="4.75rem" radius="var(--radius-lg)" />
+              <Skeleton height="4.75rem" radius="var(--radius-lg)" />
+            </div>
+          </>
+        )
       )}
       {apps &&
         (apps.length === 0 ? (
-          <p className="muted">Aún no tienes apps.</p>
+          <p className="ag-muted">Aún no tienes apps.</p>
         ) : (
           <ul className="app-list">
             {apps.map((app) => (
               <li key={app.id}>
-                <a href={`/shell/apps/${app.id}`}>{app.name}</a>
-                {app.private && <span className="muted"> · Privada</span>}
+                <AppCard name={app.name} href={`/shell/apps/${app.id}`} sourced={app.private ?? false} />
               </li>
             ))}
           </ul>
         ))}
       {apps && onCreate && (
-        <button type="button" className="primary" onClick={onCreate}>
+        <Button icon="plus" className="app-create" onClick={onCreate}>
           Crear app
-        </button>
+        </Button>
       )}
     </section>
   );
@@ -190,18 +203,22 @@ export function AppList({
 export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
   const [view, setView] = useState<Checklist>();
   const [access, setAccess] = useState<AppAccess>();
+  const [unavailable, setUnavailable] = useState<"missing" | "failed">();
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
   const path = `/shell/api/apps/${id}`;
   const limit = view?.private ? 100 : 20;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Reintentar bumps `attempt` to load the app again.
   useEffect(() => {
     const controller = new AbortController();
+    setUnavailable(undefined);
     void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
         if (response.status === 404) {
-          setError("App no disponible. No tienes permiso para verla o ya no existe.");
+          setUnavailable("missing");
         } else if (response.status === 204) {
           const preview = await fetch(path, { signal: controller.signal });
           if (!preview.ok) throw new Error();
@@ -213,10 +230,10 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError("No se pudo abrir la app.");
+        if (!controller.signal.aborted) setUnavailable("failed");
       });
     return () => controller.abort();
-  }, [path]);
+  }, [path, attempt]);
 
   async function mutate(action: "toggle" | "add", body: Record<string, unknown>) {
     setPending(true);
@@ -233,25 +250,52 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
     }
   }
 
+  const loading = !view && !access && !unavailable;
   return (
-    <section className="app-view" aria-labelledby="app-heading">
-      <a href="/shell/apps">Volver a tus apps</a>
-      <h1 id="app-heading">{view?.title ?? "App"}</h1>
+    <div className="app-view">
+      <a className="ag-btn ag-btn-ghost ag-btn-sm app-back" href="/shell/apps">
+        Volver a tus apps
+      </a>
       {view?.private ? (
-        <p className="muted">App privada. Las apps con datos de fuentes no se pueden compartir.</p>
+        <Alert tone="warning" title="App privada. Las apps con datos de fuentes no se pueden compartir." />
       ) : (
         (view || access) && (
-          <button type="button" onClick={onShare}>
+          <Button variant="outline" icon="share-2" className="app-share" onClick={onShare}>
             Compartir como Blueprint
-          </button>
+          </Button>
         )
       )}
-      {error && <p role="alert">{error}</p>}
-      {!view && !access && !error && <p role="status">Cargando app…</p>}
+      {unavailable === "missing" && (
+        <Alert tone="destructive" title="App no disponible. No tienes permiso para verla o ya no existe." />
+      )}
+      {unavailable === "failed" && (
+        <Alert
+          tone="destructive"
+          title="No se pudo abrir la app."
+          action={
+            <Button variant="outline" size="sm" onClick={() => setAttempt((count) => count + 1)}>
+              Reintentar
+            </Button>
+          }
+        />
+      )}
+      {error && <Alert tone="destructive" title={error} />}
+      {loading && (
+        <>
+          <p className="ag-hint" role="status">
+            Cargando app…
+          </p>
+          <div className="app-skeleton">
+            <Skeleton width="40%" />
+            <Skeleton />
+            <Skeleton />
+          </div>
+        </>
+      )}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (
         <>
-          {view.items.length === 0 && <p className="muted">Todavía no hay tareas.</p>}
+          {view.items.length === 0 && <p className="ag-muted">Todavía no hay tareas.</p>}
           <UiSurface
             checklist={{ title: "Tareas", items: view.items }}
             onToggle={(index, done) => void mutate("toggle", { index, done })}
@@ -259,29 +303,29 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
           />
           {view.items.length < limit ? (
             <form
-              className="app-actions"
+              className="app-add"
               onSubmit={(event) => {
                 event.preventDefault();
                 if (!pending && text.trim()) void mutate("add", { text });
               }}
             >
-              <input
+              <Input
                 aria-label="Nueva tarea"
                 placeholder="Nueva tarea"
                 maxLength={120}
                 value={text}
                 onChange={(event) => setText(event.target.value)}
               />
-              <button type="submit" disabled={pending || !text.trim()}>
+              <Button type="submit" aria-disabled={pending || !text.trim() || undefined}>
                 Añadir
-              </button>
+              </Button>
             </form>
           ) : (
-            <p className="muted">La lista llegó al límite de {limit} tareas.</p>
+            <p className="ag-muted">La lista llegó al límite de {limit} tareas.</p>
           )}
         </>
       )}
-    </section>
+    </div>
   );
 }
 
@@ -358,60 +402,74 @@ function AccessPanel({
     }
   }
 
+  const label = access.alternate
+    ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
+    : "Principal";
+  const busy = pending || undefined;
   return (
-    <section aria-labelledby="app-access-heading">
-      <h2 id="app-access-heading">Acceso a la app</h2>
-      <a href={access.origin}>Abrir app</a>
-      <p>
-        Inicio de sesión:{" "}
-        {access.alternate
-          ? (access.providers.find(({ id }) => id === access.active)?.label ?? "Proveedor no disponible")
-          : "Principal"}
-        .
-      </p>
+    <Card
+      className="app-access"
+      aria-labelledby="app-access-heading"
+      title={<span id="app-access-heading">Acceso a la app</span>}
+      description={`Inicio de sesión: ${label}.`}
+      action={
+        <a className="ag-btn ag-btn-outline ag-btn-sm" href={access.origin}>
+          <Icon name="external-link" />
+          Abrir app
+        </a>
+      }
+    >
       {access.providers.length === 0 ? (
-        <p className="muted">No hay proveedores alternativos para esta app.</p>
+        <p className="ag-muted">No hay proveedores alternativos para esta app.</p>
       ) : (
         <>
-          <label>
-            Proveedor
-            <select value={selected} disabled={pending} onChange={(event) => setSelected(event.target.value)}>
-              {access.providers.map(({ id, label, linked }) => (
-                <option key={id} value={id}>
-                  {label}
-                  {linked ? " (vinculado)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="app-actions">
-            <button
-              type="button"
-              disabled={pending || !provider || provider.linked}
+          <Field label="Proveedor">
+            <Select
+              value={selected}
+              disabled={pending}
+              onValueChange={setSelected}
+              options={access.providers.map(({ id, label, linked }) => ({
+                value: id,
+                label: `${label}${linked ? " (vinculado)" : ""}`,
+              }))}
+            />
+          </Field>
+          <div className="app-access-actions">
+            <Button
+              variant="outline"
+              aria-disabled={busy || !provider || provider.linked || undefined}
               onClick={() => void update("link")}
             >
               Vincular cuenta
-            </button>
-            <button
-              type="button"
-              disabled={pending || !provider?.linked || access.active === selected}
+            </Button>
+            <Button
+              aria-disabled={busy || !provider?.linked || access.active === selected || undefined}
               onClick={() => void update("activate")}
             >
               Activar
-            </button>
-            <button type="button" disabled={pending || !provider?.linked} onClick={() => void update("unlink")}>
+            </Button>
+            <Button
+              variant="outline"
+              aria-disabled={busy || !provider?.linked || undefined}
+              onClick={() => void update("unlink")}
+            >
               Desvincular
-            </button>
+            </Button>
           </div>
         </>
       )}
       {access.alternate && (
-        <button type="button" disabled={pending} onClick={() => void update("restore")}>
+        <Button
+          variant="outline"
+          className="app-access-restore"
+          aria-disabled={busy}
+          onClick={() => void update("restore")}
+        >
           Volver al inicio de sesión principal
-        </button>
+        </Button>
       )}
-      {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert">{error}</p>}
-    </section>
+      {notice && <Alert tone="success" title={notice} />}
+      {error && <Alert tone="destructive" title={error} />}
+    </Card>
   );
 }

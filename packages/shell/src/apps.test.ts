@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { AppDraft } from "./apps.tsx";
 import { loadUi } from "./ui/load.testing.ts";
 
-const { AppDraftPanel } = await loadUi<typeof import("./apps.tsx")>("../apps.tsx");
+const { AppDraftPanel, AppList } = await loadUi<typeof import("./apps.tsx")>("../apps.tsx");
 
 const draft: AppDraft = {
   id: "d1",
@@ -58,4 +58,43 @@ test("a draft that cannot become an app offers only Cancelar borrador, and a los
   assert.deepEqual(buttons(lost.slice(lost.indexOf("<footer"))), ["Cancelar borrador"]);
 
   assert.match(panel({ sourced: true }), /Solo estas filas se copiarán a tu app privada\./);
+});
+
+const list = (props: Partial<Parameters<typeof AppList>[0]> = {}) =>
+  renderToStaticMarkup(
+    createElement(AppList, { apps: undefined, failed: false, onRetry() {}, onCreate: undefined, ...props }),
+  );
+
+test("the app list loads behind a status line and the shape of two cards", () => {
+  const markup = list();
+  assert.match(markup, /<p class="ag-hint" role="status">Cargando apps…<\/p>/);
+  assert.equal(markup.match(/class="ag-skeleton"/g)?.length, 2);
+  assert.doesNotMatch(markup, /Crear app/, "nothing to create from until the list is known");
+});
+
+test("a failed load is a destructive Alert with Reintentar, and a list loaded earlier stays beside it", () => {
+  const failed = list({ failed: true });
+  assert.match(failed, /<div class="ag-alert ag-alert-destructive" role="alert">/);
+  assert.match(failed, /No se pudieron cargar las apps\./);
+  assert.deepEqual(buttons(failed), ["Reintentar"]);
+  assert.doesNotMatch(failed, /Cargando apps/);
+  assert.match(list({ failed: true, apps: [{ id: "a1", name: "Lista" }] }), /class="ag-app"/);
+});
+
+test("each app is an AppCard: private, and marked when it holds data from sources", () => {
+  const markup = list({
+    apps: [
+      { id: "a1", name: "Lista de mudanza" },
+      { id: "a2", name: "Inventario", private: true },
+    ],
+    onCreate() {},
+  });
+  const cards = markup.split("<li>").slice(1);
+  assert.equal(cards.length, 2);
+  assert.match(cards[0] ?? "", /href="\/shell\/apps\/a1"/);
+  assert.match(cards[0] ?? "", />Privada</);
+  assert.doesNotMatch(cards[0] ?? "", /Con datos de fuentes/);
+  assert.match(cards[1] ?? "", /ag-badge-warning[^>]*>[\s\S]*Con datos de fuentes/);
+  assert.deepEqual(buttons(markup), ["Crear app"]);
+  assert.match(list({ apps: [] }), /<p class="ag-muted">Aún no tienes apps\.<\/p>/);
 });
