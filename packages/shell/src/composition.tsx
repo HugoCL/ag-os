@@ -1,0 +1,241 @@
+import { type CSSProperties, useState } from "react";
+import type { AppBlock, AppState, CompositionSpec, SalesSnapshot } from "../../agent/src/app-spec";
+import { Badge, Button, Card, Field, Input, UiSurface } from "./ui";
+
+export type CompositionView = { spec: CompositionSpec; snapshot?: SalesSnapshot | null; state?: AppState };
+type Action = (action: "add" | "toggle", body: Record<string, unknown>) => Promise<boolean>;
+
+const integers = new Intl.NumberFormat("es");
+const money = new Intl.NumberFormat("es", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+const percent = new Intl.NumberFormat("es", { style: "percent", maximumFractionDigits: 1 });
+const fields = { month: "Mes", region: "Región", revenue: "Ingresos", target: "Meta", orders: "Pedidos" };
+const sum = (rows: SalesSnapshot["rows"], metric: "revenue" | "target" | "orders") =>
+  rows.reduce((total, row) => total + row[metric], 0);
+
+function Chart({ block, rows }: { block: Extract<AppBlock, { kind: "chart" }>; rows: SalesSnapshot["rows"] }) {
+  const months = [...new Set(rows.map(({ month }) => month))].sort();
+  const values = months.map((month) =>
+    sum(
+      rows.filter((row) => row.month === month),
+      block.metric,
+    ),
+  );
+  const max = Math.max(1, ...values);
+  const width = 580 / Math.max(1, months.length);
+  const points = values.map((value, index) => [30 + width * (index + 0.5), 170 - (142 * value) / max] as const);
+  const format = block.metric === "revenue" ? money : integers;
+  return (
+    <svg viewBox="0 0 640 208" role="img" aria-label={block.title} className="composition-chart">
+      <desc>{months.map((month, index) => `${month}: ${format.format(values[index] ?? 0)}`).join("; ")}</desc>
+      <path className="composition-gridline" d="M30 28H610 M30 99H610 M30 170H610" />
+      {block.style === "line" && (
+        <polyline
+          points={points.map((point) => point.join(",")).join(" ")}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="3"
+        />
+      )}
+      {points.map(([x, y], index) => (
+        <g key={months[index]}>
+          {block.style === "bar" ? (
+            <rect x={x - width * 0.31} y={y} width={width * 0.62} height={170 - y} rx="3" fill="currentColor" />
+          ) : (
+            <circle cx={x} cy={y} r="4" fill="currentColor" />
+          )}
+          {index % Math.ceil(months.length / 8) === 0 && (
+            <text x={x} y="197" textAnchor="middle">
+              {months[index]}
+            </text>
+          )}
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+function Entry({
+  block,
+  act,
+  pending,
+}: {
+  block: Extract<AppBlock, { kind: "form" }>;
+  act?: Action | undefined;
+  pending: boolean;
+}) {
+  const [text, setText] = useState("");
+  if (!act) return <Card title={block.title} description={block.label} />;
+  return (
+    <Card title={block.title}>
+      <form
+        className="composition-entry"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (text.trim() && (await act?.("add", { collection: block.collection, text }))) setText("");
+        }}
+      >
+        <Field label={block.label}>
+          <Input
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            maxLength={120}
+            disabled={!act || pending}
+          />
+        </Field>
+        <Button type="submit" disabled={!act || pending || !text.trim()}>
+          {block.action ?? "Añadir"}
+        </Button>
+      </form>
+    </Card>
+  );
+}
+
+export function Composition({
+  spec,
+  snapshot,
+  state,
+  act,
+  pending = false,
+}: CompositionView & { act?: Action; pending?: boolean }) {
+  const sales = snapshot?.rows ?? [];
+  function render(block: AppBlock) {
+    if (block.kind === "badge") return <Badge tone="signal">{block.text}</Badge>;
+    if (block.kind === "text")
+      return (
+        <Card title={block.title}>
+          <p>{block.text}</p>
+        </Card>
+      );
+    if (block.kind === "form") return <Entry block={block} act={act} pending={pending} />;
+    if (block.kind === "stat") {
+      const target = sum(sales, "target");
+      const revenue = sum(sales, "revenue");
+      const value = !sales.length
+        ? "—"
+        : block.metric === "revenue"
+          ? money.format(revenue)
+          : block.metric === "orders"
+            ? integers.format(sum(sales, "orders"))
+            : target
+              ? percent.format(revenue / target)
+              : "—";
+      return (
+        <Card title={block.title}>
+          <strong className="composition-stat">{value}</strong>
+        </Card>
+      );
+    }
+    if (block.kind === "chart")
+      return (
+        <Card title={block.title}>
+          <Chart block={block} rows={sales} />
+        </Card>
+      );
+    if (block.kind === "table" && block.binding === "sales")
+      return (
+        <Card title={block.title}>
+          <div className="composition-table">
+            <table aria-label={block.title}>
+              <thead>
+                <tr>
+                  {block.columns.map((field) => (
+                    <th key={field} scope="col">
+                      {fields[field]}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {sales.map((row) => (
+                  <tr key={`${row.month}:${row.region}`}>
+                    {block.columns.map((field) => (
+                      <td key={field}>
+                        {field === "revenue" || field === "target"
+                          ? money.format(row[field])
+                          : field === "orders"
+                            ? integers.format(row[field])
+                            : row[field]}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      );
+    const collection = block.collection;
+    const seed = spec.sections
+      .flatMap((section) => section.columns.flatMap(({ blocks }) => blocks))
+      .find((item) => item.kind === "checklist" && item.collection === collection);
+    const rows =
+      state?.[collection] ?? (seed?.kind === "checklist" ? seed.items.map((text) => ({ text, done: false })) : []);
+    if (block.kind === "checklist")
+      return (
+        <UiSurface
+          checklist={{ title: block.title, items: rows }}
+          {...(act
+            ? { onToggle: (index: number, done: boolean) => void act("toggle", { collection, index, done }) }
+            : {})}
+          disabled={pending}
+        />
+      );
+    return (
+      <Card title={block.title}>
+        {!rows.length ? (
+          <p className="ag-muted">Todavía no hay registros.</p>
+        ) : block.kind === "table" ? (
+          <div className="composition-table">
+            <table aria-label={block.title}>
+              <thead>
+                <tr>
+                  <th scope="col">Registro</th>
+                  <th scope="col">Estado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row, index) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: Rows are append-only and may repeat.
+                  <tr key={`${index}:${row.text}`}>
+                    <td>{row.text}</td>
+                    <td>
+                      <Badge tone={row.done ? "success" : "neutral"}>{row.done ? "Completo" : "Pendiente"}</Badge>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <ul>
+            {rows.map((row, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: Rows are append-only and may repeat.
+              <li key={`${index}:${row.text}`}>{row.text}</li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    );
+  }
+  return (
+    <div className="composition">
+      {spec.sections.map((section, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: Layout positions do not change after confirmation.
+        <section key={`section-${index}`}>
+          {section.title && <h2>{section.title}</h2>}
+          <div className="composition-columns" style={{ "--columns": section.columns.length } as CSSProperties}>
+            {section.columns.map(({ blocks }, column) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: Layout positions do not change after confirmation.
+              <div className="composition-column" key={`column-${column}`}>
+                {blocks.map((block, index) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: Layout positions do not change after confirmation.
+                  <div key={`${index}:${block.kind}`}>{render(block)}</div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}

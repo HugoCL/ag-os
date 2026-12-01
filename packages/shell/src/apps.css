@@ -1,3 +1,71 @@
+.composition,
+.composition-column,
+.composition-entry {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.composition-columns {
+  display: grid;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  gap: var(--space-4);
+}
+.composition-column {
+  align-content: start;
+}
+.composition-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.composition h2 {
+  margin-bottom: var(--space-3);
+}
+.composition .ag-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.composition-stat {
+  font-size: clamp(1.4rem, 3vw, 2.15rem);
+  font-variant-numeric: tabular-nums;
+}
+.composition-chart {
+  display: block;
+  width: 100%;
+  color: var(--foreground);
+}
+.composition-chart text {
+  fill: currentColor;
+  font-size: 12px;
+}
+.composition-gridline {
+  fill: none;
+  stroke: var(--border);
+}
+.composition-table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.composition-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.composition-table :is(th, td) {
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.composition-table th {
+  color: var(--muted-foreground);
+}
+@media (max-width: 760px) {
+  .composition-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .app-list-view,
 .app-view {
   display: grid;
