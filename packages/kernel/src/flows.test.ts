@@ -4125,7 +4125,8 @@ test("a failing delay wake does not starve a later due delay, and the oldest wak
     if (!sql.startsWith("UPDATE") || !sql.includes("wake_at <= ?")) return statement;
     const run = statement.run;
     statement.run = (...args: unknown[]) => {
-      if (refuse && failing.has(args[1])) throw new Error("wake write refused");
+      const stepId = args[1];
+      if (refuse && typeof stepId === "string" && failing.has(stepId)) throw new Error("wake write refused");
       return Reflect.apply(run, statement, args);
     };
     return statement;
