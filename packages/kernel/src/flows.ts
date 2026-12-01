@@ -28,6 +28,8 @@ export const MAX_OUTPUT_BYTES = 1024 * 1024;
 export const exceedsOutputLimit = (text: string) => Buffer.byteLength(text) > MAX_OUTPUT_BYTES;
 export const HISTORY_MS = 30 * 24 * 60 * 60 * 1000;
 export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
+/** A save that failed, before or after the App ran. One second, doubling, and then 30. */
+export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
 
 export type StepState = "ready" | "started" | "waiting" | "skipped" | "done" | "failed" | "unknown";
 
@@ -66,6 +68,11 @@ export function afterRestart(marked: boolean, retried: boolean): "ready" | "unkn
 /** The delay before the next attempt, or `undefined` when this busy is the one after the 8 second backoff. */
 export function busyDelay(waits: number): number | undefined {
   return BUSY_BACKOFF_MS[waits];
+}
+
+/** A database write that failed while a step was being recorded. The waiter hears this, not the driver's text. */
+function saveFailure(error: unknown): StoreInputError {
+  return error instanceof StoreInputError ? error : new StoreInputError("No se pudo guardar el paso.");
 }
 
 export type FlowRunner = (
@@ -141,10 +148,17 @@ export class Flows {
   #run: FlowRunner | undefined;
   /** Runs whose current step is in flight. A run has at most one. */
   #busy = new Set<string>();
-  /** A save that failed after the App answered. The waiter of that run receives it; the step stays `started`. */
+  /** A save the scheduler gave up on. The waiter of that run receives it. */
   #failures = new Map<string, Error>();
   #waiters = new Map<string, Array<() => void>>();
   #timer: NodeJS.Timeout | undefined;
+  #closed = false;
+  /**
+   * Runs whose start could not be recorded and whose failure could not be recorded either.
+   * They stay out of the candidate set until restart.
+   */
+  #unstartable = new Set<string>();
+  #retryCancels: Array<() => void> = [];
 
   constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
     this.#db = db;
@@ -158,8 +172,12 @@ export class Flows {
   }
 
   close() {
+    this.#closed = true;
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
+    const cancel = this.#retryCancels;
+    this.#retryCancels = [];
+    for (const stop of cancel) stop();
   }
 
   /** Startup only. Reads the effect marker on each `started` step and never reads the audit log or invokes an App. */
@@ -500,13 +518,14 @@ export class Flows {
    * is not eligible while an earlier one is unfinished, including while that earlier step is backing off.
    */
   #launch(): string[] {
+    if (this.#closed) return [];
     const started: string[] = [];
     const now = this.#now();
     let earliest: number | undefined;
     for (;;) {
       let paused = false;
       for (const job of this.#candidates()) {
-        if (this.#busy.has(job.runId)) continue;
+        if (this.#busy.has(job.runId) || this.#unstartable.has(job.runId)) continue;
         if (job.enabled !== 1) {
           this.#pause(job);
           paused = true;
@@ -520,11 +539,7 @@ export class Flows {
         started.push(job.runId);
         void this.#execute(job)
           .catch((error: unknown) => {
-            // The step stays `started`. Launching it again would repeat a write the save could not record.
-            this.#failures.set(
-              job.runId,
-              error instanceof StoreInputError ? error : new StoreInputError("No se pudo guardar el paso."),
-            );
+            this.#failures.set(job.runId, saveFailure(error));
           })
           .finally(() => {
             this.#busy.delete(job.runId);
@@ -556,17 +571,8 @@ export class Flows {
   }
 
   async #execute(job: Job) {
-    const plan = transaction(this.#db, () => this.#plan(job));
+    const plan = await this.#claim(job);
     if (!plan) return;
-    const claimed = this.#durable(() => {
-      if (this.#state(job.orgId, plan.stepId) !== "ready") return false;
-      transition("ready", "started");
-      this.#db
-        .prepare("UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?")
-        .run(job.orgId, plan.stepId);
-      return true;
-    });
-    if (!claimed) return;
     const runner = this.#run;
     if (!runner) throw new StoreInputError("El kernel no está listo para ejecutar el flujo.");
     const actor: InvocationActor = {
@@ -584,7 +590,89 @@ export class Flows {
     } catch {
       attempt = { status: "silent", unknownWrite: false, invocationId: "" };
     }
-    this.#settle(job, plan.stepId, attempt);
+    await this.#saveResult(job, plan.stepId, attempt);
+  }
+
+  /**
+   * Plans the step and records `started`. A failed write rolls back, so the step stays `ready` and nothing ran.
+   * The run stays in flight during the save backoff, so this cycle does not pick the step again. When the attempts
+   * run out, fail the run if that write succeeds. If it does not, hold the run out of the candidate set until restart.
+   */
+  async #claim(job: Job) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const plan = transaction(this.#db, () => this.#plan(job));
+        if (!plan) return;
+        const claimed = this.#durable(() => {
+          if (this.#state(job.orgId, plan.stepId) !== "ready") return false;
+          transition("ready", "started");
+          this.#db
+            .prepare("UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?")
+            .run(job.orgId, plan.stepId);
+          return true;
+        });
+        if (!claimed) return;
+        return plan;
+      } catch (error) {
+        await this.#waitOrGiveUp(attempt, error, () => this.#giveUpOnStart(job, error));
+      }
+    }
+  }
+
+  /**
+   * Saves a result the App already produced. The attempt stays in memory and only this save is retried, so the App
+   * is not invoked again. When the attempts run out, leave the `started` row and the marker for recovery on restart.
+   */
+  async #saveResult(job: Job, stepId: string, attempt: FlowAttempt) {
+    for (let index = 0; ; index++) {
+      try {
+        this.#settle(job, stepId, attempt);
+        return;
+      } catch (error) {
+        await this.#waitOrGiveUp(index, error);
+      }
+    }
+  }
+
+  #giveUpOnStart(job: Job, error: unknown) {
+    try {
+      transaction(this.#db, () => {
+        const step = this.#step(job.orgId, job.stepId);
+        if (step?.state !== "ready") return;
+        this.#failRun(job, step, saveFailure(error).message);
+      });
+    } catch {
+      // The start was not recorded, and the failure could not be recorded either. The step stays `ready`.
+      this.#unstartable.add(job.runId);
+    }
+  }
+
+  async #waitOrGiveUp(index: number, error: unknown, onGiveUp?: () => void): Promise<void> {
+    const delay = SAVE_BACKOFF_MS[index];
+    if (this.#closed || delay === undefined) {
+      if (!this.#closed) onGiveUp?.();
+      throw saveFailure(error);
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const cancel = () => {
+        if (settled) return;
+        settled = true;
+        this.#retryCancels = this.#retryCancels.filter((item) => item !== cancel);
+        clearTimeout(timer);
+        reject(saveFailure(error));
+      };
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.#retryCancels = this.#retryCancels.filter((item) => item !== cancel);
+        if (this.#closed) reject(saveFailure(error));
+        else resolve();
+      }, delay);
+      timer.unref();
+      this.#retryCancels.push(cancel);
+    });
   }
 
   #plan(job: Job): { stepId: string; appId: AppId; method: string; args: JsonValue[] } | undefined {
