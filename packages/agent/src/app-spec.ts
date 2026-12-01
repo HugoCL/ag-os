@@ -8,11 +8,133 @@ export const text = (max: number) =>
     .max(max)
     .refine((value) => value.isWellFormed() && !value.includes("\0"));
 
-export const appSpecSchema = z.strictObject({
+export const checklistSpecSchema = z.strictObject({
   version: z.literal(1),
   kind: z.literal("checklist"),
   title: text(80),
   items: z.array(text(120)).min(1).max(20),
 });
 
+const collection = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+const sales = z.literal("sales");
+const state = z.literal("state");
+const appBlockSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("text"), title: text(80), text: text(480) }),
+  z.strictObject({ kind: z.literal("badge"), text: text(48) }),
+  z.strictObject({
+    kind: z.literal("stat"),
+    title: text(80),
+    binding: sales,
+    metric: z.enum(["revenue", "orders", "attainment"]),
+  }),
+  z.strictObject({
+    kind: z.literal("chart"),
+    title: text(80),
+    binding: sales,
+    metric: z.enum(["revenue", "orders"]),
+    style: z.enum(["bar", "line"]),
+  }),
+  z.discriminatedUnion("binding", [
+    z.strictObject({
+      kind: z.literal("table"),
+      title: text(80),
+      binding: sales,
+      columns: z
+        .array(z.enum(["month", "region", "revenue", "target", "orders"]))
+        .min(1)
+        .max(5)
+        .refine((columns) => new Set(columns).size === columns.length),
+    }),
+    z.strictObject({ kind: z.literal("table"), title: text(80), binding: state, collection }),
+  ]),
+  z.strictObject({
+    kind: z.literal("checklist"),
+    title: text(80),
+    binding: state,
+    collection,
+    items: z.array(text(120)).max(20),
+  }),
+  z.strictObject({
+    kind: z.literal("form"),
+    title: text(80),
+    binding: state,
+    collection,
+    label: text(60),
+    action: text(32).optional(),
+  }),
+  z.strictObject({ kind: z.literal("list"), title: text(80), binding: state, collection }),
+]);
+
+export const compositionSpecSchema = z
+  .strictObject({
+    version: z.literal(2),
+    title: text(80),
+    sections: z
+      .array(
+        z.strictObject({
+          title: text(80).optional(),
+          columns: z
+            .array(z.strictObject({ blocks: z.array(appBlockSchema).min(1).max(5) }))
+            .min(1)
+            .max(3),
+        }),
+      )
+      .min(1)
+      .max(8),
+  })
+  .refine((spec) => {
+    const blocks = compositionBlocks(spec);
+    const lists = blocks.flatMap((block) => (block.kind === "checklist" ? [block.collection] : []));
+    return blocks.length <= 24 && new Set(lists).size === lists.length;
+  });
+
+export const salesSnapshotSchema = z.strictObject({
+  rows: z
+    .array(
+      z.strictObject({
+        month: z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/),
+        region: text(40).refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value)),
+        revenue: z.int().min(0).max(100_000_000),
+        target: z.int().min(0).max(100_000_000),
+        orders: z.int().min(0).max(10_000_000),
+      }),
+    )
+    .min(1)
+    .max(36)
+    .refine((rows) => new Set(rows.map(({ month, region }) => month + region)).size === rows.length),
+});
+
+export const appSpecSchema = z.discriminatedUnion("version", [checklistSpecSchema, compositionSpecSchema]);
 export type AppSpec = z.infer<typeof appSpecSchema>;
+export type ChecklistSpec = z.infer<typeof checklistSpecSchema>;
+export type CompositionSpec = z.infer<typeof compositionSpecSchema>;
+export type AppBlock = z.infer<typeof appBlockSchema>;
+export type SalesSnapshot = z.infer<typeof salesSnapshotSchema>;
+export type AppState = Record<string, { text: string; done: boolean }[]>;
+
+export function compositionBlocks(spec: { sections: { columns: { blocks: AppBlock[] }[] }[] }): AppBlock[] {
+  return spec.sections.flatMap((section) => section.columns.flatMap((column) => column.blocks));
+}
+
+export function usesSales(spec: CompositionSpec) {
+  return compositionBlocks(spec).some((block) => "binding" in block && block.binding === "sales");
+}
+
+export function composeChecklist(title: string, items: string[] = []): CompositionSpec {
+  return {
+    version: 2,
+    title,
+    sections: [
+      {
+        columns: [
+          {
+            blocks: [
+              { kind: "checklist", title: "Tareas", binding: "state", collection: "items", items },
+              { kind: "form", title: "Nueva tarea", binding: "state", collection: "items", label: "Nueva tarea" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}

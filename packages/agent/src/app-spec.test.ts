@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appSpecSchema } from "./app-spec.ts";
+import * as specs from "./app-spec.ts";
+
+const { appSpecSchema } = specs;
 
 const spec = { version: 1, kind: "checklist", title: " Mudanza ", items: [" Cajas "] };
 
@@ -20,4 +22,30 @@ test("an AppSpec is a bounded versioned checklist, not code or grants", () => {
   ]) {
     assert.equal(appSpecSchema.safeParse({ ...spec, ...changes }).success, false);
   }
+});
+
+test("an AppSpec composes catalog blocks without code or live values", () => {
+  const blocks = [
+    { kind: "stat", title: "Ingresos", binding: "sales", metric: "revenue" },
+    { kind: "table", title: "Incidencias", binding: "state", collection: "incidents" },
+    { kind: "form", title: "Nueva incidencia", binding: "state", collection: "incidents", label: "Descripción" },
+  ];
+  const spec = { version: 2, title: "Operaciones", sections: [{ columns: [{ blocks }] }] };
+  assert.deepEqual(appSpecSchema.parse(spec), spec);
+  for (const block of [
+    { kind: "iframe" },
+    { ...blocks[0], value: 4500 },
+    { ...blocks[0], endpoint: "https://example.test" },
+    { ...blocks[2], binding: "sales" },
+  ]) {
+    assert.equal(appSpecSchema.safeParse({ ...spec, sections: [{ columns: [{ blocks: [block] }] }] }).success, false);
+  }
+  assert.equal(appSpecSchema.safeParse({ ...spec, sections: Array(9).fill(spec.sections[0]) }).success, false);
+});
+
+test("sales snapshots accept bounded numbers, not numeric strings or duplicate rows", () => {
+  const row = { month: "2026-01", region: "Norte", revenue: 12500, target: 15000, orders: 30 };
+  assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [row] }).success, true);
+  assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [{ ...row, revenue: "12500" }] }).success, false);
+  assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [row, row] }).success, false);
 });
