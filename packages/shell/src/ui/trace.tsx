@@ -2,6 +2,7 @@ import { type DynamicToolUIPart, getToolName, type ToolUIPart } from "ai";
 import { type ReactNode, useId, useState } from "react";
 import { Status, type Tone } from "./badge";
 import { Shimmer } from "./feedback";
+import { formatValue } from "./format-value.ts";
 import { Icon } from "./icon";
 import { cx } from "./state.ts";
 
@@ -99,8 +100,6 @@ const toolStates: Record<ToolPart["state"], { label: string; tone: Tone; live?: 
   "output-denied": { label: "Denegada", tone: "neutral" },
 };
 
-const pretty = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value, null, 2));
-
 const hasInput = (input: unknown) =>
   input !== undefined && !(typeof input === "object" && input !== null && Object.keys(input).length === 0);
 
@@ -113,6 +112,25 @@ function ToolSection({ label, error, children }: { label: string; error?: boolea
         {children}
       </pre>
     </div>
+  );
+}
+
+/** What an open line shows. It is its own component so that a closed line never reads or formats the part. */
+function ToolDetail({ part }: { part: ToolPart }) {
+  const input = hasInput(part.input);
+  return (
+    <>
+      {input ? <ToolSection label="Parámetros">{formatValue(part.input)}</ToolSection> : null}
+      {part.state === "output-error" ? (
+        <ToolSection label="Error" error>
+          {part.errorText}
+        </ToolSection>
+      ) : part.state === "output-available" ? (
+        <ToolSection label="Resultado">{formatValue(part.output)}</ToolSection>
+      ) : input ? null : (
+        <p className="ag-tool-note">Sin detalles todavía.</p>
+      )}
+    </>
   );
 }
 
@@ -138,16 +156,7 @@ export function Tool({ part, title, defaultOpen, className, ...props }: ToolProp
       defaultOpen={defaultOpen ?? part.state === "output-error"}
       {...props}
     >
-      {hasInput(part.input) ? <ToolSection label="Parámetros">{pretty(part.input)}</ToolSection> : null}
-      {part.state === "output-error" ? (
-        <ToolSection label="Error" error>
-          {part.errorText}
-        </ToolSection>
-      ) : part.state === "output-available" ? (
-        <ToolSection label="Resultado">{pretty(part.output)}</ToolSection>
-      ) : hasInput(part.input) ? null : (
-        <p className="ag-tool-note">Sin detalles todavía.</p>
-      )}
+      <ToolDetail part={part} />
     </Disclosure>
   );
 }

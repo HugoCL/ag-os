@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { maxFormatChars } from "./format-value.ts";
 import { loadUi } from "./load.testing.ts";
 import type { ToolPart } from "./trace.tsx";
 
@@ -91,6 +92,34 @@ test("a tool shows its name, state, input, output and error text, and nothing el
   for (const hidden of ["call-secret-id", "titulo-oculto", "metadata-oculta", "credencial-oculta", "carga-oculta"]) {
     assert.ok(!markup.includes(hidden), `${hidden} stays out of the page`);
   }
+});
+
+test("a closed tool line never reads its detail, and an open one survives any value", () => {
+  let reads = 0;
+  const input = Object.defineProperty({}, "consulta", {
+    enumerable: true,
+    get() {
+      reads++;
+      return "cajas";
+    },
+  });
+  const closed = tool({ state: "output-available", input, output: input });
+  assert.equal(expanded(closed), "false");
+  assert.equal(reads, 0, "nothing is read or formatted while the line is closed");
+
+  const cycle: Record<string, unknown> = { total: 43n };
+  cycle.self = cycle;
+  let deep: unknown = cycle;
+  for (let level = 0; level < 100_000; level++) deep = { a: deep };
+  const open = html(
+    createElement(Tool, {
+      part: { type: "tool-x", toolCallId: "c", state: "output-available", input: cycle, output: deep },
+      defaultOpen: true,
+    }),
+  );
+  assert.match(open, /&quot;total&quot;: 43n/);
+  assert.match(open, /\[circular\]/);
+  assert.ok(open.length < 3 * maxFormatChars, `${open.length}`);
 });
 
 test("reasoning is open while it streams and folded once it ends", () => {
