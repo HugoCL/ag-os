@@ -1,5 +1,47 @@
 /* The Shell's primitives. Every colour, font, radius and shadow is a token from the preset; re-theme there, not here. */
 
+/* The page's base rules. A cascade layer ranks them below every rule outside it, so any component wins. */
+@layer base {
+  @font-face {
+    font-family: "Instrument Sans";
+    src: url("../../fonts/InstrumentSans-Variable.woff2") format("woff2");
+    font-weight: 400 700;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Geist Mono";
+    src: url("../../fonts/GeistMono-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-display: swap;
+  }
+
+  :root {
+    color-scheme: light dark;
+    background: var(--background);
+    color: var(--foreground);
+    font: var(--text-base) / 1.55 var(--font-sans);
+  }
+  :root[data-mode="light"] {
+    color-scheme: light;
+  }
+  :root[data-mode="dark"] {
+    color-scheme: dark;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+  }
+  :focus-visible {
+    outline: 3px solid var(--ring);
+    outline-offset: 3px;
+  }
+}
+
 [class^="ag-"],
 [class*=" ag-"] {
   box-sizing: border-box;

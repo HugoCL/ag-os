@@ -36,7 +36,6 @@ import {
   useCopy,
 } from "./ui";
 import "virtual:ag-os-theme.css";
-import "./legacy.css";
 import "./signed-out.css";
 
 const loginPath = "/auth/shell/login";
