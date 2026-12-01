@@ -503,7 +503,7 @@ export function FlowEditor({
           {lines.stale}
         </Alert>
       ) : null}
-      {detail.sourced && (!flow.enabled || staleVersion) ? (
+      {detail.sourced && (!flow.enabled || lines.stale) ? (
         <Alert tone="warning">
           Este flujo viene de un chat que leyó fuentes externas. Al activarlo, las apps que llama heredan esas fuentes
           para siempre.
