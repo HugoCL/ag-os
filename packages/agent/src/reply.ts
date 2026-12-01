@@ -5,6 +5,7 @@ import {
   createUIMessageStreamResponse,
   InvalidToolInputError,
   isStepCount,
+  jsonSchema,
   streamText,
   type ToolSet,
   tool,
@@ -15,6 +16,13 @@ import type { AgentProfile } from "./agent-profile.ts";
 import { type AppSpec, appSpecSchema, type CompositionSpec, compositionSpecSchema } from "./app-spec.ts";
 import { type FlowApp, type ProposedFlow, proposedFlowSchema } from "./flow-spec.ts";
 import { type UiSurfaceV1, uiSurfaceSchema } from "./ui-surface.ts";
+
+const appToolSchema = jsonSchema<AppSpec>(z.toJSONSchema(compositionSpecSchema, { target: "draft-7" }), {
+  validate(value) {
+    const result = appSpecSchema.safeParse(value);
+    return result.success ? { success: true, value: result.data } : { success: false, error: result.error };
+  },
+});
 
 export { type AgentProfile, agentProfileSchema, agentProfiles, defaultAgentProfileId } from "./agent-profile.ts";
 export {
@@ -285,7 +293,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
                       proposeApp: tool({
                         description:
                           "Propón un borrador de cualquier app que la persona pida, componiendo bloques del catálogo con version 2, secciones y columnas. Usa state y el mismo nombre de colección para vincular formularios con tablas, listas o checklists. No uses sales sin fuente. No crea ni ejecuta la app.",
-                        inputSchema: appSpecSchema,
+                        inputSchema: appToolSchema,
                         execute: async (spec) => {
                           abortSignal.throwIfAborted();
                           return { ...draftPort(spec), spec };
