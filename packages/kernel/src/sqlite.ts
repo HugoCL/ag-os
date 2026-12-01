@@ -1,4 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type { CallResult, JsonValue } from "@ag-os/protocol";
 import { CHANGE_SET_LIMIT } from "./change-sets.ts";
@@ -7,6 +9,16 @@ export const SQL_WORKERS = 4;
 export const SQL_TIMEOUT = 5_000;
 export const SQL_RESULT_BYTES = 1024 * 1024 - 1024;
 export const SQL_DATABASE_BYTES = 100 * 1024 * 1024;
+
+export const sqlWriterLockPath = (path: string) => `${path}.writer-lock`;
+
+export function fenceSqlWrites(path: string): void {
+  const lockPath = sqlWriterLockPath(path);
+  if (!existsSync(lockPath)) return;
+  using db = new DatabaseSync(lockPath, { timeout: SQL_TIMEOUT });
+  db.exec("BEGIN IMMEDIATE; ROLLBACK");
+}
+
 const MAX_QUEUED_PER_APP = 16;
 const MAX_QUEUED_TOTAL = SQL_WORKERS * MAX_QUEUED_PER_APP;
 
@@ -93,8 +105,15 @@ export class SqlPool {
     );
     const slot: Slot = { child };
     this.#slots.add(slot);
-    child.on("message", ({ result, exit }: { result: WorkerResult; exit?: true }) => {
+    child.on("message", (message: { confirmOwner: true } | { result: WorkerResult; exit?: true }) => {
       if (slot.timer === undefined || slot.failure) return;
+      if ("confirmOwner" in message) {
+        child.send({ ownerConfirmed: true }, (error) => {
+          if (error) child.kill("SIGKILL");
+        });
+        return;
+      }
+      const { result, exit } = message;
       const outcome: CallResult = "error" in result ? sqlError(result.error) : { status: "done", value: result.value };
       if (exit) {
         slot.failure = outcome;
@@ -137,9 +156,12 @@ export class SqlPool {
         slot.failure ??= sqlError("sql_timeout");
         slot.child.kill("SIGKILL");
       }, SQL_TIMEOUT);
-      slot.child.send({ ...job.request, changeSetLimit: CHANGE_SET_LIMIT }, (error) => {
-        if (error) slot.child.kill("SIGKILL");
-      });
+      slot.child.send(
+        { ...job.request, lockPath: sqlWriterLockPath(job.request.path), changeSetLimit: CHANGE_SET_LIMIT },
+        (error) => {
+          if (error) slot.child.kill("SIGKILL");
+        },
+      );
     }
   }
 }

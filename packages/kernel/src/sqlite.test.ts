@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { UserId } from "../../protocol/src/index.ts";
 import { type ChangeSet, ChangeSetBuilder, meets } from "./change-sets.ts";
-import { SqlPool } from "./sqlite.ts";
+import { SQL_DATABASE_BYTES, SQL_RESULT_BYTES, SqlPool, sqlWriterLockPath } from "./sqlite.ts";
 import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
 const create = "CREATE TABLE notes (text TEXT NOT NULL)";
@@ -137,6 +138,117 @@ test("closing the store records why it discarded a queued SQL write", async (t) 
     assert.deepEqual(rows, { status: "done", value: [] });
   } finally {
     await reopened.close();
+  }
+});
+
+test("an orphan SQL worker cannot write after startup recovery", { timeout: 15_000 }, async (t) => {
+  const { dir, path, store, org, app, process: guest } = fixture(t);
+  assert.equal((await store.dispatch(org, guest.id, "DB", "exec", [create])).status, "done");
+  await store.close();
+
+  const appPath = join(dir, "app-state", `${org}-${app.id}.sqlite`);
+  const ready = join(dir, "ready");
+  const resume = join(dir, "resume");
+  const finished = join(dir, "finished");
+  const preload = `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { DatabaseSync } from "node:sqlite";
+    import { isMainThread } from "node:worker_threads";
+    if (isMainThread) {
+      process.prependOnceListener("message", () => process.removeAllListeners("disconnect"));
+      const send = process.send;
+      process.send = function (message, ...args) {
+        if (message.result) {
+          writeFileSync(${JSON.stringify(finished)}, "");
+          process.exit(0);
+        }
+        return send.call(this, message, ...args);
+      };
+    } else {
+      const exec = DatabaseSync.prototype.exec;
+      DatabaseSync.prototype.exec = function (sql) {
+        const result = exec.call(this, sql);
+        if (sql.includes("PRAGMA max_page_count")) {
+          writeFileSync(${JSON.stringify(ready)}, "");
+          const wait = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = Date.now() + 12_000;
+          while (!existsSync(${JSON.stringify(resume)})) {
+            if (Date.now() >= deadline) throw new Error("Timed out waiting for the test to resume SQL.");
+            Atomics.wait(wait, 0, 0, 10);
+          }
+        }
+        return result;
+      };
+    }
+  `;
+  const source = `
+    import { spawn } from "node:child_process";
+    import { SqlPool, sqlWriterLockPath } from ${JSON.stringify(new URL("./sqlite.ts", import.meta.url).href)};
+    import { Store } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
+    const [path, org, guest, appPath, preload, statement] = process.argv.slice(1);
+    SqlPool.prototype.run = function () {
+      const worker = spawn(process.execPath, ["--import", preload,
+        ${JSON.stringify(new URL("./sqlite-worker.js", import.meta.url).pathname)},
+        "${SQL_DATABASE_BYTES}", "${SQL_RESULT_BYTES}"],
+        { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+      worker.send({ path: appPath, lockPath: sqlWriterLockPath(appPath), mode: "exec", args: [statement], changeSetLimit: 1000 });
+      return new Promise(() => {});
+    };
+    await new Store(path).dispatch(org, guest, "DB", "exec", [statement]);
+  `;
+  const child = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      source,
+      path,
+      org,
+      guest.id,
+      appPath,
+      `data:text/javascript,${encodeURIComponent(preload)}`,
+      insert,
+    ],
+    { stdio: ["ignore", "ignore", "inherit"] },
+  );
+  const exit = once(child, "exit");
+  t.after(() => child.kill("SIGKILL"));
+  while (!existsSync(ready)) {
+    assert.equal(child.exitCode, null);
+    await delay(10, undefined, { signal: t.signal });
+  }
+  child.kill("SIGKILL");
+  await exit;
+  const restarted = new Store(path);
+  try {
+    {
+      using lock = new DatabaseSync(sqlWriterLockPath(appPath));
+      lock.exec("BEGIN IMMEDIATE");
+      await assert.rejects(restarted.recoverActions(), /database is locked/);
+      const last = restarted.listAudit(org).at(-1);
+      assert.equal(last?.kind, "capability.effect.start");
+    }
+    await restarted.recoverActions();
+    writeFileSync(resume, "");
+    while (!existsSync(finished)) await delay(10, undefined, { signal: t.signal });
+    using db = new DatabaseSync(appPath);
+    assert.deepEqual(
+      db
+        .prepare(select)
+        .all()
+        .map(({ text }) => text),
+      [],
+    );
+    assert.equal((await restarted.dispatch(org, guest.id, "DB", "exec", [insert])).status, "done");
+    assert.deepEqual(
+      db
+        .prepare(select)
+        .all()
+        .map(({ text }) => text),
+      ["durable"],
+    );
+  } finally {
+    await restarted.close();
   }
 });
 

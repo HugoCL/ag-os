@@ -58,7 +58,7 @@ import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
 import { RecipientGrants } from "./recipient-grants.ts";
 import { kv, type ResourceMethod, resourceType } from "./resources.ts";
-import { type SqlMode, type SqlOutcome, SqlPool } from "./sqlite.ts";
+import { fenceSqlWrites, type SqlMode, type SqlOutcome, SqlPool } from "./sqlite.ts";
 
 /** The levels of ADR 0018. The App Gateway and the Shell use `user` and `reader` once a teammate can open an App. */
 export type PersonLevel = "owner" | "user" | "reader";
@@ -800,6 +800,9 @@ export class Store {
 
   #reconcileSqlEffects() {
     const effects = this.#unresolvedSqlEffects();
+    // An old worker already holding this lock can finish before we publish its unknown write.
+    const paths = new Set(effects.map(({ org_id, app_id }) => this.#sqlPath(org_id as OrgId, app_id as AppId)));
+    for (const path of paths) fenceSqlWrites(path);
     for (const effect of effects) {
       const org = effect.org_id as OrgId;
       const app = effect.app_id as AppId;
@@ -1222,8 +1225,12 @@ export class Store {
     }
   }
 
+  #sqlPath(org: OrgId, app: AppId) {
+    return join(this.#appState, `${org}-${app}.sqlite`);
+  }
+
   #runSql(org: OrgId, app: AppId, mode: SqlMode, args: JsonValue[]) {
-    return this.#sql.run({ path: join(this.#appState, `${org}-${app}.sqlite`), mode, args });
+    return this.#sql.run({ path: this.#sqlPath(org, app), mode, args });
   }
 
   /** What an invocation of an org may wait for: the org's bounds, and the time that an invoke may run. */

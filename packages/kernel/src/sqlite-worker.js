@@ -71,7 +71,14 @@ function encode(value) {
 
 const WHOLE_DATABASE_READS = new Set(["dbstat", "sqlite_dbpage"]);
 
-function run({ path, mode, args, changeSetLimit }) {
+function confirmOwner() {
+  return new Promise((resolve) => {
+    parentPort.once("message", ({ ownerConfirmed }) => resolve(ownerConfirmed === true));
+    parentPort.postMessage({ confirmOwner: true });
+  });
+}
+
+async function run({ path, lockPath, mode, args, changeSetLimit }) {
   const { databaseBytes, resultBytes } = workerData;
   const maxPages = Math.floor((databaseBytes - WAL_OVERHEAD) / (2 * PAGE_SIZE + 24));
   const readOnly = mode === "query";
@@ -93,6 +100,7 @@ function run({ path, mode, args, changeSetLimit }) {
     return result({ error: "invalid_arguments" });
   }
   let db;
+  let lock;
   let denied = false;
   try {
     if (!readOnly) {
@@ -112,6 +120,11 @@ function run({ path, mode, args, changeSetLimit }) {
     if (!readOnly) {
       db.exec(`PRAGMA page_size = ${PAGE_SIZE}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
         PRAGMA wal_checkpoint(TRUNCATE); PRAGMA cache_spill = OFF; PRAGMA max_page_count = ${maxPages}`);
+      // Keep the fence separate from guest SQL so it retains its usual autocommit and error semantics.
+      lock = new DatabaseSync(lockPath);
+      lock.exec("BEGIN IMMEDIATE");
+      // A reply must come from the kernel after we take the lock, even if disconnect has yet to arrive.
+      if (!(await confirmOwner())) return result({ error: "sql_cancelled" });
     } else {
       db.exec("PRAGMA query_only = ON");
     }
@@ -169,7 +182,11 @@ function run({ path, mode, args, changeSetLimit }) {
     if (code === 18 && readOnly) return result({ error: "sql_result_limit" });
     return result({ error: "sql_error" });
   } finally {
-    db?.close();
+    try {
+      db?.close();
+    } finally {
+      lock?.close();
+    }
   }
 }
 
@@ -180,7 +197,15 @@ if (isMainThread) {
   });
   process.on("disconnect", () => process.exit(0));
   process.on("message", (request) => worker.postMessage(request));
-  worker.on("message", (result) => process.send?.({ result }));
+  worker.on("message", (message) => {
+    if (message.confirmOwner) {
+      process.send(message, (error) => {
+        if (error) worker.postMessage({ ownerConfirmed: false });
+      });
+    } else {
+      process.send?.(message);
+    }
+  });
   let failed = false;
   worker.on("error", (error) => {
     failed = true;
@@ -191,5 +216,7 @@ if (isMainThread) {
     if (!failed) process.exit(code);
   });
 } else {
-  parentPort?.on("message", (request) => parentPort?.postMessage(run(request)));
+  parentPort?.on("message", async (request) => {
+    if ("mode" in request) parentPort.postMessage({ result: await run(request) });
+  });
 }
