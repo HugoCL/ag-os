@@ -424,6 +424,9 @@ export class Kernel {
       let result: JsonValue;
       try {
         if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
+        // Init can return after the process has exited. The method is not admitted yet, so this is the same case
+        // as a process that left the registry while the invocation waited: start another, and do not call this one.
+        if (this.#running.get(running.info.id) !== running) throw new ProcessGoneError();
         result = await this.#guest(
           running,
           {

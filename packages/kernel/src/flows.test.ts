@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { ExitReason, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/protocol";
-import { DriverInterrupted, GuestMethodNotFound, StoreInputError } from "@ag-os/protocol";
+import { DriverInterrupted, GuestError, GuestMethodNotFound, StoreInputError } from "@ag-os/protocol";
 import { effectiveRequirements, mcpSource, recordRequirements } from "./data-requirements.ts";
 import { type FlowRunner, HISTORY_MS, MAX_OUTPUT_BYTES, markFlowEffect, type StepState, transition } from "./flows.ts";
 import type { FlowAttempt } from "./kernel.ts";
@@ -1233,6 +1233,68 @@ test("a second run starts a new process when the shared one exits while it waits
     await kernel.shutdown();
   }
 });
+
+test("a process that exits after init is replaced and the method runs once", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  let spawns = 0;
+  let methods = 0;
+  let inits = 0;
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn() {
+        const generation = ++spawns;
+        let exit: (reason: ExitReason) => void = () => {};
+        const exited = new Promise<ExitReason>((resolve) => {
+          exit = resolve;
+        });
+        let dead = false;
+        return {
+          exited,
+          stop: async () => exit("stopped"),
+          invoke: async (_invocation, method) => {
+            if (dead) throw new GuestError("process_exited", "El proceso terminó.");
+            if (method === "init") {
+              inits += 1;
+              if (generation === 1) {
+                dead = true;
+                exit("exited");
+              }
+              return null;
+            }
+            methods += 1;
+            return "ok";
+          },
+        };
+      },
+      shutdown: async () => {},
+    }),
+  });
+  try {
+    store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+      kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+    );
+    const flow = store.flows.create(org, workspace.id, "Tras init", {
+      version: 1,
+      nodes: [
+        { id: "start", kind: "trigger.manual" },
+        { id: "write", kind: "app.invoke", appId: local.id, method: "put", arguments: [] },
+      ],
+      edges: [{ from: "start", to: "write" }],
+    });
+    await store.flows.enable(org, flow.id);
+    const run = await store.flows.run(org, flow.id, null);
+    assert.equal(run.state, "done");
+    assert.equal(run.steps.find((step) => step.nodeId === "write")?.output, "ok");
+    assert.equal(inits, 1, "control: a recorded init is not run again");
+    assert.equal(methods, 1, "the method runs once, on the replacement process");
+    assert.equal(spawns, 2);
+  } finally {
+    await kernel.shutdown();
+  }
+});
+
 
 test("recovery activates a paused run when blocked runs free their slots, and leaves it paused when they do not", async (t) => {
   const { store, db, org, workspace, otherWorkspace, app } = fixture(t);
