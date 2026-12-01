@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { BundleId, CallResult, ProcessLimits, ProcessSpec } from "../../protocol/src/index.ts";
-import { DEFAULT_LIMITS } from "../../protocol/src/index.ts";
+import { DEFAULT_LIMITS, DriverInterrupted, GuestError } from "../../protocol/src/index.ts";
 import { ContainerProcess, containerArgs } from "./driver.ts";
 
 const spec = {
@@ -179,6 +179,31 @@ test("caps stderr host log file at stderrBytes during a flood and keeps small lo
   await flood.handle.start("main.js", []);
   await flood.handle.exited;
   assert.equal(statSync(floodLog).size, 256);
+});
+
+test("stopping a container rejects an in-flight invoke with DriverInterrupted, and a later call stays stopped", async () => {
+  const { handle } = guest(`
+    process.stdin.on("data", (chunk) => {
+      for (const line of chunk.toString().split("\\n").filter(Boolean)) {
+        const frame = JSON.parse(line);
+        if (frame.type === "hello") process.stdout.write('{"type":"ready"}\\n');
+        if (frame.type === "invoke" && frame.method === "quick") {
+          process.stdout.write(JSON.stringify({ type: "result", id: frame.id, result: { status: "done", value: "listo" } }) + "\\n");
+        }
+      }
+    });
+    setInterval(() => {}, 1000);`);
+  await handle.start("main.js", []);
+  assert.equal(await handle.invoke("inv-ok", "quick", [], () => {}), "listo", "control: an invoke that finished is returned");
+  const pending = handle.invoke("inv-hang", "hang", [], () => {});
+  const rejected = assert.rejects(pending, (error) => error instanceof DriverInterrupted);
+  await handle.stop();
+  await rejected;
+  await assert.rejects(
+    handle.invoke("inv-after", "quick", [], () => {}),
+    (error) => error instanceof GuestError && !(error instanceof DriverInterrupted) && error.code === "process_stopped",
+    "control: a call that never started is not an interruption",
+  );
 });
 
 test("rejects invoke with timeout and exits with timeout when guest never answers", async () => {

@@ -339,7 +339,8 @@ export class WorkspaceChannel {
   /**
    * Removes a process from this workspace channel so any future call naming it is refused, and settles its pending
    * invokes: each is rejected, its timer is cleared, and `ended` runs. Left pending, the timer of an invoke would fire
-   * after the stop and restart the workspace under the sibling processes.
+   * after the stop and restart the workspace under the sibling processes. An invoke that already started may have
+   * committed, so the rejection is the driver's interruption, not a guest error the kernel can treat as a failure.
    */
   unregisterProcess(processId: ProcessId) {
     this.#processes.delete(processId);
@@ -347,7 +348,7 @@ export class WorkspaceChannel {
       if (pending.processId !== processId) continue;
       this.#invokes.delete(id);
       this.#abandoned.add(id);
-      pending.reject(NOT_RUNNING());
+      pending.reject(new DriverInterrupted());
     }
     // The relay keeps the invocation ids that it answered for the process. It can drop them now.
     if (this.#alive) this.#writeRaw({ type: "forget", processId });
