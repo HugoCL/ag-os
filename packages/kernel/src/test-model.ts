@@ -116,12 +116,73 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             edges: [{ from: "inicio", to: "agregar" }],
           }
         : undefined;
-    const toolName = spec ? "proposeApp" : flow ? "proposeFlow" : "displayUi";
-    const payload = spec ?? flow ?? surface;
+    const offered = (name: string) =>
+      body.tools?.some((entry: { function: { name: string } }) => entry.function.name === name);
+    const sales = offered("proposeSourcedApp")
+      ? {
+          version: 2,
+          title: "Panel de ventas",
+          sections: [
+            {
+              columns: [
+                { blocks: [{ kind: "stat", binding: "sales", title: "Ingresos", metric: "revenue" }] },
+                { blocks: [{ kind: "stat", binding: "sales", title: "Pedidos", metric: "orders" }] },
+                { blocks: [{ kind: "stat", binding: "sales", title: "Cumplimiento", metric: "attainment" }] },
+              ],
+            },
+            {
+              columns: [
+                {
+                  blocks: [
+                    { kind: "chart", binding: "sales", title: "Ingresos mensuales", metric: "revenue", style: "bar" },
+                    {
+                      kind: "table",
+                      binding: "sales",
+                      title: "Detalle regional",
+                      columns: ["month", "region", "revenue", "target", "orders"],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }
+      : undefined;
+    const tracker =
+      offered("proposeApp") && prompt === "Crea una app de incidencias"
+        ? {
+            version: 2,
+            title: "Seguimiento de incidencias",
+            sections: [
+              {
+                columns: [
+                  {
+                    blocks: [
+                      { kind: "table", binding: "state", title: "Incidencias registradas", collection: "incidents" },
+                    ],
+                  },
+                  {
+                    blocks: [
+                      {
+                        kind: "form",
+                        binding: "state",
+                        title: "Registrar una incidencia",
+                        collection: "incidents",
+                        label: "Descripción",
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+        : undefined;
+    const toolName = sales ? "proposeSourcedApp" : spec || tracker ? "proposeApp" : flow ? "proposeFlow" : "displayUi";
+    const payload = sales ?? tracker ?? spec ?? flow ?? surface;
     const toolCalls = payload
       ? [
           ...(spec && surface ? [{ id: "call_surface", name: "displayUi", payload: surface }] : []),
-          { id: spec ? "call_app" : flow ? "call_flow" : "call_surface", name: toolName, payload },
+          { id: sales || tracker || spec ? "call_app" : flow ? "call_flow" : "call_surface", name: toolName, payload },
         ]
       : [];
     const sourceCall = body.tools?.some(
@@ -148,7 +209,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             },
           ],
         });
-      } else if (sourceResult) {
+      } else if (sourceResult && !sales) {
         emit({
           content:
             prompt.includes("18 cajas") && prompt.includes("25 cajas")
@@ -180,7 +241,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
         () => {
           if (sourceCall) {
             emit({}, "tool_calls");
-          } else if (sourceResult) {
+          } else if (sourceResult && !sales) {
             emit({}, "stop");
           } else if (toolCalls.length) {
             emit({

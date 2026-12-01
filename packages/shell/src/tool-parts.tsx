@@ -18,12 +18,13 @@ const knownTools = new Map<string, { title: string; details: ToolDetails }>([
         return spec.success
           ? [
               { label: "Título", value: spec.data.title },
-              { label: "Elementos", value: spec.data.items.join("\n") },
+              ...(spec.data.version === 1 ? [{ label: "Elementos", value: spec.data.items.join("\n") }] : []),
             ]
           : undefined;
       },
     },
   ],
+  ["proposeSourcedApp", { title: "Borrador de app", details: () => undefined }],
 ]);
 
 /** How the Shell draws a tool part: `displayUi` as its generated view, any other tool as a `Tool` line. */

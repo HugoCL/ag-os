@@ -4,9 +4,12 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   type AgentProfile,
+  compositionBlocks,
   type createReply,
   defaultAgentProfileId,
   replayReply,
+  type SalesSnapshot,
+  salesSnapshotSchema,
   type UiSurfaceV1,
 } from "@ag-os/agent";
 import {
@@ -18,8 +21,9 @@ import {
   type WorkspaceId,
 } from "@ag-os/protocol";
 import type { ChangeSet } from "./change-sets.ts";
-import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
+import { type createChatSources, parseSourceIds, type SalesBinding } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
+import { SOURCES_DENIED } from "./data-requirements.ts";
 import { isTrigger } from "./flow-spec.ts";
 import { INPUT_TOO_LARGE, MAX_OUTPUT_BYTES, PROPOSAL_UNAVAILABLE } from "./flows.ts";
 import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
@@ -184,6 +188,7 @@ export function createShell(
     Store,
     | "chats"
     | "appDrafts"
+    | "compositions"
     | "appAccess"
     | "chatShares"
     | "blueprints"
@@ -201,7 +206,7 @@ export function createShell(
   appDraftEnabled = false,
   assets = builtShell,
 ) {
-  const { chats, appDrafts, appAccess, chatShares, blueprints, live } = store;
+  const { chats, appDrafts, compositions, appAccess, chatShares, blueprints, live } = store;
   const active = new Map<string, { session: string; controller: AbortController }>();
   const bindingOf = (session: string): LiveBinding => ({ session: sha256(session), surface: "shell", origin });
 
@@ -580,7 +585,87 @@ export function createShell(
       }
 
       if (request.method === "GET" && path === "/shell/api/apps") {
-        return sendJson(response, 200, { apps: appDrafts.apps(user) });
+        return sendJson(response, 200, { apps: [...compositions.apps(user), ...appDrafts.apps(user)] });
+      }
+
+      const compositionMatch = path.match(/^\/shell\/api\/compositions\/([A-Za-z0-9-]+)(?:\/(refresh|add|toggle))?$/);
+      if (compositionMatch?.[1]) {
+        const [, appId, action] = compositionMatch;
+        if (request.method !== (action ? "POST" : "GET")) return response.writeHead(405).end();
+        const opened = compositions.open(user, appId);
+        if (!opened) return sendJson(response, 404, { error: APP_UNAVAILABLE });
+        const denied = () => sendJson(response, 403, { error: SOURCES_DENIED });
+        if (opened === "source_unavailable") return denied();
+        const sessionActive = () => oidc.sessionActive(session);
+        const authorized = () =>
+          sessionActive() && (!opened.binding || sources.canReadSales(user, opened.workspaceId, opened.binding));
+        const access = (): AccessDecision =>
+          authorized()
+            ? { status: "allowed", level: "owner" }
+            : { status: "denied", code: "source_unavailable", message: SOURCES_DENIED };
+        if (!authorized()) return denied();
+        try {
+          if (action) {
+            const body = await readJsonObject(request);
+            if (typeof body === "number") return response.writeHead(body).end();
+            if (!authorized()) return denied();
+            if (action === "refresh") {
+              if (!opened.binding || Object.keys(body).length) return response.writeHead(400).end();
+              const next = await sources.refreshSales(
+                user,
+                opened.workspaceId,
+                opened.binding,
+                sessionActive,
+                AbortSignal.timeout(5_000),
+              );
+              if (!authorized()) return denied();
+              if (!next || !compositions.replace(user, opened.id, next)) {
+                return sendJson(response, 502, { error: "No se pudo actualizar la fuente." });
+              }
+            } else {
+              const { collection, text, index, done } = body;
+              const enabled = compositionBlocks(opened.spec).some(
+                (block) =>
+                  block.kind === (action === "add" ? "form" : "checklist") &&
+                  "collection" in block &&
+                  block.collection === collection,
+              );
+              if (typeof collection !== "string" || !enabled) return response.writeHead(400).end();
+              if (
+                action === "add" &&
+                Object.keys(body).length === 2 &&
+                typeof text === "string" &&
+                text.trim().length > 0 &&
+                text.trim().length <= 120 &&
+                text.isWellFormed()
+              ) {
+                await run(user, opened.id, action, [collection, text.trim()], { expireWhenIdle: true, access });
+              } else if (
+                action === "toggle" &&
+                Object.keys(body).length === 3 &&
+                typeof index === "number" &&
+                Number.isInteger(index) &&
+                index >= 0 &&
+                index < 20 &&
+                typeof done === "boolean"
+              ) {
+                await run(user, opened.id, action, [collection, index, done], { expireWhenIdle: true, access });
+              } else return response.writeHead(400).end();
+            }
+          }
+          const data = await run(user, opened.id, "view", [], {
+            expireWhenIdle: true,
+            readOnly: true,
+            access,
+          });
+          if (!authorized()) return denied();
+          if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+          const snapshot = opened.binding ? salesSnapshotSchema.parse(data.snapshot) : null;
+          return sendJson(response, 200, { spec: opened.spec, state: data.state, snapshot });
+        } catch {
+          if (!authorized()) return denied();
+          return sendJson(response, 502, { error: "No se pudo cargar la app." });
+        }
       }
 
       const accessMatch = path.match(
@@ -628,9 +713,10 @@ export function createShell(
         if (Object.keys(body).length !== 0) return response.writeHead(400).end();
         try {
           const result =
-            draftMatch[2] === "cancel"
+            compositions.decide(user, draftMatch[1], draftMatch[2] === "confirm") ??
+            (draftMatch[2] === "cancel"
               ? appDrafts.cancel(user, draftMatch[1])
-              : appDrafts.confirm(user, draftMatch[1], sources.resolveSelection);
+              : appDrafts.confirm(user, draftMatch[1], sources.resolveSelection));
           if (result === "not_found") return sendJson(response, 404, { error: "Borrador no disponible." });
           if (result === "source_restricted") {
             return sendJson(response, 409, {
@@ -850,7 +936,10 @@ export function createShell(
         if (request.method === "GET") {
           const detail = chats.getChat(user, chatId);
           if (!detail) return sendJson(response, 404, { error: "Chat no disponible." });
-          const drafts = appDrafts.list(user, chatId, sources.resolveSelection);
+          const drafts = [
+            ...appDrafts.list(user, chatId, sources.resolveSelection),
+            ...compositions.list(user, chatId),
+          ];
           const profile = chats.pinnedProfile(user, chatId);
           const agent =
             profile === "invalid"
@@ -1002,14 +1091,40 @@ export function createShell(
           commit("cancelled", "");
           return response.writeHead(401).end();
         }
+        let sales: { binding: SalesBinding; snapshot: SalesSnapshot } | undefined;
+        const sourcedApp = sources.offersSales(user, started.chat.workspaceId, parsed.sourceIds)
+          ? {
+              available: () =>
+                !!sales &&
+                oidc.sessionActive(session) &&
+                sources.canReadSales(user, started.chat.workspaceId, sales.binding),
+              propose: (spec: Parameters<typeof compositions.create>[3]) => {
+                const draft =
+                  sales &&
+                  oidc.sessionActive(session) &&
+                  compositions.create(user, chatId, started.chat.workspaceId, spec, sales);
+                if (!draft) throw new Error("Fuente no disponible.");
+                return draft;
+              },
+            }
+          : undefined;
         const stream = reply(
           started.history,
           controller.signal,
           ({ outcome, text, displaySurfaces }) => commit(outcome, text, displaySurfaces),
           parsed.sourceIds.length
             ? () =>
-                sources.readTurn(user, started.chat, turnId, parsed.sourceIds, parsed.prompt, controller.signal, () =>
-                  oidc.sessionActive(session),
+                sources.readTurn(
+                  user,
+                  started.chat,
+                  turnId,
+                  parsed.sourceIds,
+                  parsed.prompt,
+                  controller.signal,
+                  () => oidc.sessionActive(session),
+                  (binding, snapshot) => {
+                    sales = { binding, snapshot };
+                  },
                 )
             : undefined,
           started.chat.externallySourced
@@ -1019,7 +1134,10 @@ export function createShell(
                   abort();
                   throw new Error("La sesión ya no es válida.");
                 }
-                const draft = appDrafts.create(user, chatId, spec);
+                const draft =
+                  spec.version === 2
+                    ? compositions.create(user, chatId, started.chat.workspaceId, spec)
+                    : appDrafts.create(user, chatId, spec);
                 if (!draft) throw new Error("Chat no disponible.");
                 return draft;
               },
@@ -1034,6 +1152,7 @@ export function createShell(
               return { proposalId: store.flows.propose(user, chatId, spec).id };
             },
           },
+          sourcedApp,
         );
         partialText = stream.partialText;
         for (const [name, value] of stream.response.headers) {

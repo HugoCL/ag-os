@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
-import type { SourceRead } from "@ag-os/agent";
+import type { SalesSnapshot, SourceRead } from "@ag-os/agent";
 import type { Identity } from "@ag-os/protocol";
 import type { ChatStore, ChatSummary } from "./chat-store.ts";
+import { mcpSource } from "./data-requirements.ts";
 import { type ReadConnector, readConnector } from "./mcp-read.ts";
 import type { SourceSelection } from "./source-rows.ts";
 
@@ -19,7 +20,10 @@ export type Source = {
   credentialEnv: string;
   grants: Grant[];
   disabled?: boolean;
+  format?: "sales-v1";
 };
+
+export type SalesBinding = ReturnType<typeof mcpSource>;
 
 export function parseSourceIds(value: unknown): string[] | undefined {
   if (value === undefined) return [];
@@ -33,7 +37,7 @@ export type PolicySnapshot = { sources: readonly Source[]; credential(source: So
 
 export function key(source: Source) {
   return createHash("sha256")
-    .update(JSON.stringify([source.endpoint, source.method]))
+    .update(JSON.stringify([source.endpoint, source.method, ...(source.format ? [source.format] : [])]))
     .digest("hex");
 }
 
@@ -53,6 +57,23 @@ export function enabled(credentials: Pick<PolicySnapshot, "credential">, source:
   return source.disabled ? undefined : credentials.credential(source);
 }
 
+export function resolveSales(
+  policy: PolicySnapshot,
+  user: Pick<Identity, "id" | "orgId">,
+  workspaceId: string,
+  binding: SalesBinding,
+) {
+  const source = granted(policy, user, workspaceId).find(
+    (entry) =>
+      entry.id === binding.sourceId &&
+      entry.format === "sales-v1" &&
+      key(entry) === binding.sourceKey &&
+      entry.credentialEnv === binding.credentialRef,
+  );
+  const credential = source && enabled(policy, source);
+  return source && credential ? { source, credential } : undefined;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -66,7 +87,7 @@ function isGrant(value: unknown): value is Grant {
 
 function isSource(value: unknown): value is Source {
   if (!isRecord(value)) return false;
-  const { id, label, endpoint, method, credentialEnv, grants, disabled } = value;
+  const { id, label, endpoint, method, credentialEnv, grants, disabled, format } = value;
   const url = typeof endpoint === "string" && !/[?#]/u.test(endpoint) ? URL.parse(endpoint) : null;
   return (
     typeof id === "string" &&
@@ -85,7 +106,8 @@ function isSource(value: unknown): value is Source {
     /^AGOS_MCP_CREDENTIAL_[A-Z0-9_]+$/u.test(credentialEnv) &&
     Array.isArray(grants) &&
     grants.every(isGrant) &&
-    (disabled === undefined || typeof disabled === "boolean")
+    (disabled === undefined || typeof disabled === "boolean") &&
+    (format === undefined || format === "sales-v1")
   );
 }
 
@@ -146,6 +168,10 @@ export function createChatSources(
   }
 
   const enabledNow = (source: Source) => enabled(credentials, source);
+  const liveSales = (user: Identity, workspaceId: string, binding: SalesBinding) =>
+    chats.ownsWorkspace(user, workspaceId)
+      ? resolveSales(policySnapshot(policy), user, workspaceId, binding)
+      : undefined;
 
   function authorizeReferences(user: Identity, workspaceId: string) {
     const keys = new Map(
@@ -157,6 +183,40 @@ export function createChatSources(
   }
 
   return {
+    canReadSales(user: Identity, workspaceId: string, binding: SalesBinding) {
+      return !!liveSales(user, workspaceId, binding);
+    },
+    offersSales(user: Identity, workspaceId: string, ids: readonly string[]) {
+      return (
+        ids.length === 1 &&
+        grantedNow(user, workspaceId).some(
+          (source) => source.id === ids[0] && source.format === "sales-v1" && !!enabledNow(source),
+        )
+      );
+    },
+    async refreshSales(
+      user: Identity,
+      workspaceId: string,
+      binding: SalesBinding,
+      sessionActive: () => boolean,
+      signal: AbortSignal,
+    ) {
+      const resolved = liveSales(user, workspaceId, binding);
+      if (!resolved || !sessionActive() || signal.aborted) return;
+      const { source, credential } = resolved;
+      const allowed = () =>
+        !signal.aborted && sessionActive() && liveSales(user, workspaceId, binding)?.credential === credential;
+      const result = await read({
+        endpoint: source.endpoint,
+        credential,
+        method: source.method,
+        query: "sales-dashboard",
+        signal,
+        allowed,
+        format: "sales-v1",
+      });
+      if (allowed()) return result.sales;
+    },
     list(user: Identity, workspaceId: string) {
       return grantedNow(user, workspaceId)
         .filter(enabledNow)
@@ -182,6 +242,7 @@ export function createChatSources(
       query: string,
       signal: AbortSignal,
       sessionActive: () => boolean,
+      onSales?: (binding: SalesBinding, snapshot: SalesSnapshot) => void,
     ): Promise<SourceRead[]> {
       if (!parseSourceIds(ids) || !query || query.length > 2_000 || !query.isWellFormed()) return [];
       const reads = await Promise.all(
@@ -207,6 +268,7 @@ export function createChatSources(
               query,
               signal,
               allowed,
+              ...(source.format ? { format: source.format } : {}),
             });
             return {
               failure,
@@ -230,6 +292,7 @@ export function createChatSources(
         if (!completed?.allowed()) return failure;
         const { result } = completed;
         const reference = chats.recordSource(user, chat.id, turnId, result);
+        if (reference && result.sales && ids.length === 1) onSales?.(mcpSource(result), result.sales);
         return reference ? { reference, excerpt: result.excerpt } : failure;
       });
     },

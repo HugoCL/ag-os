@@ -42,6 +42,7 @@ import { type ChangeEntry, ChangeHashes, type ChangeSet, ChangeSetBuilder } from
 import { ChatShares } from "./chat-shares.ts";
 import { type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
+import { Compositions, compileComposition, compositionEntry } from "./compositions.ts";
 import {
   applyGrowth,
   type Recipient,
@@ -238,6 +239,7 @@ export class Store {
   /** The live views of the kernel. Committed write sets reach it, and the Shell and the App Gateway open streams on it. */
   readonly live: LiveHub;
   readonly appDrafts: AppDrafts;
+  readonly compositions: Compositions;
   readonly blueprints: Blueprints;
   readonly flows: Flows;
 
@@ -298,6 +300,15 @@ export class Store {
         return app.id;
       });
     this.appDrafts = new AppDrafts(this.#db, provisionChecklist);
+    this.compositions = new Compositions(this.#db, sources, (user, workspaceId, spec, sourced) => {
+      const bundle = this.uploadBundle(user, compositionEntry, compileComposition(spec), workspaceId);
+      const app = this.createApp(user, spec.title, workspaceId, bundle.id, "container");
+      const state = this.createResource(user, workspaceId, "kv");
+      this.createGrant(user, app.id, state.id, "STATE", ["get", "put"]);
+      const resource = sourced ? this.createResource(user, workspaceId, "kv") : undefined;
+      if (resource) this.createGrant(user, app.id, resource.id, "SALES", ["get"]);
+      return { appId: app.id, stateId: state.id, resourceId: resource?.id ?? null };
+    });
     this.blueprints = new Blueprints(
       this.#db,
       this.chats,
@@ -1131,6 +1142,19 @@ export class Store {
         );
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
+      if (
+        !this.compositions.permitsResource(
+          org,
+          appId,
+          resourceId,
+          actor.kind === "person" ? actor.userId : undefined,
+          !!implementation.write,
+        )
+      ) {
+        return transaction(this.#db, () =>
+          this.#recordCall(org, processId, binding, method, refuse("no_grant"), { actor, onCall: context.onCall }),
+        );
+      }
       if (!this.reconcileAppSqlEffects(org, appId)) return refuse("internal");
       if (implementation.write) {
         // Before the approval branch, so that a call of a read-only invocation never proposes an action.
