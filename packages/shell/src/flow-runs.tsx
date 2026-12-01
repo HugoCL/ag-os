@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import type { FlowStepView } from "../../protocol/src/store-api.ts";
 import { type RunDetail, type RunRow, request } from "./flow-api.ts";
+import { nextPoll } from "./flow-editing.ts";
 import {
   type FlowApp,
   type FlowNode,
@@ -16,7 +17,6 @@ import {
 } from "./flow-model.ts";
 import { Alert, Badge, Button, Icon } from "./ui";
 
-const POLL_MS = 4_000;
 const when = new Intl.DateTimeFormat("es", { dateStyle: "medium", timeStyle: "short" });
 const clock = new Intl.DateTimeFormat("es", { timeStyle: "short" });
 
@@ -113,20 +113,32 @@ function RunView({ runId, apps, onChanged }: { runId: string; apps: FlowApp[]; o
   const [detail, setDetail] = useState<RunDetail | "failed">();
   const [acting, setActing] = useState<string>();
   const [error, setError] = useState<string>();
+  // A failed refresh: "retrying" while it backs off, "gone" once the kernel refuses the run.
+  const [trouble, setTrouble] = useState<"retrying" | "gone">();
   const state = detail && detail !== "failed" ? detail.run.state : undefined;
 
   useEffect(() => {
-    let cancelled = false;
+    if (state !== undefined && !runIsOpen(state)) return;
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
     const load = async () => {
-      const result = await request<RunDetail>(`/shell/api/flow-runs/${runId}`);
-      if (cancelled) return;
-      setDetail((current) => (result.ok ? result.data : (current ?? "failed")));
-      if (result.ok && runIsOpen(result.data.run.state)) timer = setTimeout(load, POLL_MS);
+      const result = await request<RunDetail>(`/shell/api/flow-runs/${runId}`, "GET", undefined, controller.signal);
+      if (controller.signal.aborted) return;
+      const next = nextPoll(
+        result.ok ? { ok: true, state: result.data.run.state } : { ok: false, status: result.status },
+        failures,
+      );
+      if (result.ok) setDetail(result.data);
+      else if (!next) setDetail((current) => current ?? "failed");
+      setTrouble(result.ok ? undefined : next ? "retrying" : "gone");
+      if (!next) return;
+      failures = next.failures;
+      timer = setTimeout(load, next.delay);
     };
-    if (state === undefined || runIsOpen(state)) void load();
+    void load();
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [runId, state]);
@@ -135,7 +147,7 @@ function RunView({ runId, apps, onChanged }: { runId: string; apps: FlowApp[]; o
   if (!detail) {
     return (
       <p role="status" className="ag-hint">
-        Cargando la ejecución…
+        {trouble === "retrying" ? "No se pudo cargar la ejecución. Reintentando…" : "Cargando la ejecución…"}
       </p>
     );
   }
@@ -155,6 +167,13 @@ function RunView({ runId, apps, onChanged }: { runId: string; apps: FlowApp[]; o
   return (
     <section className="flow-run" aria-label="Pasos de la ejecución">
       {error ? <Alert tone="destructive">{error}</Alert> : null}
+      {trouble ? (
+        <p className="ag-hint" role="status">
+          {trouble === "retrying"
+            ? "No se pudo actualizar la ejecución. Reintentando…"
+            : "La ejecución ya no se puede actualizar."}
+        </p>
+      ) : null}
       <ol className="flow-steps">
         {run.steps.map((step) => (
           <StepRow
