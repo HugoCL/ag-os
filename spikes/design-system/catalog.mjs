@@ -575,9 +575,9 @@ render(<div style={{width:"100%",height:520,margin:-20,minWidth:"calc(100% + 40p
 
 - The mark is the app's initial on \`secondary\`. Generated apps have no logo, and a letter is more honest than a stock icon.
 - Visibility is always written out with an icon: Privada, Compartida, Blueprint.
-- \`sourced\` marks an app holding rows copied from an approved source. Such an app cannot be shared, and the card says why before anyone tries.
+- \`sourced\` marks an app with effective source requirements, possibly inherited: its own Data requirements, or ones it inherits through a Resource it reads or a Flow link (GLOSSARY, ADR 0017). Such an app cannot be shared, and the card says why before anyone tries.
 - The name is the link. Keep \`actions\` to one or two icon buttons.
-- The Shell's app list has one heading above it, the bar's \`h1\`, so the name is an \`h2\`. Every app the list shows belongs to the person, so each reads Privada today; \`sourced\` comes from the kernel's \`private\` flag.`,
+- The Shell's app list has one heading above it, the bar's \`h1\`, so the name is an \`h2\`. Every app the list shows belongs to the person, so each reads Privada today; \`sourced\` comes from the kernel's \`private\` flag, which is set when the app's effective requirements are not empty.`,
     `render(<>
   <A.AppCard name="Lista para la mudanza" description="8 tareas, 3 hechas" updated="Actualizada hoy" href="#" actions={<A.Button variant="ghost" size="icon" aria-label="Compartir"><A.Icon name="share-2" /></A.Button>} />
   <A.AppCard name="Inventario de bodega" visibility="private" sourced updated="Hace 3 días" href="#" />

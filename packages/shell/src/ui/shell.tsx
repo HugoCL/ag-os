@@ -30,7 +30,7 @@ export type AppCardProps = {
   name: string;
   description?: ReactNode;
   visibility?: AppVisibility;
-  /** The app holds rows copied from an approved source and cannot be shared. */
+  /** The app has effective source requirements, possibly inherited, so it cannot be shared. */
   sourced?: boolean;
   updated?: string;
   href?: string;
@@ -38,7 +38,7 @@ export type AppCardProps = {
   className?: string;
 };
 
-/** One App in a list: its name, who can see it, and whether it holds data from an approved source. */
+/** One App in a list: its name, who can see it, and whether it has effective source requirements. */
 export function AppCard({
   name,
   description,

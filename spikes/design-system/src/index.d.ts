@@ -442,7 +442,7 @@ export interface AppCardProps {
   name: string;
   description?: React.ReactNode;
   visibility?: "private" | "shared" | "blueprint";
-  /** The app holds rows copied from an approved source and cannot be shared. */
+  /** The app has effective source requirements, possibly inherited, so it cannot be shared. */
   sourced?: boolean;
   updated?: string;
   href?: string;
