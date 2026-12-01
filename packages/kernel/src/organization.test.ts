@@ -28,7 +28,7 @@ import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
-import { startModelFixture } from "./test-model.ts";
+import { flowPrompt, inputFlowPrompt, startModelFixture } from "./test-model.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
 const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
@@ -576,7 +576,11 @@ test("a Blueprint installs an empty independent app for an actively granted reci
   assert.deepEqual(await (await request("apps", recipient)).json(), { apps: [{ id: copy, name: spec.title }] });
   assert.equal((await request(appPath, recipient)).status, 404);
   assert.equal((await request(`apps/${copy}`, owner)).status, 404);
-  assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), { title: spec.title, items: [] });
+  assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), {
+    title: spec.title,
+    items: [],
+    capacity: 20,
+  });
   await request(`apps/${copy}/add`, recipient, { text: "Recipient item" });
   const original = await json<{ items: { text: string; done: boolean }[] }>(await request(appPath));
   assert.equal(original.items.at(-1)?.text, "Private item");
@@ -602,6 +606,7 @@ test("a Blueprint installs an empty independent app for an actively granted reci
   assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), {
     title: spec.title,
     items: [{ text: "Recipient item", done: false }],
+    capacity: 20,
   });
 });
 
@@ -1046,6 +1051,132 @@ test("only the owner reaches the flow routes, and the owner builds, runs, approv
   const dropped = await post(`${secondPath}/drop`);
   assert.equal(dropped.status, 200);
   assert.equal(((await dropped.json()) as { run: { state: string } }).run.state, "failed");
+});
+
+test("the agent proposes a flow in a chat, only the owner reaches it, and the confirmed flow is disabled until enabled", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint, undefined, undefined, {
+    AGOS_MODEL_TOOLS: "display-ui,app-draft,flow-draft",
+  });
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const get = (path: string, user = cookie) => call("GET", path, undefined, user);
+  const post = (path: string, body: unknown = {}, user = cookie) => call("POST", path, body, user);
+  const { chat } = (await (await post("chats")).json()) as { chat: { id: string; workspaceId: string } };
+  await (
+    await post(`chats/${chat.id}/messages`, { prompt: "Crea una app de lista para la mudanza", requestId: "a" })
+  ).text();
+  const { drafts } = (await (await get(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  const { appId } = (await (await post(`drafts/${drafts[0]?.id}/confirm`)).json()) as { appId: string };
+
+  const stream = await (await post(`chats/${chat.id}/messages`, { prompt: flowPrompt, requestId: "b" })).text();
+  assert.match(stream, /"toolCallId":"call_flow","output":\{"proposalId":"[0-9a-f-]{36}"\}/);
+  assert.ok(
+    model.calls.at(-1)?.messages[0]?.content.includes(`"id":"${appId}"`),
+    "the model saw the workspace's App as data",
+  );
+  const detail = (await (await get(`chats/${chat.id}`)).json()) as {
+    flowProposals: { id: string; state: string; flowId: string | null; steps: number; trigger: string }[];
+  };
+  const [proposal] = detail.flowProposals;
+  assert.ok(proposal);
+  assert.deepEqual(detail.flowProposals, [
+    { id: proposal.id, state: "proposed", flowId: null, steps: 1, trigger: "trigger.manual" },
+  ]);
+  const listed = (await (await get(`flows?workspaceId=${chat.workspaceId}`)).json()) as { flows: unknown[] };
+  assert.deepEqual(listed.flows, [], "proposing created no flow");
+
+  const path = `flow-proposals/${proposal.id}`;
+  const missing = "flow-proposals/00000000-0000-4000-8000-000000000000";
+  const { spec } = (await (await get(path)).json()) as { spec: unknown };
+  const unavailable = { error: "Esa propuesta no está disponible." };
+  for (const refusal of [
+    get(path, foreign),
+    get(missing),
+    post(`${path}/confirm`, { name: "Correo", spec }, foreign),
+    post(`${missing}/confirm`, { name: "Correo", spec }),
+    post(`${path}/cancel`, {}, foreign),
+    post(`${missing}/cancel`),
+  ]) {
+    const response = await refusal;
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), unavailable);
+  }
+  assert.equal((await post(`${path}/confirm`, { name: "Correo" })).status, 400);
+  const confirmed = await post(`${path}/confirm`, { name: "Correo", spec });
+  assert.equal(confirmed.status, 201);
+  const { flow } = (await confirmed.json()) as { flow: { id: string; enabled: boolean; name: string } };
+  assert.deepEqual([flow.name, flow.enabled], ["Correo", false]);
+  assert.equal((await post(`${path}/cancel`)).status, 409);
+  assert.equal((await post(`flows/${flow.id}/run`)).status, 409, "a confirmed flow is disabled");
+  assert.equal((await post(`flows/${flow.id}/enable`)).status, 200);
+  const ran = (await (await post(`flows/${flow.id}/run`)).json()) as { run: { state: string } };
+  assert.equal(ran.run.state, "done");
+  const view = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
+  assert.equal(view.items.at(-1)?.text, "Revisar el correo");
+
+  // A proposed step that reads the run input runs with the input Ejecutar sends, and fails without it.
+  const inputStream = await (
+    await post(`chats/${chat.id}/messages`, { prompt: inputFlowPrompt, requestId: "d" })
+  ).text();
+  const inputId = /"toolCallId":"call_flow","output":\{"proposalId":"([0-9a-f-]{36})"\}/.exec(inputStream)?.[1];
+  assert.ok(inputId, inputStream);
+  const proposed = (await (await get(`flow-proposals/${inputId}`)).json()) as { spec: unknown };
+  const titled = (await (
+    await post(`flow-proposals/${inputId}/confirm`, { name: "Título", spec: proposed.spec })
+  ).json()) as { flow: { id: string } };
+  assert.equal((await post(`flows/${titled.flow.id}/enable`)).status, 200);
+  const given = await post(`flows/${titled.flow.id}/run`, { input: { titulo: "Pagar la luz" } });
+  assert.equal(((await given.json()) as { run: { state: string } }).run.state, "done");
+  const titledView = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
+  assert.equal(titledView.items.at(-1)?.text, "Pagar la luz");
+  const bare = (await (await post(`flows/${titled.flow.id}/run`)).json()) as { run: { state: string } };
+  assert.equal(bare.run.state, "failed", "control: without input the step has nothing to read");
+
+  // A chat that read a source still offers proposeFlow on a turn without sources, and its proposal is sourced.
+  const owner = await (await app.rpc({ cookie })).whoAmI();
+  {
+    using db = new DatabaseSync(app.db);
+    const chats = new ChatStore(db, () => assert.fail("The fixture already has a workspace"));
+    const started = chats.beginTurn(owner, chat.id, "source", "Consulta el inventario", ["inventory"]);
+    assert.equal(started.status, "started");
+    assert.ok(
+      chats.recordSource(owner, chat.id, started.turn.id, {
+        sourceId: "inventory",
+        sourceKey: "fixture",
+        credentialRef: "AGOS_MCP_CREDENTIAL_TEST",
+        label: "Inventario",
+        excerpt: "Inventario privado: 18 cajas",
+      }),
+    );
+    assert.ok(chats.finishTurn(owner.orgId, chat.id, started.turn.id, "completed", "Hay 18 cajas."));
+  }
+  const sourcedStream = await (await post(`chats/${chat.id}/messages`, { prompt: flowPrompt, requestId: "c" })).text();
+  const sourcedId = /"toolCallId":"call_flow","output":\{"proposalId":"([0-9a-f-]{36})"\}/.exec(sourcedStream)?.[1];
+  assert.ok(sourcedId, sourcedStream);
+  const sourcedPath = `flow-proposals/${sourcedId}`;
+  assert.equal(((await (await get(sourcedPath)).json()) as { sourced: boolean }).sourced, true);
+  const sourcedFlow = await post(`${sourcedPath}/confirm`, { name: "Inventario", spec });
+  assert.equal(sourcedFlow.status, 201);
+  const carried = (await sourcedFlow.json()) as { flow: { id: string; enabled: boolean }; sourced: boolean };
+  assert.deepEqual([carried.flow.enabled, carried.sourced], [false, true]);
+
+  // Enabling it makes the plain list private, and the list keeps the capacity of its template.
+  assert.equal((await post(`flows/${carried.flow.id}/enable`)).status, 200);
+  const privateView = (await (await get(`apps/${appId}`)).json()) as { private?: true; capacity: number };
+  assert.deepEqual([privateView.private, privateView.capacity], [true, 20]);
+  // The toggle route bounds the index by the same capacity.
+  assert.equal((await post(`apps/${appId}/toggle`, { index: 20, done: true })).status, 400);
+  assert.equal((await post(`apps/${appId}/toggle`, { index: 0, done: true })).status, 200, "control");
 });
 
 test("only the owner reads an older version of a flow through the Shell", async (t) => {

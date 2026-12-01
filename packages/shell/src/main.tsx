@@ -25,6 +25,7 @@ import {
   Action,
   Actions,
   Button,
+  Card,
   Conversation,
   ConversationEmptyState,
   Dialog,
@@ -44,6 +45,7 @@ import {
   useCopy,
 } from "./ui";
 import "virtual:ag-os-theme.css";
+import "./flow-proposals.css";
 import "./signed-out.css";
 
 const loginPath = "/auth/shell/login";
@@ -87,6 +89,59 @@ type ChatAgent = {
 
 type ShellMessage = UIMessage<unknown, { sources: SourceParts }>;
 
+type FlowProposalSummary = {
+  id: string;
+  state: "proposed" | "cancelled" | "confirmed";
+  flowId: string | null;
+  steps: number;
+  trigger: string;
+};
+
+const proposalTrigger: Record<string, string> = {
+  "trigger.manual": "Se inicia a mano",
+  "trigger.schedule": "Se inicia con un horario",
+  "trigger.change": "Se inicia con un cambio de datos",
+};
+
+/** What the agent proposed in this chat: a pending proposal opens on the canvas, and a confirmed one opens its flow. */
+function FlowProposals({ proposals, onOpen }: { proposals: FlowProposalSummary[]; onOpen: (path: string) => void }) {
+  const shown = proposals.filter(({ state }) => state !== "cancelled");
+  if (shown.length === 0) return null;
+  return (
+    <ul className="flow-proposals" aria-label="Flujos propuestos">
+      {shown.map((proposal) => {
+        const path =
+          proposal.state === "confirmed" && proposal.flowId
+            ? `/shell/flows/${proposal.flowId}`
+            : destinationPath({ kind: "flows", proposalId: proposal.id });
+        const steps = `${proposal.steps} ${proposal.steps === 1 ? "paso" : "pasos"}`;
+        return (
+          <li key={proposal.id}>
+            <Card
+              title={proposal.state === "confirmed" ? "Flujo confirmado" : "Propuesta de flujo"}
+              description={`${proposalTrigger[proposal.trigger] ?? "Flujo"} · ${steps}`}
+              action={
+                // A link, so a modified click opens the canvas in a new tab; a plain click stays in the Shell.
+                <a
+                  className={`ag-btn ag-btn-md ag-btn-${proposal.state === "confirmed" ? "outline" : "default"}`}
+                  href={path}
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    onOpen(path);
+                  }}
+                >
+                  {proposal.state === "confirmed" ? "Abrir flujo" : "Revisar flujo"}
+                </a>
+              }
+            />
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 const textOf = (message: ShellMessage) => message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 
 const agentsPath = destinationPath({ kind: "agents" });
@@ -94,6 +149,7 @@ const flowsPath = destinationPath({ kind: "flows" });
 // Flujos loads on its first visit, so the chat does not download the canvas.
 const FlowList = lazy(() => import("./flows").then((module) => ({ default: module.FlowList })));
 const FlowEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowEditor })));
+const FlowProposalEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowProposalEditor })));
 const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });
 
 const viewHere = (navigation: number) => viewAt(window.location.pathname, window.location.search, navigation);
@@ -133,6 +189,7 @@ type ThreadProps = {
   onChatCreated: (chat: ChatSummary) => void;
   onRefreshChats: () => void;
   onBackToChats: () => void;
+  onOpen: (path: string) => void;
 };
 
 function ChatThread({
@@ -143,6 +200,7 @@ function ChatThread({
   onChatCreated,
   onRefreshChats,
   onBackToChats,
+  onOpen,
 }: ThreadProps) {
   const conversation = useRef<HTMLElement>(null);
   const headingFocusPending = useRef(focusHeading);
@@ -153,6 +211,7 @@ function ChatThread({
   const [turnStates, setTurnStates] = useState<Record<string, TurnState>>({});
   const [lastTurns, setLastTurns] = useState<ChatTurn[]>([]);
   const [appDrafts, setAppDrafts] = useState<AppDraft[]>([]);
+  const [flowProposals, setFlowProposals] = useState<FlowProposalSummary[]>([]);
   const [externallySourced, setExternallySourced] = useState(false);
   const [agent, setAgent] = useState<ChatAgent | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
@@ -229,6 +288,7 @@ function ChatThread({
         chat: { externallySourced: boolean };
         turns: ChatTurn[];
         drafts: AppDraft[];
+        flowProposals?: FlowProposalSummary[];
         agent: ChatAgent | null;
       };
       setAgent(data.agent);
@@ -238,6 +298,7 @@ function ChatThread({
       }
       setLastTurns(data.turns);
       setAppDrafts(data.drafts);
+      setFlowProposals(data.flowProposals ?? []);
       setExternallySourced(data.chat.externallySourced);
       const converted = turnsToMessages(data.turns);
       setTurnStates(converted.states);
@@ -285,6 +346,7 @@ function ChatThread({
       setTurnStates({});
       setLastTurns([]);
       setAppDrafts([]);
+      setFlowProposals([]);
       setExternallySourced(false);
       setDraftOpen(false);
       setNotice("");
@@ -500,6 +562,7 @@ function ChatThread({
                 <Shimmer live={false} />
               </Message>
             )}
+            {!busy && <FlowProposals proposals={flowProposals} onOpen={onOpen} />}
           </Conversation>
         ) : (
           <ConversationEmptyState
@@ -703,7 +766,7 @@ function Shell() {
     leaveGuard(
       window.history,
       (message) => window.confirm(message),
-      () => window.location.pathname + window.location.search,
+      () => destinationPath(viewRef.current.destination),
     ),
   );
   const markUnsavedFlow = useCallback((unsaved: boolean) => guard.mark(unsaved), [guard]);
@@ -736,9 +799,11 @@ function Shell() {
       .catch(() => {});
   }
 
-  function go(path: string) {
-    if (window.location.pathname + window.location.search !== path && !guard.mayLeave()) return;
-    if (window.location.pathname + window.location.search !== path) guard.push(path);
+  function go(path: string, replace = false) {
+    const current = window.location.pathname + window.location.search;
+    if (current !== path && !guard.mayLeave()) return;
+    if (replace) guard.replace(path);
+    else if (current !== path) guard.push(path);
     showLocation();
   }
 
@@ -925,7 +990,15 @@ function Shell() {
               </p>
             }
           >
-            {destination.kind === "flows" ? (
+            {destination.kind === "flows" && destination.proposalId ? (
+              <FlowProposalEditor
+                key={destination.proposalId}
+                proposalId={destination.proposalId}
+                onConfirmed={(id, replace) => go(`${flowsPath}/${id}`, replace)}
+                onBack={(chatId) => go(chatId ? `/shell/chats/${chatId}` : flowsPath)}
+                onUnsavedChange={markUnsavedFlow}
+              />
+            ) : destination.kind === "flows" ? (
               <FlowList
                 key={workspaceId ?? ""}
                 workspaceId={workspaceId}
@@ -967,6 +1040,7 @@ function Shell() {
             onChatCreated={(chat) => showCreatedChat(view.thread, chat)}
             onRefreshChats={() => void refreshChats(workspaces.length > 1 ? workspaceId : null)}
             onBackToChats={() => go("/shell")}
+            onOpen={go}
           />
         )}
       </ShellFrame>

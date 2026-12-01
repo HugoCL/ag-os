@@ -93,6 +93,32 @@ export function commitName(canvas: Canvas, nodeId: string, text: string): { canv
 export const unsaved = (canvas: Canvas, saved: string) =>
   JSON.stringify(canvas.spec) !== saved || invalidDrafts(canvas).size > 0;
 
+/** The name a proposal starts with. Changing it is an edit the guard protects. */
+export const PROPOSED_NAME = "Flujo propuesto";
+
+/** A proposal has edits to lose when its name or its spec changed, or a field holds an invalid draft. */
+export const proposalEdited = (canvas: Canvas, proposed: string, name: string) =>
+  name !== PROPOSED_NAME || unsaved(canvas, proposed);
+
+/**
+ * What Confirmar sends, or why it cannot yet: an empty name, or a field that holds an invalid draft. A draft blocks
+ * Confirmar as it blocks Guardar, because the spec still has the last valid value and the draft would be lost.
+ */
+export function proposalToConfirm(
+  name: string,
+  canvas: Canvas,
+): { name: string; spec: FlowSpec } | { blocked: "name" | "drafts" } {
+  if (!name.trim()) return { blocked: "name" };
+  if (invalidDrafts(canvas).size) return { blocked: "drafts" };
+  return { name: name.trim(), spec: canvas.spec };
+}
+
+/** Confirmar and Descartar end the proposal, so they clear the unsaved mark before the Shell's guard reads it. */
+export function leaveDone(markUnsaved: (unsaved: boolean) => void, leave: () => void) {
+  markUnsaved(false);
+  leave();
+}
+
 /**
  * The canvas after a save answers. Edits made while the save was pending stay, and the flow stays unsaved, because
  * the saved spec is the one that was sent.

@@ -676,6 +676,58 @@ export const migrations = [
     ALTER TABLE flow_step ADD COLUMN decided_at INTEGER;
     CREATE INDEX flow_step_due_delay ON flow_step (wake_at) WHERE state = 'waiting' AND wake_at IS NOT NULL;
   `,
+  `
+    CREATE TABLE data_requirement_next (
+      org_id TEXT NOT NULL REFERENCES org(org_id),
+      subject_kind TEXT NOT NULL CHECK (subject_kind IN ('chat', 'app', 'resource', 'flow')),
+      subject_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      source_key TEXT NOT NULL,
+      credential_ref TEXT CHECK (credential_ref IS NULL OR credential_ref <> ''),
+      label TEXT NOT NULL,
+      recorded_at INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO data_requirement_next
+      (rowid, org_id, subject_kind, subject_id, kind, source_id, source_key, credential_ref, label, recorded_at)
+      SELECT rowid, org_id, subject_kind, subject_id, kind, source_id, source_key, credential_ref, label, recorded_at
+      FROM data_requirement ORDER BY rowid;
+    DROP TABLE data_requirement;
+    ALTER TABLE data_requirement_next RENAME TO data_requirement;
+    CREATE UNIQUE INDEX data_requirement_identity ON data_requirement
+      (org_id, subject_kind, subject_id, kind, source_id, source_key, ifnull(credential_ref, ''));
+
+    -- A chat is deleted without its proposals' rows, so a proposal names its chat without a foreign key.
+    CREATE TABLE flow_proposal (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      spec TEXT NOT NULL CHECK (json_valid(spec)),
+      state TEXT NOT NULL CHECK (state IN ('proposed', 'cancelled', 'confirmed')),
+      flow_id TEXT CHECK ((state = 'confirmed') = (flow_id IS NOT NULL)),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, flow_id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id),
+      FOREIGN KEY (org_id, owner_id) REFERENCES user(org_id, id),
+      FOREIGN KEY (org_id, flow_id) REFERENCES flow(org_id, id)
+    ) STRICT;
+    CREATE INDEX flow_proposal_by_chat ON flow_proposal (org_id, owner_id, chat_id, created_at);
+
+    CREATE TABLE flow_requirement_link (
+      org_id TEXT NOT NULL,
+      flow_id TEXT NOT NULL,
+      downstream_app_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, flow_id, downstream_app_id),
+      FOREIGN KEY (org_id, flow_id, version) REFERENCES flow_version(org_id, flow_id, version),
+      FOREIGN KEY (org_id, downstream_app_id) REFERENCES app(org_id, id)
+    ) STRICT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

@@ -14,6 +14,7 @@ import {
 } from "./destination.ts";
 
 const chats = [{ id: "c1", title: "Lista para la mudanza" }];
+const proposalId = "0b5e6f0e-3f1c-4c55-9f0a-1d2e3f4a5b6c";
 const apps = [{ id: "a1", title: "Inventario de bodega" }];
 
 test("each Shell path parses to one destination", () => {
@@ -42,12 +43,22 @@ test("a destination's path parses back to it", () => {
     { kind: "apps" },
     { kind: "app", appId: "a1" },
     { kind: "flows" },
+    { kind: "flows", proposalId },
     { kind: "flow", flowId: "f1" },
   ];
   for (const destination of all) {
     const [pathname = "", search = ""] = destinationPath(destination).split(/(?=\?)/);
     assert.deepEqual(parseDestination(pathname, search), destination);
   }
+});
+
+test("a proposal's address keeps its id, and a malformed id is the flow list", () => {
+  assert.equal(destinationPath({ kind: "flows", proposalId }), `/shell/flows?proposal=${proposalId}`);
+  assert.deepEqual(parseDestination("/shell/flows", `?proposal=${proposalId}`), { kind: "flows", proposalId });
+  assert.deepEqual(parseDestination("/shell/flows", "?proposal=p1"), { kind: "flows" });
+  // Control: a flow's own address is unchanged.
+  assert.equal(destinationPath({ kind: "flow", flowId: "f1" }), "/shell/flows/f1");
+  assert.deepEqual(parseDestination("/shell/flows/f1", ""), { kind: "flow", flowId: "f1" });
 });
 
 test("the bar names the destination", () => {
@@ -143,8 +154,8 @@ function fakeHistory(url: string) {
       entries.push({ state, url: next });
       at += 1;
     },
-    replaceState(state: unknown, _unused: string) {
-      entries[at] = { state, url: entries[at]?.url ?? "" };
+    replaceState(state: unknown, _unused: string, next?: string) {
+      entries[at] = { state, url: next ?? entries[at]?.url ?? "" };
     },
     go(delta: number) {
       at += delta;
@@ -243,14 +254,63 @@ test("Back or Forward then Cancelar on an unsaved flow returns to it and keeps t
 
 test("a history entry the Shell did not number asks too, and staying puts the shown address back", () => {
   const history = fakeHistory("/shell");
-  const guard = leaveGuard(history, () => false, history.url);
+  let shown = "/shell";
+  const guard = leaveGuard(
+    history,
+    () => false,
+    () => shown,
+  );
   guard.push("/shell/flows/f1");
+  shown = "/shell/flows/f1";
   guard.mark(true);
   // Other code wrote the first entry without the Shell's number.
   history.entries[0] = { state: null, url: "/shell" };
   history.go(-1);
   assert.equal(guard.popped(history.pops.shift()), false);
   assert.equal(history.url(), "/shell/flows/f1");
+});
+
+test("a replaced entry keeps its index, and staying after Back shows the address that replaced it", () => {
+  const history = fakeHistory("/shell");
+  let shown = "/shell";
+  const guard = leaveGuard(
+    history,
+    () => false,
+    () => shown,
+  );
+  shown = `/shell/flows?proposal=${proposalId}`;
+  guard.push(shown);
+  shown = "/shell/flows/f1";
+  guard.replace(shown);
+  assert.deepEqual(history.state, { index: 1 });
+  assert.equal(history.url(), "/shell/flows/f1");
+  assert.equal(history.entries.length, 2);
+  guard.mark(true);
+  // Other code wrote the first entry without the Shell's number, so staying puts the shown address back.
+  history.entries[0] = { state: null, url: "/shell" };
+  history.go(-1);
+  assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), "/shell/flows/f1", "the flow, not the proposal it replaced");
+});
+
+test("staying on an unsaved proposal puts the proposal back, not the flow list", () => {
+  const history = fakeHistory("/shell/chats/c1");
+  let shown: Destination = { kind: "chat", chatId: "c1" };
+  const guard = leaveGuard(
+    history,
+    () => false,
+    () => destinationPath(shown),
+  );
+  shown = { kind: "flows", proposalId };
+  guard.push(destinationPath(shown));
+  guard.mark(true);
+  // Other code wrote the chat's entry without the Shell's number, so staying pushes the shown destination's address.
+  history.entries[0] = { state: null, url: "/shell/chats/c1" };
+  history.go(-1);
+  assert.equal(guard.popped(history.pops.shift()), false);
+  assert.equal(history.url(), `/shell/flows?proposal=${proposalId}`);
+  const [pathname = "", search = ""] = history.url().split(/(?=\?)/);
+  assert.deepEqual(parseDestination(pathname, search), shown, "the panel still has the proposal to show");
 });
 
 test("signing out of an unsaved flow asks before the request, and the reload after it does not ask again", async () => {

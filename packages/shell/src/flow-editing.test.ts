@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
+import { LEAVE_UNSAVED_FLOW, mayLeave } from "./destination.ts";
 import {
   afterRun,
   afterSave,
@@ -9,10 +10,14 @@ import {
   delayDraft,
   delayField,
   exclusive,
+  leaveDone,
   nameField,
   nameInput,
   nextPoll,
+  PROPOSED_NAME,
   parseRunInput,
+  proposalEdited,
+  proposalToConfirm,
   runTarget,
   stepOutput,
   switchWatch,
@@ -238,6 +243,70 @@ test("a case's draft follows its case when a cut edge or a removed step drops an
   // Cutting the edge of the case that has the draft drops the draft with the case.
   const cut = disconnect(canvas, "bifurcacion", "aprobacion");
   assert.equal(invalidDrafts(cut).size, 0);
+});
+
+test("Confirmar refuses a proposal whose field holds an invalid draft, as Guardar does", () => {
+  const canvas = setDraft(invoking(), "app", "arguments.0", broken);
+  assert.deepEqual(proposalToConfirm("Correo", canvas), { blocked: "drafts" }, "the draft would be lost");
+  assert.deepEqual(proposalToConfirm("  ", invoking()), { blocked: "name" });
+  // Control: the same proposal without the draft sends its trimmed name and its spec.
+  assert.deepEqual(proposalToConfirm(" Correo ", invoking()), { name: "Correo", spec: invoking().spec });
+  assert.deepEqual(proposalToConfirm("Correo", setDraft(canvas, "app", "arguments.0", undefined)), {
+    name: "Correo",
+    spec: invoking().spec,
+  });
+});
+
+test("the guard asks before leaving a proposal whose name or spec changed, and Confirmar and Descartar never ask", () => {
+  const proposed = JSON.stringify(invoking().spec);
+  const asked: string[] = [];
+  const stay = (message: string) => {
+    asked.push(message);
+    return false;
+  };
+  assert.equal(proposalEdited(invoking(), proposed, PROPOSED_NAME), false);
+  assert.equal(mayLeave(proposalEdited(invoking(), proposed, PROPOSED_NAME), stay), true, "control: nothing to lose");
+  assert.deepEqual(asked, []);
+  for (const [label, canvas, name] of [
+    ["a new name", invoking(), "Correo"],
+    ["a new step", addNode(invoking(), "approval", "app").canvas, PROPOSED_NAME],
+    ["an invalid draft", setDraft(invoking(), "app", "arguments.0", broken), PROPOSED_NAME],
+  ] as const) {
+    assert.equal(proposalEdited(canvas, proposed, name), true, label);
+    assert.equal(mayLeave(proposalEdited(canvas, proposed, name), stay), false, label);
+  }
+  assert.deepEqual(asked, [LEAVE_UNSAVED_FLOW, LEAVE_UNSAVED_FLOW, LEAVE_UNSAVED_FLOW]);
+  // Confirmar and Descartar end the proposal: the mark clears before the Shell navigates, so the guard lets it go.
+  let unsavedNow = true;
+  let left = false;
+  leaveDone(
+    (value) => {
+      unsavedNow = value;
+    },
+    () => {
+      left = mayLeave(unsavedNow, stay);
+    },
+  );
+  assert.equal(left, true);
+  assert.equal(asked.length, 3, "the explicit exit asked nothing");
+});
+
+test("Confirmar and Descartar share one in-flight guard, so a second click does nothing until the first answers", async () => {
+  const pending = { current: false };
+  const sent: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const request = (what: string) => async () => {
+    sent.push(what);
+    await gate.promise;
+  };
+  const confirm = exclusive(pending, request("confirm"));
+  await exclusive(pending, request("confirm with another spec"));
+  await exclusive(pending, request("cancel"));
+  assert.deepEqual(sent, ["confirm"]);
+  gate.resolve();
+  await confirm;
+  await exclusive(pending, request("cancel"));
+  assert.deepEqual(sent, ["confirm", "cancel"], "control: the next action runs once the first answered");
 });
 
 test("a run shows a manual trigger's output as the run's input, and every other step's as its output", () => {

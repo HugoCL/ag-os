@@ -47,6 +47,11 @@ const markdownReply = [
   ["const tareas = await env.LISTA.list();", "```", "", "Usa `env.LISTA` para leer la lista."].join("\n"),
 ];
 
+/** The request that the fixture answers with a `proposeFlow` call when the tool is offered. */
+export const flowPrompt = "Crea un flujo que añada una tarea a mi lista";
+/** The same, but the step adds the `titulo` of the run input, so the flow needs input to run. */
+export const inputFlowPrompt = "Crea un flujo que añada a mi lista el título que le dé";
+
 export async function startModelFixture({ first = 40, second = 40, delayed = 10_000 } = {}) {
   const calls: {
     model: string;
@@ -75,7 +80,33 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             items: ["Reserva el transporte", "Consigue cajas"],
           }
         : undefined;
-    const payload = spec ?? surface;
+    // A flow proposal names the first App that the prompt lists, so it belongs to the chat's workspace.
+    const flowAppId = /"id":"([^"]+)"/.exec(body.messages[0]?.content ?? "")?.[1];
+    const flow =
+      (prompt === flowPrompt || prompt === inputFlowPrompt) &&
+      flowAppId &&
+      body.tools?.some((tool: { function: { name: string } }) => tool.function.name === "proposeFlow")
+        ? {
+            version: 1,
+            nodes: [
+              { id: "inicio", kind: "trigger.manual" },
+              {
+                id: "agregar",
+                kind: "app.invoke",
+                appId: flowAppId,
+                method: "add",
+                arguments: [
+                  prompt === inputFlowPrompt
+                    ? { source: "input", pointer: "/titulo" }
+                    : { constant: "Revisar el correo" },
+                ],
+              },
+            ],
+            edges: [{ from: "inicio", to: "agregar" }],
+          }
+        : undefined;
+    const toolName = spec ? "proposeApp" : flow ? "proposeFlow" : "displayUi";
+    const payload = spec ?? flow ?? surface;
     const sourceCall = body.tools?.some(
       (entry: { function: { name: string } }) => entry.function.name === "readApprovedSources",
     );
@@ -113,9 +144,9 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
           tool_calls: [
             {
               index: 0,
-              id: spec ? "call_app" : "call_surface",
+              id: spec ? "call_app" : flow ? "call_flow" : "call_surface",
               type: "function",
-              function: { name: spec ? "proposeApp" : "displayUi", arguments: "" },
+              function: { name: toolName, arguments: "" },
             },
           ],
         });

@@ -14,6 +14,8 @@ test("model tools are opt-in and only recognized tools can be enabled", () => {
   const both = modelConfig({ ...env, AGOS_MODEL_TOOLS: "display-ui, app-draft" });
   assert.equal(both?.displayUi, true);
   assert.equal(both?.appDraft, true);
+  assert.equal(both?.flowDraft, false);
+  assert.equal(modelConfig({ ...env, AGOS_MODEL_TOOLS: "flow-draft" })?.flowDraft, true);
   assert.throws(() => modelConfig({ ...env, AGOS_MODEL_TOOLS: "app-draft,other" }), /AGOS_MODEL_TOOLS/);
 });
 
@@ -117,6 +119,7 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
     apiKey: undefined,
     displayUi: true,
     appDraft: true,
+    flowDraft: true,
   };
   const complete = t.mock.fn<(result: { outcome: string; text: string }) => void>();
   const { response } = createReply(config)(
@@ -151,6 +154,7 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
   assert.doesNotMatch(stream, /Texto privado/);
 });
 
+type Tools = { displayUi: boolean; appDraft: boolean; flowDraft?: boolean };
 type ModelRequest = { tools?: { function: { name: string } }[]; messages: { role: string; content: unknown }[] };
 
 async function fakeModel(t: TestContext) {
@@ -179,10 +183,11 @@ async function fakeModel(t: TestContext) {
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const config = (tools: { displayUi: boolean; appDraft: boolean }) => ({
+  const config = (tools: Tools) => ({
     endpoint: `http://127.0.0.1:${address.port}/v1`,
     model: "test-model",
     apiKey: undefined,
+    flowDraft: false,
     ...tools,
   });
   return { calls, config };
@@ -253,5 +258,126 @@ test("profile instructions follow the fixed prompt as bounded task guidance in e
       "Responde en español.",
       "no guidance leaves the prompt unchanged",
     );
+  }
+});
+
+const flowApps = [{ id: "app-1", name: "Lista", methods: [{ name: "add", params: ["texto"] }] }];
+const proposedFlow = {
+  version: 1,
+  nodes: [
+    { id: "inicio", kind: "trigger.manual" },
+    { id: "agregar", kind: "app.invoke", appId: "app-1", method: "add", arguments: [{ constant: "Correo" }] },
+  ],
+  edges: [{ from: "inicio", to: "agregar" }],
+};
+
+test("proposeFlow is offered only when configured, never in a sourced turn or a profile chat, with the Apps as data", async (t) => {
+  const model = await fakeModel(t);
+  const flows = { apps: flowApps, propose: () => assert.fail("no call") };
+  const run = async (flowDraft: boolean, profile?: Profile, sourced = false) => {
+    const { response } = createReply(model.config({ displayUi: false, appDraft: false, flowDraft }))(
+      [{ role: "user", content: "Hola" }],
+      AbortSignal.timeout(5000),
+      undefined,
+      sourced ? sourceReads : undefined,
+      undefined,
+      profile,
+      flows,
+    );
+    await response.text();
+    return model.calls.splice(0);
+  };
+  const [offered] = await run(true);
+  assert.deepEqual(toolNames(offered), ["proposeFlow"]);
+  assert.match(systemPrompt(offered), /llama a proposeFlow/);
+  assert.ok(systemPrompt(offered).includes(JSON.stringify(flowApps)), "the Apps go to the prompt as JSON data");
+  assert.deepEqual(toolNames((await run(false))[0]), [], "control: not configured");
+  assert.deepEqual(toolNames((await run(true, { instructions: "", tools: ["displayUi", "proposeApp"] }))[0]), []);
+  const sourced = await run(true, undefined, true);
+  assert.deepEqual(toolNames(sourced[0]), ["readApprovedSources"]);
+  assert.deepEqual(toolNames(sourced[1]), [], "no proposeFlow after reading untrusted text");
+});
+
+test("the Apps in the prompt are bounded in count and length", async (t) => {
+  const model = await fakeModel(t);
+  const many = Array.from({ length: 30 }, (_, index) => ({ id: `app-${index}`, name: "n".repeat(200) }));
+  const { response } = createReply(model.config({ displayUi: false, appDraft: false, flowDraft: true }))(
+    [{ role: "user", content: "Hola" }],
+    AbortSignal.timeout(5000),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { apps: many, propose: () => assert.fail("no call") },
+  );
+  await response.text();
+  const prompt = systemPrompt(model.calls[0]);
+  assert.ok(prompt.includes('"id":"app-19"') && !prompt.includes('"id":"app-20"'));
+  assert.ok(prompt.includes(`"${"n".repeat(80)}"`) && !prompt.includes("n".repeat(81)));
+});
+
+async function proposingModel(t: TestContext, args: string) {
+  const server = createServer(async (request, response) => {
+    for await (const _ of request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const call = { index: 0, id: "call_flow", type: "function", function: { name: "proposeFlow", arguments: args } };
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const proposed: unknown[] = [];
+  const { response } = createReply({
+    endpoint: `http://127.0.0.1:${address.port}/v1`,
+    model: "test-model",
+    apiKey: undefined,
+    displayUi: false,
+    appDraft: false,
+    flowDraft: true,
+  })([{ role: "user", content: "Hola" }], AbortSignal.timeout(5000), undefined, undefined, undefined, undefined, {
+    apps: flowApps,
+    propose: (spec) => {
+      proposed.push(spec);
+      return { proposalId: "p-1" };
+    },
+  });
+  return { stream: await response.text(), proposed };
+}
+
+test("a proposeFlow call stores only a bounded FlowSpec through the kernel port", async (t) => {
+  const valid = await proposingModel(t, JSON.stringify(proposedFlow));
+  assert.deepEqual(valid.proposed, [proposedFlow]);
+  assert.match(valid.stream, /"toolCallId":"call_flow","output":\{"proposalId":"p-1"\}/);
+  for (const hostile of [
+    { ...proposedFlow, code: "export default {}" },
+    { ...proposedFlow, version: 2 },
+    { ...proposedFlow, nodes: [...proposedFlow.nodes, { id: "x", kind: "script", source: "1" }] },
+    { ...proposedFlow, nodes: Array.from({ length: 51 }, (_, index) => ({ id: `n${index}`, kind: "approval" })) },
+    {
+      ...proposedFlow,
+      nodes: [proposedFlow.nodes[0], { ...proposedFlow.nodes[1], arguments: [{ constant: { nested: true } }] }],
+    },
+    {
+      ...proposedFlow,
+      nodes: [
+        proposedFlow.nodes[0],
+        { ...proposedFlow.nodes[1], arguments: Array.from({ length: 8 }, () => ({ constant: "x".repeat(500) })) },
+        ...Array.from({ length: 8 }, (_, index) => ({
+          ...proposedFlow.nodes[1],
+          id: `n${index}`,
+          arguments: Array.from({ length: 8 }, () => ({ constant: "x".repeat(500) })),
+        })),
+      ],
+    },
+  ]) {
+    const refused = await proposingModel(t, JSON.stringify(hostile));
+    assert.deepEqual(refused.proposed, [], JSON.stringify(hostile).slice(0, 80));
+    assert.match(refused.stream, /"type":"tool-input-error"|"type":"tool-output-error"/);
   }
 });

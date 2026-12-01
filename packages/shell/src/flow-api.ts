@@ -1,7 +1,7 @@
 import type { FlowInfo, FlowRunSummary, FlowRunView } from "../../protocol/src/store-api.ts";
 import type { FlowSpec } from "./flow-model.ts";
 
-export type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec };
+export type Detail = { flow: FlowInfo; version: number; latest: number; spec: FlowSpec; sourced?: boolean };
 export type RunRow = FlowRunSummary & { trigger?: string };
 export type RunDetail = { run: FlowRunView; spec: FlowSpec };
 export type Result<T> = { ok: true; data: T } | { ok: false; status: number; error: string | undefined };

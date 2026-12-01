@@ -21,6 +21,10 @@ const sourcedSpec: AppSpec = { version: 1, kind: "checklist", title: "Lista de l
 
 export type BlueprintSpec = Pick<AppSpec, "version" | "kind" | "title">;
 
+/** How many items a list holds: its template refuses the next add. A list seeded from a source holds more. */
+export const LIST_CAPACITY = 20;
+export const SEEDED_LIST_CAPACITY = 100;
+
 export function compileChecklist(input: AppSpec | BlueprintSpec, sourced = false) {
   const spec = sourced ? sourcedSpec : "items" in input ? appSpecSchema.parse(input) : { ...input, items: [] };
   const json = JSON.stringify({
@@ -28,7 +32,7 @@ export function compileChecklist(input: AppSpec | BlueprintSpec, sourced = false
     kind: spec.kind,
     title: spec.title,
     items: spec.items,
-    ...(sourced ? { maxItems: 100 } : {}),
+    ...(sourced ? { maxItems: SEEDED_LIST_CAPACITY } : {}),
   });
   const source = template.replace('"__AGOS_CHECKLIST_SPEC__"', () => JSON.stringify(json));
   return { entry, files: [{ path: entry, bytes: Buffer.from(source) }] };
@@ -168,17 +172,27 @@ export class AppDrafts {
       }));
   }
 
+  /**
+   * One list of the owner. `private` follows its effective requirements, which a grant or a flow can grow. `capacity`
+   * follows its template, which only a seed from a source sets, so a list that turns private keeps its capacity.
+   */
   app(user: Identity, id: string) {
     const row = this.#db
       .prepare(
-        `SELECT a.id FROM app a
+        `SELECT a.id, EXISTS (
+           SELECT 1 FROM app_draft s WHERE s.org_id = a.org_id AND s.app_id = a.id AND s.source_seed IS NOT NULL
+         ) AS seeded FROM app a
          JOIN shell_app_spec d ON d.org_id = a.org_id AND d.app_id = a.id
          JOIN workspace w ON w.org_id = a.org_id AND w.id = a.workspace_id
          WHERE a.org_id = ? AND w.owner_id = ? AND a.id = ?`,
       )
       .get(user.orgId, user.id, id);
     return row
-      ? { id: row.id as AppId, private: effectiveRequirements(this.#db, user.orgId, row.id as string).length > 0 }
+      ? {
+          id: row.id as AppId,
+          private: effectiveRequirements(this.#db, user.orgId, row.id as string).length > 0,
+          capacity: row.seeded === 1 ? SEEDED_LIST_CAPACITY : LIST_CAPACITY,
+        }
       : undefined;
   }
 

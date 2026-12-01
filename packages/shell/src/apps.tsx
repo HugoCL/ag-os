@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
+import { type Checklist, canAdd } from "./app-view.ts";
 import { liveViews, lostAccess, serialLoads } from "./live.ts";
 import { Alert, AppCard, Artifact, Badge, Button, Card, Field, Icon, Input, Select, Skeleton, UiSurface } from "./ui";
 import "./apps.css";
@@ -14,7 +15,6 @@ export type AppDraft = {
   sourced?: true;
 };
 
-type Checklist = { title: string; items: { text: string; done: boolean }[]; private?: true };
 type AppAccess = {
   origin: string;
   alternate: boolean;
@@ -242,7 +242,6 @@ export function RunningApp({
     if (next) title.current = next.title;
     setShownView(next);
   }, []);
-  const limit = view?.private ? 100 : 20;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reintentar bumps `attempt` to load the app again.
   useEffect(() => {
@@ -429,7 +428,7 @@ export function RunningApp({
             onToggle={(index, done) => void mutate("toggle", { index, done })}
             disabled={pending}
           />
-          {view.items.length < limit ? (
+          {canAdd(view) ? (
             <form
               className="app-add"
               onSubmit={(event) => {
@@ -449,7 +448,7 @@ export function RunningApp({
               </Button>
             </form>
           ) : (
-            <p className="ag-muted">La lista llegó al límite de {limit} tareas.</p>
+            <p className="ag-muted">La lista llegó al límite de {view.capacity} tareas.</p>
           )}
         </>
       )}
