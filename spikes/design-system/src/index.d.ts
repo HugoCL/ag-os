@@ -51,6 +51,7 @@ export interface SelectProps {
   options: Array<string | SelectOption>;
   value?: string;
   defaultValue?: string;
+  /** Fires only when the value changes; confirming the option already chosen does not fire it. */
   onValueChange?: (value: string) => void;
   /** Shown while nothing is chosen. Defaults to "Selecciona…". */
   placeholder?: string;

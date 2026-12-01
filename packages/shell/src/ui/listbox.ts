@@ -4,7 +4,7 @@ export type ListboxOption = { label: string; disabled?: boolean };
 export type ListboxState = { open: boolean; active: number; typed: string; typedAt: number };
 export type ListboxResult = {
   state: ListboxState;
-  /** Index of the option to commit as the value. */
+  /** Index of the option to commit as the value. Unset when the key confirms the value already chosen. */
   choose?: number;
   /** The trigger should cancel the key's default action. */
   handled: boolean;
@@ -46,9 +46,8 @@ export function listboxKey(
       (option, index) => enabled(options, index) && option.label.toLowerCase().startsWith(typed),
     );
     if (match < 0) return { state: next, handled: false };
-    return state.open
-      ? { state: { ...next, active: match }, handled: true }
-      : { state: next, choose: match, handled: true };
+    if (state.open) return { state: { ...next, active: match }, handled: true };
+    return match === selected ? { state: next, handled: true } : { state: next, choose: match, handled: true };
   }
   if (!state.open) {
     if (key === "ArrowDown" || key === "ArrowUp" || key === "Enter" || key === " ") {
@@ -64,7 +63,7 @@ export function listboxKey(
       return { state: closed, handled: true };
     case "Enter":
     case " ":
-      return enabled(options, state.active)
+      return enabled(options, state.active) && state.active !== selected
         ? { state: closed, choose: state.active, handled: true }
         : { state: closed, handled: true };
     case "ArrowDown":

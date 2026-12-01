@@ -102,6 +102,7 @@ export const components = [
 
 - The list is a \`popover\` with \`radius-lg\` and \`shadow-overlay\`. The row under the pointer or the keyboard is \`accent\`; the chosen one is semibold with a check. It opens upward when there is no room below.
 - Full keyboard: arrows, Home and End move; Enter or Space choose; Escape closes; typing jumps to a match. Focus stays on the trigger, which is a \`combobox\` pointing at a \`listbox\`.
+- \`onValueChange\` fires only when the value changes. Confirming the option already chosen closes the list and fires nothing, so a caller can key work to the value, such as a request ID that a retry must reuse.
 - \`variant="field"\` (default) looks like an \`Input\` and belongs in a \`Field\`. \`variant="ghost"\` is a word and a chevron for a toolbar, as in the composer's model picker; give it an \`aria-label\`.
 - A \`description\` under an option is for telling similar choices apart, not for help text.
 - Two or three exclusive options read better as a segmented control (\`ThemeSettings\` shows the pattern). More than about twelve wants a search field, which this is not.`,
