@@ -27,7 +27,7 @@ import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
-import { startModelFixture } from "./test-model.ts";
+import { flowPrompt, startModelFixture } from "./test-model.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
 const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
@@ -1045,6 +1045,78 @@ test("only the owner reaches the flow routes, and the owner builds, runs, approv
   const dropped = await post(`${secondPath}/drop`);
   assert.equal(dropped.status, 200);
   assert.equal(((await dropped.json()) as { run: { state: string } }).run.state, "failed");
+});
+
+test("the agent proposes a flow in a chat, only the owner reaches it, and the confirmed flow is disabled until enabled", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint, undefined, undefined, {
+    AGOS_MODEL_TOOLS: "display-ui,app-draft,flow-draft",
+  });
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const get = (path: string, user = cookie) => call("GET", path, undefined, user);
+  const post = (path: string, body: unknown = {}, user = cookie) => call("POST", path, body, user);
+  const { chat } = (await (await post("chats")).json()) as { chat: { id: string; workspaceId: string } };
+  await (
+    await post(`chats/${chat.id}/messages`, { prompt: "Crea una app de lista para la mudanza", requestId: "a" })
+  ).text();
+  const { drafts } = (await (await get(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  const { appId } = (await (await post(`drafts/${drafts[0]?.id}/confirm`)).json()) as { appId: string };
+
+  const stream = await (await post(`chats/${chat.id}/messages`, { prompt: flowPrompt, requestId: "b" })).text();
+  assert.match(stream, /"toolCallId":"call_flow","output":\{"proposalId":"[0-9a-f-]{36}"\}/);
+  assert.ok(
+    model.calls.at(-1)?.messages[0]?.content.includes(`"id":"${appId}"`),
+    "the model saw the workspace's App as data",
+  );
+  const detail = (await (await get(`chats/${chat.id}`)).json()) as {
+    flowProposals: { id: string; state: string; flowId: string | null; steps: number; trigger: string }[];
+  };
+  const [proposal] = detail.flowProposals;
+  assert.ok(proposal);
+  assert.deepEqual(detail.flowProposals, [
+    { id: proposal.id, state: "proposed", flowId: null, steps: 1, trigger: "trigger.manual" },
+  ]);
+  const listed = (await (await get(`flows?workspaceId=${chat.workspaceId}`)).json()) as { flows: unknown[] };
+  assert.deepEqual(listed.flows, [], "proposing created no flow");
+
+  const path = `flow-proposals/${proposal.id}`;
+  const missing = "flow-proposals/00000000-0000-4000-8000-000000000000";
+  const { spec } = (await (await get(path)).json()) as { spec: unknown };
+  const unavailable = { error: "Esa propuesta no está disponible." };
+  for (const refusal of [
+    get(path, foreign),
+    get(missing),
+    post(`${path}/confirm`, { name: "Correo", spec }, foreign),
+    post(`${missing}/confirm`, { name: "Correo", spec }),
+    post(`${path}/cancel`, {}, foreign),
+    post(`${missing}/cancel`),
+  ]) {
+    const response = await refusal;
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), unavailable);
+  }
+  assert.equal((await post(`${path}/confirm`, { name: "Correo" })).status, 400);
+  const confirmed = await post(`${path}/confirm`, { name: "Correo", spec });
+  assert.equal(confirmed.status, 201);
+  const { flow } = (await confirmed.json()) as { flow: { id: string; enabled: boolean; name: string } };
+  assert.deepEqual([flow.name, flow.enabled], ["Correo", false]);
+  assert.equal((await post(`${path}/cancel`)).status, 409);
+  assert.equal((await post(`flows/${flow.id}/run`)).status, 409, "a confirmed flow is disabled");
+  assert.equal((await post(`flows/${flow.id}/enable`)).status, 200);
+  const ran = (await (await post(`flows/${flow.id}/run`)).json()) as { run: { state: string } };
+  assert.equal(ran.run.state, "done");
+  const view = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
+  assert.equal(view.items.at(-1)?.text, "Revisar el correo");
 });
 
 test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {

@@ -14,6 +14,7 @@ import {
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
 import { isTrigger } from "./flow-spec.ts";
+import { PROPOSAL_UNAVAILABLE } from "./flows.ts";
 import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
@@ -199,6 +200,15 @@ export function createShell(
     response.writeHead(200, { "Content-Type": `${contentType}${charset}` }).end(file);
   }
 
+  /** The Apps of one workspace that a flow can call, with the methods the Shell knows for its own checklist Apps. */
+  function flowApps(user: Identity, workspaceId: string) {
+    const shellApps = new Set(appDrafts.apps(user).map(({ id }) => id as string));
+    return store
+      .listApps(user)
+      .filter((app) => app.workspaceId === workspaceId)
+      .map(({ id, name }) => ({ id, name, ...(shellApps.has(id) ? { methods: checklistMethods } : {}) }));
+  }
+
   /** A flow route answers a refusal of the kernel with its Spanish message. Every call names the person, so the kernel checks the owner. */
   async function flowRoute(
     request: IncomingMessage,
@@ -223,16 +233,31 @@ export function createShell(
     };
     const runView = (run: FlowRunView) => ({ run, spec: flows.read(user, run.flowId, run.version).spec });
     try {
+      const proposalMatch = path.match(/^\/shell\/api\/flow-proposals\/([0-9a-f-]{36})(?:\/(confirm|cancel))?$/u);
+      if (proposalMatch?.[1]) {
+        const [, proposalId, action] = proposalMatch;
+        if (!action) {
+          if (request.method !== "GET") return response.writeHead(405).end();
+          return sendJson(response, 200, flows.proposal(user, proposalId));
+        }
+        if (request.method !== "POST") return response.writeHead(405).end();
+        const body = await write(maxFlowBytes);
+        if (!body) return;
+        if (action === "cancel") {
+          if (Object.keys(body).length !== 0) return response.writeHead(400).end();
+          return sendJson(response, 200, flows.cancelProposal(user, proposalId));
+        }
+        if (Object.keys(body).length !== 2 || !("name" in body) || !("spec" in body)) {
+          return response.writeHead(400).end();
+        }
+        const flow = flows.confirmProposal(user, proposalId, body.name, body.spec);
+        return sendJson(response, 201, flows.read(user, flow.id));
+      }
       if (path === "/shell/api/flows") {
         const workspaceId = url.searchParams.get("workspaceId") ?? chats.listWorkspaces(user)[0]?.id;
         if (request.method === "GET") {
           if (!workspaceId) return sendJson(response, 200, { flows: [], apps: [] });
-          const shellApps = new Set(appDrafts.apps(user).map(({ id }) => id as string));
-          const apps = store
-            .listApps(user)
-            .filter((app) => app.workspaceId === workspaceId)
-            .map(({ id, name }) => ({ id, name, ...(shellApps.has(id) ? { methods: checklistMethods } : {}) }));
-          return sendJson(response, 200, { flows: flows.list(user, workspaceId), apps });
+          return sendJson(response, 200, { flows: flows.list(user, workspaceId), apps: flowApps(user, workspaceId) });
         }
         if (request.method === "POST") {
           const body = await write(maxFlowBytes);
@@ -307,7 +332,9 @@ export function createShell(
       return response.writeHead(404).end();
     } catch (error) {
       if (!(error instanceof StoreInputError)) throw error;
-      if (error.message === FLOW_UNAVAILABLE) return sendJson(response, 404, { error: FLOW_UNAVAILABLE });
+      if (error.message === FLOW_UNAVAILABLE || error.message === PROPOSAL_UNAVAILABLE) {
+        return sendJson(response, 404, { error: error.message });
+      }
       return sendJson(response, 409, { error: error.message });
     }
   }
@@ -627,7 +654,8 @@ export function createShell(
       if (
         path === "/shell/api/flows" ||
         path.startsWith("/shell/api/flows/") ||
-        path.startsWith("/shell/api/flow-runs/")
+        path.startsWith("/shell/api/flow-runs/") ||
+        path.startsWith("/shell/api/flow-proposals/")
       ) {
         return flowRoute(request, response, path, url, user, () => oidc.sessionActive(session));
       }
@@ -714,7 +742,10 @@ export function createShell(
                     !store.isAgentProfileOff(user.orgId, profile.id),
                   )
                 : null;
-          if (!detail.chat.externallySourced) return sendJson(response, 200, { ...detail, drafts, agent });
+          const flowProposals = store.flows.proposals(user, chatId);
+          if (!detail.chat.externallySourced) {
+            return sendJson(response, 200, { ...detail, drafts, flowProposals, agent });
+          }
           const authorized = sources.authorizeReferences(user, detail.chat.workspaceId);
           const references = Map.groupBy(
             chats.sourceReferences(user, chatId).filter(authorized),
@@ -723,6 +754,7 @@ export function createShell(
           return sendJson(response, 200, {
             chat: detail.chat,
             drafts,
+            flowProposals,
             agent,
             turns: detail.turns.map((turn) => ({
               ...turn,
@@ -861,6 +893,16 @@ export function createShell(
                 return draft;
               },
           started.profile,
+          {
+            apps: flowApps(user, started.chat.workspaceId),
+            propose: (spec) => {
+              if (!oidc.sessionActive(session)) {
+                abort();
+                throw new Error("La sesión ya no es válida.");
+              }
+              return { proposalId: store.flows.propose(user, chatId, spec).id };
+            },
+          },
         );
         partialText = stream.partialText;
         for (const [name, value] of stream.response.headers) {
