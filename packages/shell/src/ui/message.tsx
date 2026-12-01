@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import { getToolName, isToolUIPart, type UIMessage } from "ai";
 import { Fragment, type HTMLAttributes, type ReactNode } from "react";
 import { Badge, type Tone } from "./badge";
 import { Button, type ButtonProps } from "./button";
@@ -6,6 +6,7 @@ import { Avatar } from "./card";
 import { Icon, type IconName } from "./icon";
 import { Response } from "./response";
 import { cx } from "./state.ts";
+import { Reasoning, Tool } from "./trace";
 
 /** The kernel's state of a Turn, not the AI SDK's `status`. */
 export type TurnState = "streaming" | "completed" | "cancelled" | "failed" | "interrupted";
@@ -77,14 +78,16 @@ type Part<M extends UIMessage> = M["parts"][number];
 
 export type MessagePartsProps<M extends UIMessage> = {
   message: M;
+  /** Replaces a tool part's default `Tool` line. Return null to keep it. */
   renderTool?: (part: Part<M>) => ReactNode;
   renderData?: (part: Part<M>) => ReactNode;
 };
 
 /**
- * A `UIMessage` part by part: its text first, then its tool and data parts, each group in arrival order. The stream
- * sends sources before the text and a reloaded chat lists them after it, so arrival order would move them. Only the
- * assistant's text goes through `Response`; anyone else's stays plain.
+ * A `UIMessage` part by part: its text first, then the trace (reasoning, tool and data parts), in arrival order. The
+ * stream sends sources before the text and a reloaded chat lists them after it, so arrival order would move them. Only
+ * the assistant's text goes through `Response`; anyone else's stays plain. A `displayUi` part draws nothing unless
+ * `renderTool` draws it.
  */
 export function MessageParts<M extends UIMessage>({ message, renderTool, renderData }: MessagePartsProps<M>) {
   const parts = message.parts.map((part, index) => ({ part, index }));
@@ -103,8 +106,19 @@ export function MessageParts<M extends UIMessage>({ message, renderTool, renderD
         </MessageContent>
       );
     }
-    if (part.type === "dynamic-tool" || part.type.startsWith("tool-")) {
-      return <Fragment key={key}>{renderTool?.(part)}</Fragment>;
+    if (part.type === "reasoning") {
+      const streaming = part.state === "streaming";
+      if (!part.text && !streaming) return null;
+      return (
+        <Reasoning key={key} isStreaming={streaming}>
+          {part.text}
+        </Reasoning>
+      );
+    }
+    if (isToolUIPart(part)) {
+      const custom = renderTool?.(part);
+      if (custom != null) return <Fragment key={key}>{custom}</Fragment>;
+      return getToolName(part) === "displayUi" ? null : <Tool key={key} part={part} />;
     }
     if (part.type.startsWith("data-")) return <Fragment key={key}>{renderData?.(part)}</Fragment>;
     return null;

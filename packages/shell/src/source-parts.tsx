@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import type { AppDraft } from "./apps";
-import { Button } from "./ui";
+import { Button, Sources } from "./ui";
 
 export type SourceLabel = { id: string; label: string };
 export type SourceParts = { references: SourceLabel[]; failures: string[] };
@@ -154,22 +154,12 @@ export function SourceCitations({
 
   return (
     <>
-      {references.length > 0 && (
-        <ul className="source-citations" aria-label="Fuentes citadas">
-          {references.map((reference) => (
-            <li key={reference.id}>
-              <button type="button" aria-haspopup="dialog" disabled={pending} onClick={() => void open(reference)}>
-                {reference.label}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {[...new Set(failures)].map((failure) => (
-        <p key={failure} className="muted">
-          {failure}
-        </p>
-      ))}
+      <Sources
+        sources={references}
+        failures={[...new Set(failures)]}
+        onOpen={(reference) => void open(reference)}
+        disabled={pending}
+      />
       <dialog
         className="source-dialog"
         ref={dialog}

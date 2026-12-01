@@ -46,3 +46,34 @@ test("text parts come first, then tool and data parts, each group in arrival ord
     markup,
   );
 });
+
+const plain = (parts: UIMessage["parts"], renderTool?: () => null) =>
+  renderToStaticMarkup(
+    createElement(MessageParts, { message: { id: "m2", role: "assistant", parts }, ...(renderTool && { renderTool }) }),
+  );
+
+test("the trace: reasoning becomes Reasoning, a tool becomes Tool, displayUi stays for renderTool", () => {
+  const thinking = { type: "reasoning", text: "Sumo las dos fuentes.", state: "done" } as const;
+  const read = {
+    type: "tool-readApprovedSources",
+    toolCallId: "call_sources",
+    state: "output-available",
+    input: {},
+    output: true,
+  } as const;
+  const surface = { ...tool, toolCallId: "t2", state: "output-available", output: {} } as const;
+  const markup = plain([thinking, read, surface, reply], () => null);
+  assert.match(markup, /class="ag-disclosure ag-reasoning".*Razonamiento/);
+  assert.match(markup, /class="ag-disclosure ag-tool".*readApprovedSources.*Completada/);
+  assert.equal(markup.match(/ag-disclosure /g)?.length, 2, "displayUi draws no Tool line");
+  assert.ok(markup.indexOf("Según") < markup.indexOf("Razonamiento"), "the trace sits under the reply");
+  assert.equal(
+    plain([{ type: "reasoning", text: "", state: "done" }]),
+    "",
+    "an empty finished reasoning draws nothing",
+  );
+});
+
+test("a reply with only text draws no trace", () => {
+  assert.doesNotMatch(plain([intro, reply]), /ag-disclosure/);
+});

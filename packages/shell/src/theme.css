@@ -243,16 +243,11 @@ a.eyebrow {
   gap: var(--space);
   margin-block: var(--space);
 }
-.source-options label,
-.source-citations {
+.source-options label {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space);
-}
-.source-citations {
-  padding: 0;
-  list-style: none;
 }
 .source-excerpt {
   white-space: pre-wrap;
