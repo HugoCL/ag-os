@@ -97,6 +97,35 @@ test("multi-field forms bound labels, options and collection row shape", () => {
   );
 });
 
+test("detail and board bind to writable records in the same collection", () => {
+  const state = { binding: "state", collection: "requests" };
+  const form = {
+    ...state,
+    kind: "form",
+    title: "Nueva solicitud",
+    fields: [
+      { kind: "text", label: "Solicitud" },
+      { kind: "select", label: "Estado", options: ["Nueva", "Resuelta"] },
+    ],
+  };
+  const table = { ...state, kind: "table", title: "Solicitudes" };
+  const detail = { ...state, kind: "detail", title: "Detalle" };
+  const board = { ...state, kind: "board", title: "Tablero", statusField: "Estado" };
+  const valid = (...blocks: unknown[]) =>
+    specs.localCompositionSpecSchema.safeParse({
+      version: 2,
+      title: "Solicitudes",
+      sections: [{ columns: [{ blocks }] }],
+    }).success;
+  assert.equal(valid(form, table, detail, board), true);
+  assert.equal(valid(form, board), true);
+  assert.equal(valid(form, detail), false);
+  assert.equal(valid(table, detail), false);
+  assert.equal(valid(form, table, { ...detail, collection: "others" }), false);
+  assert.equal(valid(form, { ...board, statusField: "Solicitud" }), false);
+  assert.equal(valid(form, board, board), false);
+});
+
 test("the model schema requires exactly one form shape", () => {
   const schema = z.toJSONSchema(specs.compositionSpecSchema, { target: "draft-7" });
   const variants: unknown[] = [];

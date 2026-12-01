@@ -32,7 +32,10 @@ export default class App {
       ) {
         throw new Error("Registro no válido.");
       }
-      row = { values: input.map((value) => value.trim()) };
+      row = {
+        ...(fields.identified.includes(collection) ? { id: crypto.randomUUID() } : {}),
+        values: input.map((value) => value.trim()),
+      };
     } else {
       if (!fields.add.includes(collection)) throw new Error("Colección no disponible.");
       if (!valid(input)) throw new Error("Registro no válido.");
@@ -50,6 +53,18 @@ export default class App {
     return this.#update(collection, (rows) => {
       if (!rows[index]) throw new Error("Elemento no disponible.");
       return rows.map((row, at) => (at === index ? { ...row, done } : row));
+    });
+  }
+
+  setStatus(collection, id, status) {
+    if (!Object.hasOwn(fields.boards, collection)) throw new Error("Tablero no disponible.");
+    const { index, options } = fields.boards[collection];
+    if (typeof id !== "string" || !options.includes(status)) throw new Error("Estado no válido.");
+    return this.#update(collection, (rows) => {
+      if (!rows.some((row) => row.id === id)) throw new Error("Registro no disponible.");
+      return rows.map((row) =>
+        row.id === id ? { ...row, values: row.values.map((value, at) => (at === index ? status : value)) } : row,
+      );
     });
   }
 

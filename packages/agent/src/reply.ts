@@ -45,6 +45,7 @@ export { type AgentProfile, agentProfileSchema, agentProfiles, defaultAgentProfi
 export {
   type AppSpec,
   appSpecSchema,
+  boardStatusField,
   type ChecklistSpec,
   type CompositionSpec,
   checklistSpecSchema,
@@ -310,7 +311,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
                   ? {
                       proposeApp: tool({
                         description:
-                          "Propón un borrador de app con version 2, secciones y columnas. Para registrar varias piezas de información, usa un form con fields en orden (kind text o select; select requiere options) y una table de state con la misma collection. Las columnas se derivan de los campos. Usa label en lugar de fields para un formulario simple de checklist. No uses sales sin fuente. No crea ni ejecuta la app.",
+                          "Propón un borrador de app con version 2, secciones y columnas. Para registrar varias piezas de información, usa un form con fields en orden (kind text o select; select requiere options) y una table de state con la misma collection. Las columnas se derivan de los campos. Para una cola de solicitudes con vista maestra y detalle, combina form con fields, table y detail de state en la misma collection; el primer campo identifica cada fila en la tabla y detail muestra todos los campos de la fila seleccionada. Para un kanban de triaje, combina un form con fields y un solo board de state en la misma collection. En statusField del board pon exactamente el label de un campo select del formulario con al menos dos opciones en orden; son las etapas a las que se pueden mover las tarjetas. Usa label en lugar de fields para un formulario simple de checklist. No uses sales sin fuente. No crea ni ejecuta la app.",
                         inputSchema: appToolSchema,
                         execute: async (spec) => {
                           abortSignal.throwIfAborted();

@@ -42,6 +42,8 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | App spec | A validated description that the kernel compiles into a Bundle with a trusted template. |
 | AppDraft | An owner-scoped draft record in the kernel that holds a validated `AppSpec` and optional source provenance in state `previewed`, `cancelled`, or `confirmed`. Confirming it compiles the spec with a trusted template into a Bundle and creates one App. |
 | App composition | A versioned AppSpec of sections, columns and catalog blocks rendered by the Shell in previews and running apps. |
+| App detail block | Shows all fields of the record selected in a state table for the same collection. |
+| App board block | Groups records by the options of a form's status field. Moving a card updates that record's status. |
 | App source binding | The kernel-owned link from an app to an approved source read. It provides a read-only snapshot and permits refresh only while the owner may still read the source. |
 | UiSurface | A versioned, bounded catalog payload of read-only summary and checklist blocks rendered by the trusted `UiSurface` component. In chat the model produces it through `displayUi`, and the Shell draws it only after `parseModelSurface` checks it. Draft previews and running checklist apps pass the component an app checklist instead: rows of text and done state, at most 100, drawn with the same blocks. |
 | Chat snapshot | An immutable read-only copy of eligible chat content. |

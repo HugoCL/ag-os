@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { CompositionSpec } from "../../agent/src/app-spec.ts";
+import type { AppState, CompositionSpec } from "../../agent/src/app-spec.ts";
 import type { AppDraft } from "./apps.tsx";
 import { loadUi } from "./ui/load.testing.ts";
 
@@ -65,6 +65,86 @@ test("a form draft previews read-only fields and matching table headers", () => 
   assert.match(markup, /<section class="composition-table" tabindex="0" role="region" aria-label="Incidencias">/);
   assert.match(markup, /<th scope="col">Incidencia<\/th><th scope="col">Servicio<\/th><th scope="col">Impacto<\/th>/);
   assert.doesNotMatch(markup, /<input|role="combobox"/);
+});
+
+test("a master table offers row selection and a board sorts records into their configured stages", () => {
+  const binding = { binding: "state", collection: "requests" } as const;
+  const spec: CompositionSpec = {
+    version: 2,
+    title: "Solicitudes",
+    sections: [
+      {
+        columns: [
+          {
+            blocks: [
+              {
+                ...binding,
+                kind: "form",
+                title: "Nueva solicitud",
+                fields: [
+                  { kind: "text", label: "Solicitud" },
+                  { kind: "text", label: "Descripción" },
+                  { kind: "select", label: "Estado", options: ["Nueva", "Resuelta"] },
+                ],
+              },
+              { ...binding, kind: "table", title: "Cola" },
+              { ...binding, kind: "detail", title: "Detalle" },
+              { ...binding, kind: "board", title: "Triaje", statusField: "Estado" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const markup = renderToStaticMarkup(
+    createElement(Composition, {
+      spec,
+      state: {
+        requests: [
+          { id: "one", values: ["Acceso", "Necesita permisos", "Resuelta"] },
+          { id: "two", values: ["Portátil", "Equipo averiado", "Nueva"] },
+        ],
+      },
+      act: async () => true,
+    }),
+  );
+  const table = markup.match(/<table.*?<\/table>/)?.[0] ?? "";
+  assert.match(table, /<button[^>]*aria-pressed="false"[^>]*>Acceso<\/button>/);
+  assert.doesNotMatch(table, /Necesita permisos/);
+  assert.match(markup, /Selecciona un registro de la tabla para ver sus detalles/);
+  assert.match(markup, /aria-label="Nueva"><h3>Nueva<\/h3>.*?Portátil.*?Equipo averiado.*?Mover a/);
+  assert.match(markup, /aria-label="Resuelta"><h3>Resuelta<\/h3>.*?Acceso.*?Necesita permisos.*?Mover a/);
+});
+
+test("a board renders when its collection name is inherited but has no stored rows", () => {
+  const binding = { binding: "state", collection: "constructor" } as const;
+  const spec: CompositionSpec = {
+    version: 2,
+    title: "Incidencias",
+    sections: [
+      {
+        columns: [
+          {
+            blocks: [
+              {
+                ...binding,
+                kind: "form",
+                title: "Registrar",
+                fields: [{ kind: "select", label: "Estado", options: ["Nueva", "Resuelta"] }],
+              },
+              { ...binding, kind: "board", title: "Triaje", statusField: "Estado" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const render = (state: AppState) => renderToStaticMarkup(createElement(Composition, { spec, state }));
+  const empty = render({});
+  assert.match(empty, /aria-label="Nueva"><h3>Nueva<\/h3><ul><\/ul>/);
+  assert.match(empty, /aria-label="Resuelta"><h3>Resuelta<\/h3><ul><\/ul>/);
+  const populated = render({ constructor: [{ id: "one", values: ["Nueva"] }] });
+  assert.match(populated, /aria-label="Nueva"><h3>Nueva<\/h3><ul><li>/);
 });
 
 test("sales filters derive options from the snapshot and share the result between table and stats", () => {

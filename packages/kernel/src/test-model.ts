@@ -150,7 +150,9 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
       : undefined;
     const tracker =
       offered("proposeApp") &&
-      (prompt === "Crea una app de incidencias" || prompt === "Crea una app de incidencias con campos")
+      (prompt === "Crea una app de incidencias" ||
+        prompt === "Crea una app de incidencias con campos" ||
+        prompt === "Crea un tablero de triaje con campos")
         ? {
             version: 2,
             title: "Seguimiento de incidencias",
@@ -160,6 +162,18 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
                   {
                     blocks: [
                       { kind: "table", binding: "state", title: "Incidencias registradas", collection: "incidents" },
+                      ...(prompt.startsWith("Crea un tablero")
+                        ? [
+                            { kind: "detail", binding: "state", title: "Detalle", collection: "incidents" },
+                            {
+                              kind: "board",
+                              binding: "state",
+                              title: "Triaje",
+                              collection: "incidents",
+                              statusField: "Estado",
+                            },
+                          ]
+                        : []),
                     ],
                   },
                   {
@@ -175,6 +189,9 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
                                 { kind: "text", label: "Incidencia" },
                                 { kind: "text", label: "Servicio" },
                                 { kind: "select", label: "Impacto", options: ["Alto", "Bajo"] },
+                                ...(prompt.startsWith("Crea un tablero")
+                                  ? [{ kind: "select", label: "Estado", options: ["Nuevo", "Resuelto"] }]
+                                  : []),
                               ],
                             }
                           : { label: "Descripción" }),
