@@ -37,6 +37,7 @@ import {
 } from "./ui";
 import "virtual:ag-os-theme.css";
 import "./legacy.css";
+import "./signed-out.css";
 
 const loginPath = "/auth/shell/login";
 /** The width at which an open draft replaces the chat. Same value as `ui.css`. */
@@ -774,15 +775,15 @@ function Shell() {
           }
         >
           {logoutAlert}
-          <section className="empty" aria-labelledby="welcome-heading">
-            <p className="eyebrow">Chat</p>
+          <section className="signed-out" aria-labelledby="welcome-heading">
+            <p className="signed-out-eyebrow">Chat</p>
             <h1 id="welcome-heading">Te damos la bienvenida</h1>
             {session === "loading" && <p role="status">Comprobando la sesión…</p>}
             {session === "error" && <p role="alert">No se pudo comprobar la sesión.</p>}
             {session !== "loading" && (
               <>
-                <p className="muted">Inicia sesión para conversar con el asistente.</p>
-                <a className="primary" href={loginPath}>
+                <p className="ag-muted">Inicia sesión para conversar con el asistente.</p>
+                <a className="signed-out-login" href={loginPath}>
                   Iniciar sesión
                 </a>
               </>

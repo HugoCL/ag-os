@@ -2,6 +2,7 @@
   margin-block: clamp(1rem, 6vh, 3rem) 1.5rem;
 }
 .agents h1 {
+  font-family: var(--font-heading);
   font-size: clamp(1.65rem, 5vw, 2.7rem);
   line-height: 1.15;
   margin-block: 0 0.5rem;
@@ -42,7 +43,20 @@
 .agent-start {
   align-self: flex-start;
   margin-top: auto;
+  padding: 0.55rem var(--space-3);
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: inherit;
+  font: inherit;
   font-weight: 650;
+  cursor: pointer;
+}
+.agent-start:hover {
+  background: var(--secondary);
+}
+.agent-start[aria-disabled="true"] {
+  cursor: not-allowed;
 }
 .agent-start::after {
   content: "";
@@ -62,6 +76,7 @@
 }
 .agent-card h2 {
   margin: 0;
+  font-family: var(--font-heading);
   font-size: 1.15rem;
   line-height: 1.3;
   text-wrap: balance;

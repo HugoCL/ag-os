@@ -1671,6 +1671,7 @@ a.ag-app-link:hover {
   border-radius: var(--radius-full);
   background: var(--primary);
   color: var(--primary-foreground);
+  font: inherit;
   cursor: pointer;
   transition: opacity 0.15s;
 }
