@@ -4,11 +4,12 @@
 
 **Blocked by:** [04](./04-refresh-an-open-app-in-the-shell.md)
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/65
 
 - [ ] Confirm prerequisites are on `main`.
+  Stacked on ticket 04 (PR #81), which is not merged yet.
 - [ ] Limit edits to `packages/kernel/src/app-gateway.ts`, with its trusted renderer at `/.agos/renderer.js` and its checklist page, `live-hub.ts`, and `server.ts`. `gateway-app.js` is a test App and may gain a write method for the tests. Add a published `sqlite` test App with an `init` method next to it. The release check in the spec uses it.
 - [ ] The App Gateway serves one stream per tab as server-sent events on the App origin, with the App session. The browser opens a live view on it as in 04, with a POST route on the App origin. The stream id is random and bound to the App session, the App Gateway, and the App origin. The POST route accepts it only from that App session, and answers 404 otherwise. On reconnect the browser gets a new stream, as in 04. It never accepts a Shell session, and the Shell stream never accepts an App session. The stream refuses a request whose `Origin` is present and not the App origin, or whose `Sec-Fetch-Site` is present and not `same-origin`.
 - [ ] The stream uses the same `LiveHub` and the same decision as the App Gateway's requests. Today that is the owner. Read-through sharing 05 and 06 add recipients, and the stream must follow without a change of its own.
