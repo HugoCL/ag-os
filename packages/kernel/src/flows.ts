@@ -14,7 +14,7 @@ import type {
 import { parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import type { Audit } from "./audit.ts";
 import type { ChangeHashes } from "./change-sets.ts";
-import { applyGrowth } from "./data-requirements.ts";
+import { applyGrowth, linkSourcedFlow, recordRequirements, requirementsOf } from "./data-requirements.ts";
 import {
   chooseEdge,
   executionOrder,
@@ -137,6 +137,11 @@ type StepViewRow = {
 };
 
 const unavailable = () => new StoreInputError("Ese flujo no está disponible.");
+/** Every refusal of a proposal the person cannot reach says this, whether it is missing, another person's, or in another workspace. */
+export const PROPOSAL_UNAVAILABLE = "Esa propuesta no está disponible.";
+const proposalUnavailable = () => new StoreInputError(PROPOSAL_UNAVAILABLE);
+/** The serialized FlowSpec of one proposal. The agent's tool has the same bound. */
+export const MAX_PROPOSAL_BYTES = 32_768;
 const notRunnable = () => new StoreInputError("El flujo está deshabilitado.");
 const flowBusy = () => new StoreInputError("El workspace no admite otra ejecución (flow_busy).");
 const TRIGGER_POLL_MS = 1_000;
@@ -367,19 +372,157 @@ export class Flows {
   create(scope: Scope, workspaceId: unknown, name: unknown, spec: unknown): FlowInfo {
     const owned = this.#workspace(scope, workspaceId);
     const parsed = this.#parseSpec(owned.org, owned.workspaceId, spec);
+    const id = transaction(this.#db, () => this.#insertFlow(owned.org, owned.workspaceId, name, parsed, owned.actor));
+    return this.#info(owned.org, id);
+  }
+
+  /** A new disabled flow with its first version. The caller holds the transaction. */
+  #insertFlow(
+    orgId: OrgId,
+    workspaceId: string,
+    name: unknown,
+    spec: FlowSpec,
+    actor: string | null,
+    proposal?: string,
+  ) {
     const id = randomUUID();
     const now = this.#now();
-    transaction(this.#db, () => {
+    this.#db
+      .prepare(
+        `INSERT INTO flow (org_id, id, workspace_id, name, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(orgId, id, workspaceId, nameFrom(name), now, now);
+    this.#insertVersion(orgId, id, 1, spec, now);
+    this.#audit.append(
+      orgId,
+      "flow.create",
+      id,
+      { name: nameFrom(name), version: 1, ...(proposal ? { proposal } : {}) },
+      actorOf(actor),
+    );
+    return id;
+  }
+
+  /**
+   * Stores the agent's FlowSpec as a proposal of the chat's owner. It creates, enables, and runs nothing. The spec is
+   * parsed against the chat's workspace, so an App of another workspace is refused.
+   */
+  propose(user: Identity, chatId: unknown, spec: unknown): FlowProposal {
+    if (typeof chatId !== "string") throw new StoreInputError("Chat no disponible.");
+    return transaction(this.#db, () => {
+      const chat = this.#db
+        .prepare(
+          `SELECT c.workspace_id AS workspaceId FROM chat c
+           JOIN workspace w ON w.org_id = c.org_id AND w.id = c.workspace_id AND w.owner_id = c.owner_id
+           WHERE c.org_id = ? AND c.owner_id = ? AND c.id = ?`,
+        )
+        .get(user.orgId, user.id, chatId) as { workspaceId: string } | undefined;
+      if (!chat) throw new StoreInputError("Chat no disponible.");
+      const parsed = this.#parseSpec(user.orgId, chat.workspaceId, spec);
+      const text = JSON.stringify(parsed);
+      if (Buffer.byteLength(text) > MAX_PROPOSAL_BYTES)
+        throw new StoreInputError("La propuesta de flujo es demasiado grande.");
+      const id = randomUUID();
+      const now = this.#now();
       this.#db
         .prepare(
-          `INSERT INTO flow (org_id, id, workspace_id, name, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 0, ?, ?)`,
+          `INSERT INTO flow_proposal (org_id, id, workspace_id, owner_id, chat_id, spec, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?, ?)`,
         )
-        .run(owned.org, id, owned.workspaceId, nameFrom(name), now, now);
-      this.#insertVersion(owned.org, id, 1, parsed, now);
-      this.#audit.append(owned.org, "flow.create", id, { name: nameFrom(name), version: 1 }, actorOf(owned.actor));
+        .run(user.orgId, id, chat.workspaceId, user.id, chatId, text, now, now);
+      return this.proposal(user, id);
     });
-    return this.#info(owned.org, id);
+  }
+
+  /** The owner's proposals of one chat, oldest first. A read. */
+  proposals(user: Identity, chatId: string): FlowProposalSummary[] {
+    return this.#db
+      .prepare(
+        `SELECT p.id FROM flow_proposal p
+         JOIN workspace w ON w.org_id = p.org_id AND w.id = p.workspace_id AND w.owner_id = p.owner_id
+         WHERE p.org_id = ? AND p.owner_id = ? AND p.chat_id = ? ORDER BY p.created_at, p.id`,
+      )
+      .all(user.orgId, user.id, chatId)
+      .map((row) => {
+        const { id, state, flowId, spec } = this.proposal(user, row.id);
+        const trigger = spec.nodes.find(isTrigger);
+        return { id, state, flowId, steps: spec.nodes.length - 1, trigger: trigger?.kind ?? "trigger.manual" };
+      });
+  }
+
+  /** One proposal of the owner, with whether its chat read a source. A read. */
+  proposal(user: Identity, proposalId: unknown): FlowProposal {
+    const row = this.#ownedProposal(user, proposalId);
+    return {
+      id: row.id,
+      chatId: row.chatId,
+      workspaceId: row.workspaceId,
+      state: row.state,
+      flowId: row.flowId,
+      spec: JSON.parse(row.spec) as FlowSpec,
+      sourced: requirementsOf(this.#db, user.orgId, { kind: "chat", id: row.chatId }).length > 0,
+    };
+  }
+
+  /**
+   * The owner confirms a proposal, edited or not. In one transaction this creates the flow disabled with that spec as
+   * version 1, copies the chat's data requirements onto the flow, and marks the proposal confirmed. Enabling a version
+   * later is the growth event, not this. A second confirm returns the same flow.
+   */
+  confirmProposal(user: Identity, proposalId: unknown, name: unknown, spec: unknown): FlowInfo {
+    return transaction(this.#db, () => {
+      const row = this.#ownedProposal(user, proposalId);
+      if (row.state === "confirmed" && row.flowId) return this.#info(user.orgId, row.flowId);
+      if (row.state === "cancelled") throw new StoreInputError("La propuesta ya no se puede confirmar.");
+      const parsed = this.#parseSpec(user.orgId, row.workspaceId, spec);
+      const flowId = this.#insertFlow(user.orgId, row.workspaceId, name, parsed, user.id, row.id);
+      const requirements = requirementsOf(this.#db, user.orgId, { kind: "chat", id: row.chatId });
+      recordRequirements(this.#db, user.orgId, { kind: "flow", id: flowId }, requirements);
+      this.#db
+        .prepare(
+          "UPDATE flow_proposal SET state = 'confirmed', flow_id = ?, updated_at = ? WHERE org_id = ? AND id = ?",
+        )
+        .run(flowId, this.#now(), user.orgId, row.id);
+      return this.#info(user.orgId, flowId);
+    });
+  }
+
+  /** The owner drops a proposal. A confirmed one stays confirmed. */
+  cancelProposal(user: Identity, proposalId: unknown): FlowProposal {
+    return transaction(this.#db, () => {
+      const row = this.#ownedProposal(user, proposalId);
+      if (row.state === "confirmed") throw new StoreInputError("La propuesta ya se confirmó.");
+      this.#db
+        .prepare(
+          "UPDATE flow_proposal SET state = 'cancelled', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'proposed'",
+        )
+        .run(this.#now(), user.orgId, row.id);
+      return this.proposal(user, row.id);
+    });
+  }
+
+  #ownedProposal(user: Identity, proposalId: unknown) {
+    if (typeof proposalId !== "string") throw proposalUnavailable();
+    const row = this.#db
+      .prepare(
+        `SELECT p.id, p.chat_id AS chatId, p.workspace_id AS workspaceId, p.state, p.flow_id AS flowId, p.spec
+         FROM flow_proposal p
+         JOIN workspace w ON w.org_id = p.org_id AND w.id = p.workspace_id AND w.owner_id = p.owner_id
+         WHERE p.org_id = ? AND p.id = ? AND p.owner_id = ?`,
+      )
+      .get(user.orgId, proposalId, user.id) as
+      | {
+          id: string;
+          chatId: string;
+          workspaceId: string;
+          state: FlowProposal["state"];
+          flowId: string | null;
+          spec: string;
+        }
+      | undefined;
+    if (!row) throw proposalUnavailable();
+    return row;
   }
 
   update(scope: Scope, flowId: unknown, spec: unknown): FlowInfo {
@@ -430,6 +573,8 @@ export class Flows {
           }
         });
       }
+      const invoked = parsed.nodes.flatMap((node) => (node.kind === "app.invoke" ? [node.appId] : []));
+      linkSourcedFlow(this.#db, flow.orgId, flow.id, selected.version, invoked, now);
       this.#db
         .prepare("UPDATE flow SET enabled = 1, enabled_version = ?, updated_at = ? WHERE org_id = ? AND id = ?")
         .run(selected.version, now, flow.orgId, flow.id);
@@ -1731,6 +1876,23 @@ type OwnedFlow = {
 };
 
 type FlowWorkspace = Pick<OwnedFlow, "orgId" | "workspaceId">;
+
+/** A FlowSpec that the agent proposed in a chat, which the owner confirms or cancels. */
+export type FlowProposal = {
+  id: string;
+  chatId: string;
+  workspaceId: string;
+  state: "proposed" | "cancelled" | "confirmed";
+  flowId: string | null;
+  spec: FlowSpec;
+  /** The chat read an Approved MCP source, so confirming copies its requirements onto the flow. */
+  sourced: boolean;
+};
+
+export type FlowProposalSummary = Pick<FlowProposal, "id" | "state" | "flowId"> & {
+  steps: number;
+  trigger: FlowNode["kind"];
+};
 type RunFlow = Pick<OwnedFlow, "id"> & FlowWorkspace & { version: number };
 type RunSource = { kind: "manual"; actor: string | null } | TriggerSource;
 

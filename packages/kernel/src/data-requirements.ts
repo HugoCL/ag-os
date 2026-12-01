@@ -6,7 +6,7 @@ import { enabled, granted, key, type PolicySnapshot } from "./chat-sources.ts";
 import type { FlowLink } from "./flow-spec.ts";
 import { resourceType } from "./resources.ts";
 
-export type Subject = { kind: "chat" | "app" | "resource"; id: string };
+export type Subject = { kind: "chat" | "app" | "resource" | "flow"; id: string };
 
 export type Requirement = {
   kind: string;
@@ -159,7 +159,10 @@ function access(type: string, methods: readonly string[]): Access {
 }
 
 export type RequirementGraph = {
-  /** An App's own requirements, those of every resource it holds or held a read grant to, and so on back through the Apps that write them. */
+  /**
+   * An App's own requirements, those of every resource it holds or held a read grant to, and so on back through the
+   * Apps that write them, plus those of every sourced flow that invoked it from an enabled version.
+   */
   effective(appId: string): readonly Requirement[];
   /** A resource's own requirements plus the effective requirements of every App that holds or held a write grant to it. */
   resource(resourceId: string): readonly Requirement[];
@@ -184,7 +187,7 @@ export function requirementGraph(db: DatabaseSync, orgId: string): RequirementGr
   const rows = db
     .prepare(
       `SELECT subject_kind AS subjectKind, subject_id AS subjectId, ${COLUMNS} FROM data_requirement
-       WHERE org_id = ? AND subject_kind IN ('app', 'resource') ORDER BY recorded_at, rowid`,
+       WHERE org_id = ? AND subject_kind IN ('app', 'resource', 'flow') ORDER BY recorded_at, rowid`,
     )
     .all(orgId);
   for (const { subjectKind, subjectId, ...requirement } of rows) {
@@ -227,6 +230,15 @@ export function requirementGraph(db: DatabaseSync, orgId: string): RequirementGr
   for (const link of resourceLinks) {
     append(edges, node("app", link.downstream as string), node("resource", link.upstream as string));
   }
+  const sourcedFlows = db
+    .prepare(
+      `SELECT flow_id AS flow, downstream_app_id AS downstream FROM flow_requirement_link
+       WHERE org_id = ? ORDER BY recorded_at, rowid`,
+    )
+    .all(orgId);
+  for (const link of sourcedFlows) {
+    append(edges, node("app", link.downstream as string), node("flow", link.flow as string));
+  }
 
   const memo = new Map<string, readonly Requirement[]>();
   const reachable = (start: string): readonly Requirement[] => {
@@ -266,7 +278,8 @@ export const resourceRequirements = (db: DatabaseSync, orgId: string, resourceId
 export type GrowthEvent =
   | { kind: "grant"; appId: string; resourceId: string; type: string; methods: readonly string[] }
   | { kind: "seed"; resourceId: string }
-  | { kind: "flow-link"; links: readonly FlowLink[] };
+  | { kind: "flow-link"; links: readonly FlowLink[] }
+  | { kind: "sourced-flow"; flowId: string; version: number; appIds: readonly string[] };
 
 type GrantRow = { appId: string; resourceId: string; type: string; methods: string };
 
@@ -322,6 +335,9 @@ function affectedApps(db: DatabaseSync, orgId: string, event: GrowthEvent): stri
       break;
     case "flow-link":
       for (const link of event.links) start.push(link.downstreamAppId);
+      break;
+    case "sourced-flow":
+      start.push(...event.appIds);
       break;
     default: {
       const unreachable: never = event;
@@ -403,4 +419,28 @@ export function applyGrowth(
     bumped.push(appId);
   }
   return bumped;
+}
+
+/**
+ * The growth event of a sourced flow: enabling one of its versions links the flow to each App that version invokes, so
+ * the requirements copied onto the flow reach those Apps. It runs inside the enable's transaction. A flow without
+ * requirements links nothing. A link is never removed, so a later version or a deleted chat does not drop them.
+ */
+export function linkSourcedFlow(
+  db: DatabaseSync,
+  orgId: string,
+  flowId: string,
+  version: number,
+  appIds: readonly string[],
+  now: number,
+): readonly string[] {
+  if (appIds.length === 0 || requirementsOf(db, orgId, { kind: "flow", id: flowId }).length === 0) return [];
+  const unique = [...new Set(appIds)];
+  return applyGrowth(db, orgId, { kind: "sourced-flow", flowId, version, appIds: unique }, () => {
+    const insert = db.prepare(
+      `INSERT INTO flow_requirement_link (org_id, flow_id, downstream_app_id, version, recorded_at)
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+    );
+    for (const appId of unique) insert.run(orgId, flowId, appId, version, now);
+  });
 }
