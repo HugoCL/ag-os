@@ -25,7 +25,6 @@ import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
 import { createChatSources, type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
-import { discardPump } from "./flows.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -302,7 +301,7 @@ function createControl(options: ServerOptions) {
   async function listen() {
     await store.recoverActions();
     store.flows.recover();
-    discardPump(store.flows.pump());
+    store.flows.pumpInBackground();
     store.chats.recover();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

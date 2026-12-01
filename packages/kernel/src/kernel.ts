@@ -202,12 +202,6 @@ function failure(error: unknown): StoreInputError {
   return new StoreInputError(message);
 }
 
-const silent = (error: unknown) =>
-  error instanceof StoreInputError &&
-  (error.message === "La app no respondió." ||
-    error.message === "Proceso no disponible." ||
-    error.message === "La app no pudo iniciar.");
-
 /** `init` runs on behalf of the owner or of a flow, never of a recipient. */
 const mayRunInit = (actor: InvocationActor) =>
   actor.kind === "flow" || (actor.kind === "person" && actor.level === "owner");
@@ -654,7 +648,8 @@ export class Kernel {
       return { status: "done", value, unknownWrite, invocationId };
     } catch (error) {
       if (error instanceof AppBusyError) return { status: "busy" };
-      if (error instanceof InvokeTimeoutError || error instanceof DriverInterruptedError || silent(error)) {
+      // Silence is the driver's timeout or interruption. An App that repeats the message is an ordinary failure.
+      if (error instanceof InvokeTimeoutError || error instanceof DriverInterruptedError) {
         return { status: "silent", unknownWrite, invocationId };
       }
       const message = error instanceof Error ? error.message : "La app no completó el paso.";

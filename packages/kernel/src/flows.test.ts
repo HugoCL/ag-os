@@ -5,10 +5,10 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import type { ExitReason, GuestCalls, JsonValue, RuntimeDriver } from "@ag-os/protocol";
-import { DriverInterrupted, GuestError, GuestMethodNotFound, StoreInputError } from "@ag-os/protocol";
+import { DriverInterrupted, GuestError, GuestMethodNotFound, InvokeTimeout, StoreInputError } from "@ag-os/protocol";
 import { effectiveRequirements, mcpSource, recordRequirements } from "./data-requirements.ts";
 import {
   type FlowRunner,
@@ -1731,7 +1731,7 @@ test("a start failure is saved when storage recovers and frees the slot", async 
     await flush();
   }
   await flush();
-  assert.equal(settled, 0, "the waiter stays until the failure is saved");
+  assert.equal(settled, MAX_IN_FLIGHT, "the waiter hears the error once the backoff is exhausted");
   assert.equal(blockedInvokes, 0, "the App is not invoked to record the failure");
   assert.equal(resumedInvokes, 0, "control: the paused run stays parked while the slots are full");
   await assert.rejects(store.flows.run(org, failing.id, null), /flow_busy/);
@@ -1987,8 +1987,25 @@ test("a pump-owned step that answers after the store closed is recovered from it
   assert.deepEqual(seen.toSorted(), ["look", "put"], "control: pump owns both steps");
   db.close();
   await store.close();
+  let sqliteAfterClose = 0;
+  const prepare = DatabaseSync.prototype.prepare;
+  const exec = DatabaseSync.prototype.exec;
+  const runStatement = StatementSync.prototype.run;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    sqliteAfterClose += 1;
+    return prepare.call(this, sql);
+  });
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    sqliteAfterClose += 1;
+    return exec.call(this, sql);
+  });
+  t.mock.method(StatementSync.prototype, "run", function (this: StatementSync, ...args: unknown[]) {
+    sqliteAfterClose += 1;
+    return Reflect.apply(runStatement, this, args) as ReturnType<typeof runStatement>;
+  });
   release();
   for (let turn = 0; turn < 20; turn++) await flush();
+  assert.equal(sqliteAfterClose, 0, "a late answer does not touch SQLite after close");
   const stopped = await discarded;
   assert.deepEqual(
     unhandled.map((error) => (error instanceof Error ? error.message : String(error))),
@@ -2017,4 +2034,250 @@ test("a pump-owned step that answers after the store closed is recovered from it
   assert.equal(restarted.flows.show(org, plainRun).state, "done");
   await restarted.flows.pump();
   assert.equal(recovered, 1, "the unmarked step is not run again");
+});
+
+test("a background pump retries a failed candidate read and runs the step once reads work", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const flow = store.flows.create(org, workspace.id, "Sigue", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId: local.id, method: "put", arguments: [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  await store.flows.enable(org, flow.id);
+  const now = Date.now();
+  const runId = randomUUID();
+  db.prepare(
+    `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+  ).run(org, runId, flow.id, flow.version, workspace.id, now, now);
+  const insertStep = db.prepare(
+    `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+  );
+  insertStep.run(org, randomUUID(), runId, "start", 0);
+  insertStep.run(org, randomUUID(), runId, "write", 1);
+  let ran = 0;
+  store.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    ran += 1;
+    onInvocation(`inv-${method}`);
+    return done(method, `inv-${method}`);
+  });
+  const ioerr = Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+  let refuse = true;
+  let failures = 0;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuse && sql.includes("earlier.state NOT IN ('done', 'skipped')")) {
+      failures += 1;
+      throw ioerr;
+    }
+    return prepare.call(this, sql);
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const logged = t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  store.flows.pumpInBackground();
+  await flush();
+  assert.deepEqual(unhandled, [], "a candidate read failure at startup is not an unhandled rejection");
+  assert.equal(failures, 1);
+  assert.equal(logged.mock.calls.length, 1, "the startup failure is logged once");
+  assert.match(String(logged.mock.calls[0]?.arguments[0]), /No se pudo revisar las ejecuciones/);
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  await flush();
+  assert.equal(failures, 2, "the backoff timer reads the candidates again");
+  assert.deepEqual(unhandled, [], "a candidate read failure from the timer is not an unhandled rejection");
+  assert.equal(logged.mock.calls.length, 2, "the timer failure is logged once");
+  refuse = false;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[1]);
+  for (let turn = 0; turn < 20 && store.flows.show(org, runId).state !== "done"; turn++) await flush();
+  assert.equal(store.flows.show(org, runId).state, "done", "the run proceeds once reads work");
+  assert.equal(ran, 1);
+  assert.equal(failures, 2, "a successful read is not another failure");
+  assert.equal(logged.mock.calls.length, 2, "a successful pump does not log again");
+  assert.deepEqual(unhandled, []);
+});
+
+test("a start the database keeps refusing rejects the waiter after the backoff while the save retries", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const other = app("Otra");
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" as const },
+      { id: "write", kind: "app.invoke" as const, appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start" as const, to: "write" as const }],
+  });
+  const victim = store.flows.create(org, workspace.id, "Falla", spec(local.id));
+  const control = store.flows.create(org, workspace.id, "Sigue", spec(other.id));
+  await store.flows.enable(org, victim.id);
+  await store.flows.enable(org, control.id);
+  let victimCalls = 0;
+  let controlCalls = 0;
+  store.flows.bind(async (_scope, _appId, method, _args, actor, onInvocation) => {
+    const invocationId = `inv-${method}`;
+    onInvocation(invocationId);
+    if (actor.kind === "flow" && actor.flowId === victim.id) victimCalls += 1;
+    if (actor.kind === "flow" && actor.flowId === control.id) controlCalls += 1;
+    return done(null, invocationId);
+  });
+  const ioerr = Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+  let victimStarts = 0;
+  let failureWrites = 0;
+  let controlRecovered = false;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    const started = sql === "UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?";
+    const settled = sql.includes("UPDATE flow_step SET state = ?, error = ?, output = ?");
+    if (!started && !settled) return statement;
+    const run = statement.run;
+    const ownerOf = prepare.call(
+      this,
+      `SELECT r.flow_id AS flowId FROM flow_step s
+       JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id WHERE s.id = ?`,
+    );
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      const stepId = started ? args[1] : args[4];
+      const row = typeof stepId === "string" ? (ownerOf.get(stepId) as { flowId: string } | undefined) : undefined;
+      if (row?.flowId === control.id && started && !controlRecovered) {
+        controlRecovered = true;
+        throw ioerr;
+      }
+      if (row?.flowId === victim.id && started) {
+        victimStarts += 1;
+        throw ioerr;
+      }
+      if (row?.flowId === victim.id && settled && args[0] === "failed") {
+        failureWrites += 1;
+        throw ioerr;
+      }
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  let victimError: unknown;
+  let victimSettled = false;
+  const victimRun = store.flows.run(org, victim.id, null).then(
+    () => {
+      victimSettled = true;
+    },
+    (error: unknown) => {
+      victimSettled = true;
+      victimError = error;
+    },
+  );
+  const controlRun = store.flows.run(org, control.id, null);
+  await flush();
+  assert.equal(victimStarts, 1);
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  const finished = await controlRun;
+  assert.equal(finished.state, "done", "control: writes that recover within the backoff finish the run");
+  assert.equal(controlCalls, 1);
+  assert.equal(victimSettled, false, "control: the refused run is still inside the backoff");
+  for (const delay of SAVE_BACKOFF_MS.slice(1)) {
+    t.mock.timers.tick(delay);
+    await flush();
+  }
+  await flush();
+  assert.equal(victimStarts, SAVE_BACKOFF_MS.length + 1);
+  assert.equal(victimSettled, true, "the waiter rejects once the backoff is exhausted");
+  assert.match(victimError instanceof Error ? victimError.message : String(victimError), /No se pudo guardar el paso/);
+  assert.equal(victimCalls, 0, "the App is not invoked when the start cannot be recorded");
+  const run = db.prepare("SELECT id, state FROM flow_run WHERE flow_id = ?").get(victim.id) as {
+    id: string;
+    state: string;
+  };
+  assert.equal(run.state, "active", "the run keeps its slot while the failure write is retried");
+  const step = db.prepare("SELECT state FROM flow_step WHERE run_id = ? AND node_id = 'write'").get(run.id) as {
+    state: string;
+  };
+  assert.equal(step.state, "ready");
+  const writesBeforeRetry = failureWrites;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  await flush();
+  assert.ok(failureWrites > writesBeforeRetry, "the failure write keeps being retried after the waiter leaves");
+  assert.deepEqual(unhandled, []);
+  await victimRun;
+});
+
+test("an app error with the silence message fails a marked step, and a timeout stays unknown", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn(_spec, guest) {
+        return {
+          exited: new Promise<ExitReason>(() => {}),
+          invoke: async (invocation, method, args) => {
+            if (method === "init") throw new GuestMethodNotFound();
+            await guest.call(invocation, "NOTES", "put", args);
+            if (method === "put") throw new GuestError("app_error", "La app no respondió.");
+            throw new InvokeTimeout();
+          },
+          stop: async () => {},
+        };
+      },
+      shutdown: async () => {},
+    }),
+  });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  const spec = (method: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" as const },
+      {
+        id: "write",
+        kind: "app.invoke" as const,
+        appId: local.id,
+        method,
+        arguments: [{ constant: "k" }, { constant: "hola" }] as [{ constant: string }, { constant: string }],
+      },
+    ],
+    edges: [{ from: "start" as const, to: "write" as const }],
+  });
+  try {
+    const mistaken = store.flows.create(org, workspace.id, "Dice", spec("put"));
+    const timed = store.flows.create(org, workspace.id, "Calla", spec("timeout"));
+    await store.flows.enable(org, mistaken.id);
+    await store.flows.enable(org, timed.id);
+    const failed = await store.flows.run(org, mistaken.id, null);
+    const failedStep = failed.steps.find((step) => step.nodeId === "write");
+    assert.equal(failedStep?.state, "failed");
+    assert.equal(
+      db.prepare("SELECT effect_marker AS marker FROM flow_step WHERE id = ?").get(failedStep?.id)?.marker,
+      1,
+      "control: the kv write committed before the error",
+    );
+    const unknown = await store.flows.run(org, timed.id, null);
+    const unknownStep = unknown.steps.find((step) => step.nodeId === "write");
+    assert.equal(unknownStep?.state, "unknown", "control: a real invoke timeout with a marker stays unknown");
+    assert.equal(
+      db.prepare("SELECT effect_marker AS marker FROM flow_step WHERE id = ?").get(unknownStep?.id)?.marker,
+      1,
+    );
+  } finally {
+    await kernel.shutdown();
+  }
 });

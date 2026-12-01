@@ -32,18 +32,12 @@ export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
 export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
 /** After that backoff, the terminal start-failure write keeps being retried at this steady interval. */
 export const FAILURE_RETRY_MS = 30_000;
-/** What a waiter hears when the kernel closes. A caller that discards `pump` swallows this and nothing else. */
+/** What a waiter hears when the kernel closes. */
 export const KERNEL_STOPPING = "El kernel se está deteniendo.";
 
 const stopping = () => new StoreInputError(KERNEL_STOPPING);
 
-/** The startup and timer callers discard `pump`. Its stopping rejection must not surface as unhandled. */
-export function discardPump(work: Promise<void>): void {
-  void work.catch((error: unknown) => {
-    if (error instanceof StoreInputError && error.message === KERNEL_STOPPING) return;
-    throw error;
-  });
-}
+const isStopping = (error: unknown) => error instanceof StoreInputError && error.message === KERNEL_STOPPING;
 
 export type StepState = "ready" | "started" | "waiting" | "skipped" | "done" | "failed" | "unknown";
 
@@ -166,6 +160,10 @@ export class Flows {
   #failures = new Map<string, Error>();
   #waiters = new Map<string, Array<{ resolve: () => void; reject: (error: StoreInputError) => void }>>();
   #timer: NodeJS.Timeout | undefined;
+  /** Consecutive background-pump read failures. Reset when a pump finishes. */
+  #pumpFailures = 0;
+  #pumpRetry: NodeJS.Timeout | undefined;
+  #pumping = false;
   #closed = false;
   /**
    * Runs whose start could not be recorded and whose failure is still being recorded.
@@ -187,11 +185,47 @@ export class Flows {
     this.#run = run;
   }
 
+  /**
+   * Startup and timers. A read failure is logged once and retried on the save backoff.
+   * Close cancels that retry. This promise does not reject outward.
+   */
+  pumpInBackground(): void {
+    if (this.#closed || this.#pumping) return;
+    this.#pumping = true;
+    void this.pump().then(
+      () => {
+        this.#pumping = false;
+        this.#pumpFailures = 0;
+      },
+      (error: unknown) => {
+        this.#pumping = false;
+        if (this.#closed || isStopping(error)) return;
+        const detail = error instanceof Error ? ` ${error.message}` : "";
+        console.error(`No se pudo revisar las ejecuciones.${detail}`);
+        const delay = SAVE_BACKOFF_MS[this.#pumpFailures] ?? FAILURE_RETRY_MS;
+        this.#pumpFailures += 1;
+        this.#armPumpRetry(delay);
+      },
+    );
+  }
+
+  #armPumpRetry(ms: number): void {
+    if (this.#closed) return;
+    if (this.#pumpRetry) clearTimeout(this.#pumpRetry);
+    this.#pumpRetry = setTimeout(() => {
+      this.#pumpRetry = undefined;
+      this.pumpInBackground();
+    }, ms);
+    this.#pumpRetry.unref();
+  }
+
   close() {
     if (this.#closed) return;
     this.#closed = true;
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
+    if (this.#pumpRetry) clearTimeout(this.#pumpRetry);
+    this.#pumpRetry = undefined;
     const cancel = this.#retryCancels;
     this.#retryCancels = [];
     for (const stop of cancel) stop();
@@ -630,7 +664,7 @@ export class Flows {
     this.#timer = setTimeout(
       () => {
         this.#timer = undefined;
-        discardPump(this.pump());
+        this.pumpInBackground();
       },
       Math.max(0, ms),
     );
@@ -665,7 +699,7 @@ export class Flows {
   /**
    * Plans the step and records `started`. A failed write rolls back, so the step stays `ready` and nothing ran.
    * The run stays in flight during the save backoff, so this cycle does not pick the step again. When the attempts
-   * run out, keep recording `failed` until that write lands. The App is not invoked.
+   * run out, the waiter gets the error and the failure write keeps being retried. The App is not invoked.
    */
   async #claim(job: Job) {
     for (let attempt = 0; ; attempt++) {
@@ -687,8 +721,9 @@ export class Flows {
       } catch (error) {
         if (this.#closed) return;
         if (SAVE_BACKOFF_MS[attempt] === undefined) {
-          const persisted = await this.#persistStartFailure(job, error);
-          if (persisted === "aborted" || this.#closed) return;
+          const outcome = this.#writeStartFailure(job, error);
+          if (outcome === "retry") void this.#retryStartFailure(job, error);
+          if (outcome === "aborted" || this.#closed) return;
           throw saveFailure(error);
         }
         const outcome = await this.#waitOrGiveUp(attempt, error, job.runId);
@@ -715,41 +750,56 @@ export class Flows {
   }
 
   /**
-   * Records `failed` for a start that never committed. The App is not invoked. A refused write is retried on the
-   * save backoff and then at a steady interval, until it lands, the run is no longer active, or shutdown.
+   * Records `failed` for a start that never committed. The App is not invoked. A refused write leaves the run
+   * unstartable so its slot stays taken, and the retry continues outside the waiter.
    */
-  async #persistStartFailure(job: Job, error: unknown): Promise<"saved" | "aborted"> {
+  #writeStartFailure(job: Job, error: unknown): "saved" | "aborted" | "retry" {
+    if (this.#closed) return "aborted";
     const message = saveFailure(error).message;
-    for (let index = 0; ; index++) {
-      if (this.#closed) return "aborted";
-      try {
-        const outcome = transaction(this.#db, () => {
-          const step = this.#step(job.orgId, job.stepId);
-          if (step?.state !== "ready") return "gone" as const;
-          if (this.#runState(job.orgId, job.runId) !== "active") return "inactive" as const;
-          this.#failRun(job, step, message);
-          return "saved" as const;
-        });
-        this.#unstartable.delete(job.runId);
-        switch (outcome) {
-          case "saved":
-            return "saved";
-          case "gone":
-          case "inactive":
-            return "aborted";
-          default: {
-            const unreachable: never = outcome;
-            throw unreachable;
-          }
-        }
-      } catch {
-        this.#unstartable.add(job.runId);
-        const delay = SAVE_BACKOFF_MS[index] ?? FAILURE_RETRY_MS;
-        if (await this.#delay(delay, job.runId)) {
-          this.#unstartable.delete(job.runId);
+    try {
+      const outcome = transaction(this.#db, () => {
+        const step = this.#step(job.orgId, job.stepId);
+        if (step?.state !== "ready") return "gone" as const;
+        if (this.#runState(job.orgId, job.runId) !== "active") return "inactive" as const;
+        this.#failRun(job, step, message);
+        return "saved" as const;
+      });
+      this.#unstartable.delete(job.runId);
+      switch (outcome) {
+        case "saved":
+          return "saved";
+        case "gone":
+        case "inactive":
           return "aborted";
+        default: {
+          const unreachable: never = outcome;
+          throw unreachable;
         }
       }
+    } catch {
+      this.#unstartable.add(job.runId);
+      return "retry";
+    }
+  }
+
+  /** Keeps recording the start failure after the waiter has left, until the write lands, the run stops, or shutdown. */
+  async #retryStartFailure(job: Job, error: unknown): Promise<void> {
+    for (let index = 0; ; index++) {
+      const delay = SAVE_BACKOFF_MS[index] ?? FAILURE_RETRY_MS;
+      if (await this.#delay(delay, job.runId)) {
+        this.#unstartable.delete(job.runId);
+        return;
+      }
+      const outcome = this.#writeStartFailure(job, error);
+      if (outcome === "saved") {
+        try {
+          this.#launch();
+        } catch {
+          // A pause the database refused is retried on the save backoff. The failure write has landed.
+        }
+        return;
+      }
+      if (outcome === "aborted" || this.#closed) return;
     }
   }
 
