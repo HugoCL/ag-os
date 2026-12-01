@@ -77,6 +77,8 @@ type Running = {
   bundle: BundleId;
   /** The limits of this process, after the kernel's own. The wait for the writer gate ends at `invokeMs`. */
   limits: ProcessLimits;
+  /** Set once `init` is done for `bundle`, so that a warm process asks the store no more. */
+  initDone: boolean;
   /** The invocations in flight on this process, by the id that the kernel minted. Another process has its own map. */
   invocations: Map<string, Invocation>;
 };
@@ -244,6 +246,7 @@ export class Kernel {
       handle: started,
       bundle: bundle.id,
       limits,
+      initDone: false,
       invocations,
     });
     void started.exited.then((reason) => {
@@ -308,7 +311,11 @@ export class Kernel {
 
   /** Runs `init` before the first write-capable invocation of the owner or of a flow on a Bundle that it has not run for. */
   async #init(running: Running, org: OrgId, app: AppId): Promise<void> {
-    if (!this.#store.initPending(org, app, running.bundle)) return;
+    if (running.initDone) return;
+    if (!this.#store.initPending(org, app, running.bundle)) {
+      running.initDone = true;
+      return;
+    }
     try {
       await this.#call(running, { actor: { kind: "lifecycle" }, readOnly: false, access: undefined }, "init", []);
     } catch (error) {
@@ -318,6 +325,7 @@ export class Kernel {
       }
     }
     this.#store.recordInit(org, app, running.bundle);
+    running.initDone = true;
   }
 
   /** One invocation on a process that the caller already admitted. It does not take the gate. */

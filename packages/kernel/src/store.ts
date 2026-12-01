@@ -1069,13 +1069,13 @@ export class Store {
   }
 
   /** What an invocation of an org may wait for: the org's bounds, and the time that an invoke may run. */
-  gateWait(org: OrgId, actor: string, startMs: number): GateWait {
-    return {
+  gateWait(org: OrgId, actor: string, startMs: number): () => GateWait {
+    return () => ({
       actor,
       queue: this.#policy.limit(org, "appInvokeQueue"),
       perActor: this.#policy.limit(org, "appInvokeQueuePerActor"),
       startMs,
-    };
+    });
   }
 
   /** Applies an approved action as a writer of its App, so it never runs beside an invocation. */

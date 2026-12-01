@@ -87,17 +87,19 @@ export class AppGates {
   /**
    * Resolves when the caller may run. With `wait`, the caller is an invocation: it fails with `GateBusy` when
    * `queue` invocations already wait for the App, when `perActor` of them are of its actor, or when it has not
-   * started after `startMs`. Without `wait` it queues for as long as it takes, outside every bound.
+   * started after `startMs`. Without `wait` it queues for as long as it takes, outside every bound. `wait` runs only
+   * when the caller has to queue, so an App that nobody else uses pays for no lookup of the org's limits.
    */
-  acquire(key: string, mode: GateMode, wait?: GateWait): Promise<GateRelease> {
+  acquire(key: string, mode: GateMode, wait?: () => GateWait): Promise<GateRelease> {
     const held = this.#gates.get(key) ?? { readers: 0, writing: false, queue: [] };
     this.#gates.set(key, held);
     if (held.queue.length === 0 && this.#canStart(held, mode)) return Promise.resolve(this.#enter(key, held, mode));
-    if (wait) {
+    const bounds = wait?.();
+    if (bounds) {
       const waiting = held.queue.filter((waiter) => waiter.actor !== undefined);
       if (
-        waiting.length >= wait.queue ||
-        waiting.filter((waiter) => waiter.actor === wait.actor).length >= wait.perActor
+        waiting.length >= bounds.queue ||
+        waiting.filter((waiter) => waiter.actor === bounds.actor).length >= bounds.perActor
       ) {
         this.#retire(key, held);
         return Promise.reject(new GateBusy());
@@ -106,18 +108,18 @@ export class AppGates {
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
         mode,
-        actor: wait?.actor,
+        actor: bounds?.actor,
         timer: undefined,
         start: resolve,
         fail: reject,
       };
-      if (wait) {
+      if (bounds) {
         waiter.timer = setTimeout(() => {
           held.queue.splice(held.queue.indexOf(waiter), 1);
           waiter.fail(new GateBusy());
           // A writer that gave up may have been the only thing that held back the readers behind it.
           this.#admit(key, held);
-        }, wait.startMs);
+        }, bounds.startMs);
       }
       held.queue.push(waiter);
     });

@@ -84,13 +84,15 @@ test("concurrency refusal does not consume rate tokens", () => {
 });
 
 const APP = "org:app";
-const wait = (actor: string, overrides: Partial<GateWait> = {}): GateWait => ({
-  actor,
-  queue: 32,
-  perActor: 4,
-  startMs: 30_000,
-  ...overrides,
-});
+const wait =
+  (actor: string, overrides: Partial<GateWait> = {}) =>
+  (): GateWait => ({
+    actor,
+    queue: 32,
+    perActor: 4,
+    startMs: 30_000,
+    ...overrides,
+  });
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** Resolves to true once the promise has settled, without waiting for it. */
