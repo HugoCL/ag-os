@@ -2470,3 +2470,122 @@ test("enabling a flow again resolves after a background run exhausted its save b
   assert.equal(invokes, 1);
   assert.deepEqual(unhandled, []);
 });
+
+test("a paused run starts after a candidate read fails once a failure write frees its slot", async (t) => {
+  const { store, db, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const following = app("Sigue");
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  const failing = store.flows.create(org, workspace.id, "Falla", spec(local.id));
+  const waiting = store.flows.create(org, workspace.id, "Espera", spec(following.id));
+  await store.flows.enable(org, failing.id);
+  await store.flows.enable(org, waiting.id);
+  let failingInvokes = 0;
+  let resumedInvokes = 0;
+  store.flows.bind(async (_scope, _appId, method, _args, actor, onInvocation) => {
+    const invocationId = `inv-${failingInvokes + resumedInvokes + 1}`;
+    onInvocation(invocationId);
+    if (actor.kind === "flow" && actor.flowId === failing.id) failingInvokes += 1;
+    if (actor.kind === "flow" && actor.flowId === waiting.id) resumedInvokes += 1;
+    return done({ method }, invocationId);
+  });
+  const failingRunId = randomUUID();
+  const waitingRunId = randomUUID();
+  const now = Date.now();
+  const insertRun = db.prepare(
+    `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'null', ?, ?)`,
+  );
+  insertRun.run(org, failingRunId, failing.id, failing.version, workspace.id, "active", now, now);
+  insertRun.run(org, waitingRunId, waiting.id, waiting.version, workspace.id, "paused", now + 1, now + 1);
+  const insertStep = db.prepare(
+    `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+  );
+  for (const runId of [failingRunId, waitingRunId]) {
+    insertStep.run(org, randomUUID(), runId, "start", 0);
+    insertStep.run(org, randomUUID(), runId, "write", 1);
+  }
+  const prepare = DatabaseSync.prototype.prepare;
+  const ioerr = Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+  let recover = false;
+  let failNextRead = false;
+  let starts = 0;
+  let failureWrites = 0;
+  let readFailures = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (failNextRead && sql.includes("earlier.state NOT IN ('done', 'skipped')")) {
+      failNextRead = false;
+      readFailures += 1;
+      throw ioerr;
+    }
+    const statement = prepare.call(this, sql);
+    const started = sql === "UPDATE flow_step SET state = 'started' WHERE org_id = ? AND id = ?";
+    const settled = sql.includes("UPDATE flow_step SET state = ?, error = ?, output = ?");
+    if (!started && !settled) return statement;
+    const run = statement.run;
+    const ownerOf = prepare.call(
+      this,
+      `SELECT r.flow_id AS flowId FROM flow_step s
+       JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id WHERE s.id = ?`,
+    );
+    statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+      if (recover) return Reflect.apply(run, statement, args);
+      const stepId = started ? args[1] : args[4];
+      const row = typeof stepId === "string" ? (ownerOf.get(stepId) as { flowId: string } | undefined) : undefined;
+      if (row?.flowId !== failing.id) return Reflect.apply(run, statement, args);
+      if (started) {
+        starts += 1;
+        throw new Error("sqlite refuses");
+      }
+      if (args[0] === "failed") {
+        failureWrites += 1;
+        throw new Error("sqlite refuses");
+      }
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  store.flows.pumpInBackground();
+  await flush();
+  for (const delay of SAVE_BACKOFF_MS) {
+    t.mock.timers.tick(delay);
+    await flush();
+  }
+  await flush();
+  assert.equal(starts, SAVE_BACKOFF_MS.length + 1);
+  assert.equal(failureWrites, 1, "the failure write is waiting to be retried");
+  assert.equal(store.flows.show(org, failingRunId).state, "active");
+  assert.equal(store.flows.show(org, waitingRunId).state, "paused");
+  assert.equal(failingInvokes, 0, "the App is not invoked to record the failure");
+  recover = true;
+  failNextRead = true;
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  await flush();
+  assert.equal(readFailures, 1, "the scan after the failure write fails once");
+  assert.equal(store.flows.show(org, failingRunId).state, "failed", "the terminal write landed");
+  assert.equal(store.flows.show(org, waitingRunId).state, "active", "the freed slot activates the paused run");
+  assert.equal(resumedInvokes, 0, "the failed scan does not start the run");
+  t.mock.timers.tick(SAVE_BACKOFF_MS[0]);
+  for (let turn = 0; turn < 40 && store.flows.show(org, waitingRunId).state !== "done"; turn += 1) await flush();
+  assert.equal(resumedInvokes, 1, "the paused run starts after the read is retried");
+  assert.equal(store.flows.show(org, waitingRunId).state, "done");
+  assert.equal(failingInvokes, 0);
+  assert.equal(readFailures, 1, "the retrying scan reads successfully");
+  assert.deepEqual(unhandled, []);
+});

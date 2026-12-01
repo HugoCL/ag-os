@@ -813,11 +813,8 @@ export class Flows {
       }
       const outcome = this.#writeStartFailure(job, error);
       if (outcome === "saved") {
-        try {
-          this.#launch();
-        } catch {
-          // A pause the database refused is retried on the save backoff. The failure write has landed.
-        }
+        // The launch retries a refused pause. A candidate read that fails here is retried by the pump.
+        this.pumpInBackground();
         return;
       }
       if (outcome === "aborted" || this.#closed) return;
