@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
 import { type Checklist, canAdd } from "./app-view.ts";
+import { liveViews, lostAccess, serialLoads } from "./live.ts";
 import { Alert, AppCard, Artifact, Badge, Button, Card, Field, Icon, Input, Select, Skeleton, UiSurface } from "./ui";
 import "./apps.css";
 
@@ -200,6 +201,13 @@ export function AppList({
   );
 }
 
+/** The server's text for a busy App, or `fallback` for any other failure. */
+async function failure(response: Response, fallback: string) {
+  if (response.status !== 503) return fallback;
+  const body = (await response.json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
+  return body?.code === "busy" && typeof body.error === "string" ? body.error : fallback;
+}
+
 export function RunningApp({
   id,
   onShare,
@@ -210,29 +218,97 @@ export function RunningApp({
   /** The app's own title, once it loads, for the bar. */
   onLoad: (app: { id: string; title: string }) => void;
 }) {
-  const [view, setView] = useState<Checklist>();
+  const [view, setShownView] = useState<Checklist>();
+  const [updates, setUpdates] = useState(0);
+  const latest = useRef<string>(undefined);
+  /** The last title on screen. The App keeps its name after it closes. */
+  const title = useRef<string>(undefined);
   const [access, setAccess] = useState<AppAccess>();
-  const [unavailable, setUnavailable] = useState<"missing" | "failed">();
+  /** Why the App did not open: it is gone, or its first load failed with this text. */
+  const [unavailable, setUnavailable] = useState<"missing" | { failed: string }>();
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const [lost, setLost] = useState(false);
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
+  const reload = useRef(() => {});
+  const shown = useRef(false);
+  const section = useRef<HTMLElement>(null);
+  const focusSection = useRef(false);
   const path = `/shell/api/apps/${id}`;
+  const setView = useCallback((next: Checklist | undefined) => {
+    latest.current = next && JSON.stringify(next);
+    if (next) title.current = next.title;
+    setShownView(next);
+  }, []);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reintentar bumps `attempt` to load the app again.
   useEffect(() => {
     const controller = new AbortController();
+    let watch: ReturnType<typeof liveViews.watch> | undefined;
     setUnavailable(undefined);
+
+    function lose() {
+      watch?.stop();
+      watch = undefined;
+      controller.abort();
+      // Focus inside the view would fall to the page when the view goes; it moves to the view's section instead.
+      focusSection.current = section.current?.contains(document.activeElement) ?? false;
+      setView(undefined);
+      setLost(true);
+    }
+
+    async function failed(response?: Response) {
+      if (shown.current) {
+        const fallback = "No se pudo actualizar la lista.";
+        setRefreshError(response ? await failure(response, fallback) : fallback);
+      } else {
+        const fallback = "No se pudo abrir la app.";
+        setUnavailable({ failed: response ? await failure(response, fallback) : fallback });
+      }
+      return false;
+    }
+
+    // One load at a time. A `stale` during a load queues one more, so the last load always follows the last change.
+    // After a failed load a `stale` waits, so a render that keeps failing does not reload in a loop.
+    const loads = serialLoads(
+      async () => {
+        try {
+          const live = watch?.live();
+          const response = await fetch(live ? `${path}?live=${live}` : path, { signal: controller.signal });
+          if (await lostAccess(response)) {
+            lose();
+            return true;
+          }
+          if (!response.ok) return await failed(response);
+          const next = (await response.json()) as Checklist;
+          // A reload that changes what is on screen came from someone else. Assistive tech hears it once.
+          if (shown.current && JSON.stringify(next) !== latest.current) setUpdates((count) => count + 1);
+          setView(next);
+          onLoad({ id, title: next.title });
+          // The first view replaces the failure of an earlier load.
+          setUnavailable(undefined);
+          setRefreshError("");
+          shown.current = true;
+          return true;
+        } catch {
+          if (!controller.signal.aborted) await failed();
+          return false;
+        }
+      },
+      () => !controller.signal.aborted,
+    );
+
+    reload.current = () => void loads.now();
     void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
         if (response.status === 404) {
           setUnavailable("missing");
         } else if (response.status === 204) {
-          const preview = await fetch(path, { signal: controller.signal });
-          if (!preview.ok) throw new Error();
-          const checklist = (await preview.json()) as Checklist;
-          setView(checklist);
-          onLoad({ id, title: checklist.title });
+          // A preview refreshes when its state changes. A published App is served by its own origin instead.
+          watch = liveViews.watch(id, { reload: loads.stale, lost: lose });
+          await loads.now();
         } else if (response.ok) {
           setAccess(await response.json());
         } else {
@@ -240,19 +316,35 @@ export function RunningApp({
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setUnavailable("failed");
+        if (!controller.signal.aborted) setUnavailable({ failed: "No se pudo abrir la app." });
       });
-    return () => controller.abort();
-  }, [path, attempt, id, onLoad]);
+    return () => {
+      controller.abort();
+      watch?.stop();
+      reload.current = () => {};
+      shown.current = false;
+    };
+  }, [id, path, attempt, onLoad, setView]);
+
+  useEffect(() => {
+    if (lost && focusSection.current) section.current?.focus();
+  }, [lost]);
 
   async function mutate(action: "toggle" | "add", body: Record<string, unknown>) {
     setPending(true);
     setError("");
     try {
       const response = await post(`${path}/${action}`, body);
-      if (!response.ok) throw new Error();
+      if (!response.ok) {
+        // The view route tells whether access remains. When it does not, the App closes and this error goes with it.
+        if (await lostAccess(response)) reload.current();
+        setError(await failure(response, "No se pudo actualizar la lista."));
+        return;
+      }
       setView(await response.json());
       if (action === "add") setText("");
+      // The view route renders again, so the live view reads what the person sees now.
+      reload.current();
     } catch {
       setError("No se pudo actualizar la lista.");
     } finally {
@@ -260,12 +352,25 @@ export function RunningApp({
     }
   }
 
+  const back = (
+    <a className="ag-btn ag-btn-ghost ag-btn-sm app-back" href="/shell/apps">
+      Volver a tus apps
+    </a>
+  );
+
+  if (lost) {
+    return (
+      <section ref={section} className="app-view" aria-label={title.current ?? "App"} tabIndex={-1}>
+        {back}
+        <Alert tone="destructive" title="Ya no tienes acceso a esta app." />
+      </section>
+    );
+  }
+
   const loading = !view && !access && !unavailable;
   return (
-    <div className="app-view">
-      <a className="ag-btn ag-btn-ghost ag-btn-sm app-back" href="/shell/apps">
-        Volver a tus apps
-      </a>
+    <section ref={section} className="app-view" aria-label={title.current ?? "App"} tabIndex={-1}>
+      {back}
       {view?.private ? (
         <Alert tone="warning" title="App privada. Las apps con datos de fuentes no se pueden compartir." />
       ) : (
@@ -278,18 +383,30 @@ export function RunningApp({
       {unavailable === "missing" && (
         <Alert tone="destructive" title="App no disponible. No tienes permiso para verla o ya no existe." />
       )}
-      {unavailable === "failed" && (
+      {typeof unavailable === "object" && (
         <Alert
           tone="destructive"
-          title="No se pudo abrir la app."
+          title={unavailable.failed}
           action={
-            <Button variant="outline" size="sm" onClick={() => setAttempt((count) => count + 1)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                // Reintentar goes away while the app loads; focus waits on the view's section.
+                section.current?.focus();
+                setAttempt((count) => count + 1);
+              }}
+            >
               Reintentar
             </Button>
           }
         />
       )}
       {error && <Alert tone="destructive" title={error} />}
+      {refreshError && refreshError !== error && <Alert tone="destructive" title={refreshError} />}
+      <p className="ag-sr" role="status">
+        {updates > 0 && <span key={updates}>La lista cambió.</span>}
+      </p>
       {loading && (
         <>
           <p className="ag-hint" role="status">
@@ -335,7 +452,7 @@ export function RunningApp({
           )}
         </>
       )}
-    </div>
+    </section>
   );
 }
 
