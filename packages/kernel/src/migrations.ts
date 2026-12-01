@@ -758,6 +758,9 @@ export const migrations = [
     ALTER TABLE composed_app ADD COLUMN context_requirements TEXT
       CHECK (json_valid(context_requirements) AND json_type(context_requirements) = 'array');
   `,
+  `
+    ALTER TABLE composed_app ADD COLUMN source_query TEXT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

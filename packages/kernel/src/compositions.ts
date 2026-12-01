@@ -42,6 +42,7 @@ type Row = {
   spec: string;
   binding: string | null;
   context_requirements: string | null;
+  source_query: string | null;
   snapshot: string | null;
   app_id: AppId | null;
   resource_id: ResourceId | null;
@@ -107,6 +108,7 @@ export class Compositions {
     source?: {
       binding: SalesBinding;
       snapshot: SalesSnapshot;
+      query: string;
     },
   ) {
     const requirements = requirementsOf(this.db, user.orgId, { kind: "chat", id: chatId });
@@ -122,8 +124,8 @@ export class Compositions {
     const id = randomUUID();
     const inserted = this.db
       .prepare(`
-      INSERT INTO composed_app (org_id, id, chat_id, workspace_id, owner_id, spec, binding, snapshot, context_requirements)
-      SELECT c.org_id, ?, c.id, c.workspace_id, c.owner_id, ?, ?, ?, ?
+      INSERT INTO composed_app (org_id, id, chat_id, workspace_id, owner_id, spec, binding, snapshot, context_requirements, source_query)
+      SELECT c.org_id, ?, c.id, c.workspace_id, c.owner_id, ?, ?, ?, ?, ?
       FROM chat c JOIN workspace w ON w.org_id = c.org_id AND w.id = c.workspace_id AND w.owner_id = c.owner_id
       WHERE c.org_id = ? AND c.id = ? AND c.workspace_id = ? AND c.owner_id = ?
     `)
@@ -133,6 +135,7 @@ export class Compositions {
         source ? JSON.stringify(source.binding) : null,
         source ? JSON.stringify(salesSnapshotSchema.parse(source.snapshot)) : null,
         JSON.stringify(requirements),
+        source?.query ?? null,
         user.orgId,
         chatId,
         workspace,
@@ -224,6 +227,7 @@ export class Compositions {
       resourceId: row.resource_id,
       workspaceId: row.workspace_id,
       binding: row.binding ? (JSON.parse(row.binding) as SalesBinding) : null,
+      query: row.source_query,
       spec: compositionSpecSchema.parse(JSON.parse(row.spec)),
       authorized: () => this.#allowed(user, row),
     };

@@ -198,6 +198,7 @@ export function createChatSources(
       user: Identity,
       workspaceId: string,
       binding: SalesBinding,
+      query: string,
       sessionActive: () => boolean,
       signal: AbortSignal,
     ) {
@@ -210,7 +211,7 @@ export function createChatSources(
         endpoint: source.endpoint,
         credential,
         method: source.method,
-        query: "sales-dashboard",
+        query,
         signal,
         allowed,
         format: "sales-v1",

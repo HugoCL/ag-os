@@ -103,7 +103,7 @@ const inventory = {
   credentialEnv: "AGOS_MCP_CREDENTIAL_TEST",
 };
 
-async function inventoryMcp(t: TestContext, dir: string, result?: () => object) {
+async function inventoryMcp(t: TestContext, dir: string, result?: (query: unknown) => object) {
   const { makeCerts }: { makeCerts(dir: string, hosts: string[]): Buffer } = await import(
     new URL("./tls-proxy.mjs", import.meta.url).href
   );
@@ -132,7 +132,11 @@ async function inventoryMcp(t: TestContext, dir: string, result?: () => object) 
         });
       }
       if (method === "tools/call" && params?.name === inventory.method) {
-        return send(result?.() ?? { content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }] });
+        return send(
+          result?.(params.arguments?.query) ?? {
+            content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }],
+          },
+        );
       }
       return response.writeHead(400).end();
     },
@@ -445,11 +449,16 @@ test("a sales dashboard refreshes only while its owner can read the bound source
   const policyFile = join(dir, "sources.json");
   let calls = 0;
   let revenue = 12345;
-  const { endpoint, caFile } = await inventoryMcp(t, dir, () => {
+  const salesQuery = "Crea un dashboard de ventas solo para la región Norte";
+  const { endpoint, caFile } = await inventoryMcp(t, dir, (query) => {
     calls++;
     return {
       content: [{ type: "text", text: "18 cajas en el norte y 25 cajas en el sur." }],
-      structuredContent: { rows: [{ month: "2026-01", region: "Norte", revenue, target: 15000, orders: 30 }] },
+      structuredContent: {
+        rows: [
+          { month: "2026-01", region: query === salesQuery ? "Norte" : "Todas", revenue, target: 15000, orders: 30 },
+        ],
+      },
     };
   });
   writeFileSync(policyFile, "[]");
@@ -480,7 +489,7 @@ test("a sales dashboard refreshes only while its owner can read the bound source
   assert.match(await earlier.text(), /"references":\[\{"id":"[^"]+","label":"Inventario"/);
   calls = 0;
   const stream = await call(`chats/${chat.id}/messages`, {
-    prompt: "Crea un dashboard de ventas",
+    prompt: salesQuery,
     sourceIds: [sales.id],
     requestId: "dashboard",
   });
@@ -495,7 +504,9 @@ test("a sales dashboard refreshes only while its owner can read the bound source
   assert.equal(calls, 1);
   revenue = 24680;
   assert.equal((await call(`${view}/refresh`, {}, stranger)).status, 404);
-  assert.match(await (await call(`${view}/refresh`, {})).text(), /24680/);
+  const refreshed = await (await call(`${view}/refresh`, {})).text();
+  assert.match(refreshed, /24680/);
+  assert.match(refreshed, /"region":"Norte"/);
   assert.equal(calls, 2);
   writeFileSync(policyFile, JSON.stringify([sales]));
   for (const response of [await call(view), await call(`${view}/refresh`, {})]) {

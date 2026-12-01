@@ -609,10 +609,14 @@ export function createShell(
             if (!authorized()) return denied();
             if (action === "refresh") {
               if (!opened.binding || Object.keys(body).length) return response.writeHead(400).end();
+              if (opened.query === null) {
+                return sendJson(response, 409, { error: "Crea un borrador nuevo para actualizar esta fuente." });
+              }
               const next = await sources.refreshSales(
                 user,
                 opened.workspaceId,
                 opened.binding,
+                opened.query,
                 authorized,
                 AbortSignal.timeout(5_000),
               );
@@ -1100,7 +1104,7 @@ export function createShell(
                 const draft =
                   sales &&
                   oidc.sessionActive(session) &&
-                  compositions.create(user, chatId, started.chat.workspaceId, spec, sales);
+                  compositions.create(user, chatId, started.chat.workspaceId, spec, { ...sales, query: parsed.prompt });
                 if (!draft) throw new Error("Fuente no disponible.");
                 return draft;
               },
