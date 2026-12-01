@@ -236,32 +236,72 @@ export function createLiveViews(deps: LiveDeps) {
   };
 }
 
-/** The live views of this tab. */
-export const liveViews = createLiveViews({
-  fetch: (...args) => fetch(...args),
+export type LoadTimers = Pick<LiveDeps, "setTimeout" | "clearTimeout">;
+
+const globalTimers: LoadTimers = {
   setTimeout: (run, ms) => setTimeout(run, ms),
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-});
+};
+
+/** The live views of this tab. */
+export const liveViews = createLiveViews({ fetch: (...args) => fetch(...args), ...globalTimers });
+
+/**
+ * How long a reload that the live view asks for waits after a failed load: doubling per failed load in a row, from the
+ * first to the last. A view whose render keeps failing would otherwise reload for as long as the tab stays open.
+ */
+export const staleWaitMs = { first: 1_000, last: 60_000 };
 
 /**
  * Runs `load` one at a time. A call during a load queues one more, so the last load always follows the last change.
- * `load` shows its own errors, and a load that fails still runs the one queued during it. The queue stops once
- * `mounted` says the view is gone.
+ * `load` shows its own errors and resolves whether it worked. A load that fails still runs the one queued during it.
+ * The queue stops once `mounted` says the view is gone.
+ *
+ * `now` is a load that the person started, and it never waits. `stale` is one that the live view asked for. After a
+ * failed load it waits, and a load that works ends the wait.
  */
-export function serialLoads(load: () => Promise<void>, mounted: () => boolean) {
+export function serialLoads(load: () => Promise<boolean>, mounted: () => boolean, timers: LoadTimers = globalTimers) {
   let loading = false;
-  let again = false;
-  return async () => {
-    if (loading) {
-      again = true;
-      return;
-    }
+  let queued: "now" | "stale" | null = null;
+  let failures = 0;
+  let wait: unknown = null;
+
+  async function run() {
+    // A load that starts now reads the change that the wait was for.
+    if (wait !== null) timers.clearTimeout(wait);
+    wait = null;
     loading = true;
     do {
-      again = false;
+      queued = null;
       // A load that fails has shown its error. A change that came during it still gets its load.
-      await load().catch(() => {});
-    } while (again && mounted());
+      const ok = await load().catch(() => false);
+      failures = ok ? 0 : failures + 1;
+    } while ((queued === "now" || (queued === "stale" && !failures)) && mounted());
     loading = false;
+    if (queued === "stale" && mounted()) later();
+    queued = null;
+  }
+
+  function later() {
+    if (wait !== null) return;
+    wait = timers.setTimeout(
+      () => {
+        wait = null;
+        if (mounted()) void run();
+      },
+      Math.min(staleWaitMs.first * 2 ** (failures - 1), staleWaitMs.last),
+    );
+  }
+
+  return {
+    async now() {
+      if (loading) queued = "now";
+      else await run();
+    },
+    stale() {
+      if (loading) queued ??= "stale";
+      else if (failures) later();
+      else void run();
+    },
   };
 }

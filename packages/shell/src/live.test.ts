@@ -327,11 +327,11 @@ test("serverEvents reads events split across chunks and skips keepalives", async
 test("a load that fails still runs the one that a change queued during it, and a gone view runs none", async () => {
   const runs: string[] = [];
   let mounted = true;
-  const pending: { resolve: () => void; reject: (error: Error) => void }[] = [];
-  const load = serialLoads(
+  const pending: { resolve: (ok: boolean) => void; reject: (error: Error) => void }[] = [];
+  const { now: load } = serialLoads(
     () => {
       runs.push("load");
-      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const { promise, resolve, reject } = Promise.withResolvers<boolean>();
       pending.push({ resolve, reject });
       return promise;
     },
@@ -344,7 +344,7 @@ test("a load that fails still runs the one that a change queued during it, and a
   pending[0]?.reject(new Error("offline"));
   await tick();
   assert.equal(runs.length, 2, "the queued load runs after the failed one");
-  pending[1]?.resolve();
+  pending[1]?.resolve(true);
   await tick();
   assert.equal(runs.length, 2, "two calls during one load queue one more, not two");
   // The control: once the view is gone, a queued load does not run.
@@ -354,4 +354,111 @@ test("a load that fails still runs the one that a change queued during it, and a
   pending[2]?.reject(new Error("offline"));
   await tick();
   assert.equal(runs.length, 3);
+});
+
+/** `serialLoads` over loads that wait in `pending` until the test settles them, and timers the test fires. */
+function loadsFixture() {
+  const pending: ((ok: boolean) => void)[] = [];
+  const timers: { run: () => void; ms: number }[] = [];
+  let mounted = true;
+  const loads = serialLoads(
+    () => {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      pending.push(resolve);
+      return promise;
+    },
+    () => mounted,
+    {
+      setTimeout: (run, ms) => {
+        const timer = { run, ms };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeout: (handle) => {
+        const index = timers.indexOf(handle as (typeof timers)[number]);
+        if (index !== -1) timers.splice(index, 1);
+      },
+    },
+  );
+  return {
+    loads,
+    pending,
+    timers,
+    /** Settles the last load and lets the queue go on. */
+    settle: async (ok: boolean) => {
+      pending.at(-1)?.(ok);
+      await tick();
+    },
+    fire: async () => {
+      timers.shift()?.run();
+      await tick();
+    },
+    unmount: () => {
+      mounted = false;
+    },
+  };
+}
+
+test("a stale after failed loads waits 1 s, then twice as long per failed load up to 60 s, and a load that works resets it", async () => {
+  const f = loadsFixture();
+  void f.loads.now();
+  await f.settle(false);
+  const waits: number[] = [];
+  for (let failed = 1; failed <= 8; failed++) {
+    f.loads.stale();
+    assert.equal(f.pending.length, failed, "the stale waits instead of loading");
+    waits.push(f.timers[0]?.ms ?? 0);
+    await f.fire();
+    assert.equal(f.pending.length, failed + 1, "the wait ends in one load");
+    await f.settle(false);
+  }
+  assert.deepEqual(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+  // A load that works resets the wait, so the next stale reloads at once.
+  f.loads.stale();
+  await f.fire();
+  await f.settle(true);
+  f.loads.stale();
+  assert.equal(f.timers.length, 0);
+  assert.equal(f.pending.length, 11);
+});
+
+test("without a failed load, a stale reloads at once", async () => {
+  // The control of the test above.
+  const f = loadsFixture();
+  void f.loads.now();
+  await f.settle(true);
+  f.loads.stale();
+  assert.equal(f.timers.length, 0);
+  assert.equal(f.pending.length, 2);
+});
+
+test("a stale during a load that fails waits, and a load the person starts never waits", async () => {
+  const f = loadsFixture();
+  void f.loads.now();
+  f.loads.stale();
+  await f.settle(false);
+  assert.equal(f.pending.length, 1, "the stale queued during the failed load waits");
+  assert.deepEqual(
+    f.timers.map((timer) => timer.ms),
+    [1_000],
+  );
+  f.loads.stale();
+  f.loads.stale();
+  assert.equal(f.timers.length, 1, "stales during a wait share it");
+  // The person's load runs at once and covers the change, so the wait goes.
+  void f.loads.now();
+  assert.equal(f.pending.length, 2);
+  assert.equal(f.timers.length, 0);
+  // A load the person starts during a failing load still runs right after it, as before.
+  void f.loads.now();
+  await f.settle(false);
+  assert.equal(f.pending.length, 3);
+  assert.equal(f.timers.length, 0);
+  // A wait that ends after the view is gone loads nothing.
+  f.loads.stale();
+  await f.settle(false);
+  assert.equal(f.timers.length, 1);
+  f.unmount();
+  await f.fire();
+  assert.equal(f.pending.length, 3);
 });

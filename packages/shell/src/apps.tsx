@@ -228,15 +228,20 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       const fallback = shown.current ? "No se pudo actualizar la lista." : "No se pudo abrir la app.";
       const show = shown.current ? setRefreshError : setError;
       show(response ? await failure(response, fallback) : fallback);
+      return false;
     }
 
     // One load at a time. A `stale` during a load queues one more, so the last load always follows the last change.
-    const load = serialLoads(
+    // After a failed load a `stale` waits, so a render that keeps failing does not reload in a loop.
+    const loads = serialLoads(
       async () => {
         try {
           const live = watch?.live();
           const response = await fetch(live ? `${path}?live=${live}` : path, { signal: controller.signal });
-          if (shown.current && (await lostAccess(response))) return lose();
+          if (shown.current && (await lostAccess(response))) {
+            lose();
+            return true;
+          }
           if (!response.ok) return await failed(response);
           const next = (await response.json()) as Checklist;
           // A reload that changes what is on screen came from someone else. Assistive tech hears it once.
@@ -246,22 +251,24 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
           if (!shown.current) setError("");
           setRefreshError("");
           shown.current = true;
+          return true;
         } catch {
           if (!controller.signal.aborted) await failed();
+          return false;
         }
       },
       () => !controller.signal.aborted,
     );
 
-    reload.current = () => void load();
+    reload.current = () => void loads.now();
     void fetch(`${path}/access`, { signal: controller.signal })
       .then(async (response) => {
         if (response.status === 404) {
           setError("App no disponible. No tienes permiso para verla o ya no existe.");
         } else if (response.status === 204) {
           // A preview refreshes when its state changes. A published App is served by its own origin instead.
-          watch = liveViews.watch(id, { reload: () => void load(), lost: lose });
-          await load();
+          watch = liveViews.watch(id, { reload: loads.stale, lost: lose });
+          await loads.now();
         } else if (response.ok) {
           setAccess(await response.json());
         } else {
