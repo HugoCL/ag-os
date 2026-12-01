@@ -577,7 +577,9 @@ export function SharedBlueprint({ id, loginPath, brand }: { id: string; loginPat
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState("");
+  /** `transient` is a network error or a 5xx: the same request ID can be sent again, and installs at most once. */
+  const [failure, setFailure] = useState<{ message: string; transient: boolean }>();
+  const submit = useRef<HTMLButtonElement>(null);
   const path = `/shell/api/shared-blueprints/${id}`;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reintentar bumps `attempt` to load the Blueprint again.
@@ -606,11 +608,10 @@ export function SharedBlueprint({ id, loginPath, brand }: { id: string; loginPat
     return () => controller.abort();
   }, [path, attempt]);
 
-  async function install(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function install() {
     if (busy) return;
     setBusy(true);
-    setFailure("");
+    setFailure(undefined);
     const fallback = "No se pudo instalar la app.";
     try {
       const response = await fetch(`${path}/install`, {
@@ -620,11 +621,13 @@ export function SharedBlueprint({ id, loginPath, brand }: { id: string; loginPat
       });
       if (response.status === 401) return setView("signed-out");
       if (response.status === 404) return setView("denied");
-      if (!response.ok) return setFailure(await errorMessage(response, fallback));
+      if (!response.ok) {
+        return setFailure({ message: await errorMessage(response, fallback), transient: response.status >= 500 });
+      }
       const { appId } = (await response.json()) as { appId: string };
       window.location.assign(`/shell/apps/${appId}`);
     } catch {
-      setFailure(fallback);
+      setFailure({ message: fallback, transient: true });
     } finally {
       setBusy(false);
     }
@@ -645,7 +648,13 @@ export function SharedBlueprint({ id, loginPath, brand }: { id: string; loginPat
           <p className="ag-label">Blueprint compartido</p>
           <BlueprintDetails spec={view} />
           <p>La copia tendrá sus propias tareas y no cambiará la app original.</p>
-          <form className="shared-install" onSubmit={(event) => void install(event)}>
+          <form
+            className="shared-install"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void install();
+            }}
+          >
             {workspaces.length > 0 ? (
               <Field label="Espacio de trabajo">
                 <Select
@@ -661,8 +670,28 @@ export function SharedBlueprint({ id, loginPath, brand }: { id: string; loginPat
             ) : (
               <p className="ag-hint">Se creará un espacio de trabajo para tu copia.</p>
             )}
-            {failure && <Alert tone="destructive" title={failure} />}
-            <Button type="submit" loading={busy} aria-disabled={busy || undefined}>
+            {failure && (
+              <Alert
+                tone="destructive"
+                title={failure.message}
+                action={
+                  failure.transient && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        // Reintentar goes away while the install runs; focus waits on the install button.
+                        submit.current?.focus();
+                        void install();
+                      }}
+                    >
+                      Reintentar
+                    </Button>
+                  )
+                }
+              />
+            )}
+            <Button ref={submit} type="submit" loading={busy} aria-disabled={busy || undefined}>
               {busy ? "Instalando…" : "Instalar copia"}
             </Button>
           </form>
