@@ -3250,3 +3250,54 @@ test("a late schedule catch-up leaves a full minute before the next run", async 
   assert.ok(newer && older);
   assert.equal(Date.parse(newer.createdAt) - Date.parse(older.createdAt), 60_000);
 });
+
+test("a schedule deferred only by the one-minute floor fires with its original time and loses no turn", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const { store, org, workspace, db } = fixture(t, () => now);
+  const flow = store.flows.create(
+    org,
+    workspace.id,
+    "Minutos",
+    triggered({ kind: "trigger.schedule", cron: "* * * * *" }),
+  );
+  await store.flows.enable(org, flow.id);
+  const scheduled = () =>
+    db
+      .prepare("SELECT scheduled_at FROM flow_run WHERE flow_id = ? ORDER BY scheduled_at")
+      .all(flow.id)
+      .map((row) => (row.scheduled_at as number) - start);
+  // The 00:01 turn runs 59 seconds late, so the floor holds the 00:02 turn until 00:02:59.002.
+  now = start + 60_000 + 59_002;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  now = start + 2 * 60_000 + 1;
+  await store.flows.pump();
+  now = start + 2 * 60_000 + 59_001;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000]);
+  // The next scan after the floor opens crosses the 00:03 boundary. The held 00:02 turn must still run.
+  now = start + 3 * 60_000 + 2;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+  // The same scan again starts nothing, and the unique key refuses a second run of that time.
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000]);
+  assert.throws(
+    () =>
+      db
+        .prepare(
+          `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at, scheduled_at)
+           SELECT org_id, 'duplicate', flow_id, version, workspace_id, 'active', 'null', 0, 0, scheduled_at
+           FROM flow_run WHERE flow_id = ? AND scheduled_at = ?`,
+        )
+        .run(flow.id, start + 2 * 60_000),
+    /UNIQUE/,
+  );
+  // The 00:03 turn is held in turn and runs once the floor opens again.
+  now = start + 4 * 60_000 + 2;
+  await store.flows.pump();
+  assert.deepEqual(scheduled(), [60_000, 2 * 60_000, 3 * 60_000]);
+  assert.equal(store.listAudit(org, { kind: "flow.schedule.skipped" }).length, 0);
+});

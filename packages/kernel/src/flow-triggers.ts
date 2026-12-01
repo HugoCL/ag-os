@@ -25,6 +25,8 @@ export type TriggerHost = {
   spec(orgId: OrgId, flowId: string, version: number): FlowSpec;
 };
 
+const heldKey = (flow: TriggeredFlow) => `${flow.orgId}\0${flow.id}\0${flow.version}`;
+
 /**
  * The trigger clock of ADR 0020. A cursor per enabled flow version says how far a trigger has read. A schedule
  * cursor is a UTC minute and a change cursor is an audit sequence. Each scan starts runs and moves a cursor in one
@@ -36,6 +38,12 @@ export class FlowTriggers {
   #hashes: ChangeHashes;
   #now: () => number;
   #host: TriggerHost;
+  /**
+   * The turn of a schedule that the one-minute floor holds back while the kernel runs, by flow version. It is only
+   * remembered while it is the single turn due, so a wait of one minute loses no turn. A restart forgets it, and
+   * the downtime rule of the scan then applies. A turn at or before the cursor is stale.
+   */
+  #held = new Map<string, number>();
 
   constructor(db: DatabaseSync, audit: Audit, hashes: ChangeHashes, now: () => number, host: TriggerHost) {
     this.#db = db;
@@ -100,7 +108,21 @@ export class FlowTriggers {
     const { count, latest } = dueSchedule(trigger.cron, flow.cursor, minute);
     if (latest !== undefined) {
       const room = this.#host.hasRunRoom(flow);
-      if (room && lastScheduledRunAt !== null && now - lastScheduledRunAt < MINUTE_MS) return;
+      const key = heldKey(flow);
+      const held = this.#held.get(key);
+      if (room && lastScheduledRunAt !== null && now - lastScheduledRunAt < MINUTE_MS) {
+        if (count === 1 && (held === undefined || held <= flow.cursor)) this.#held.set(key, latest);
+        return;
+      }
+      if (room && held !== undefined && held > flow.cursor && held < latest) {
+        // A turn that only the floor deferred keeps its own time. Later turns wait for their own scans.
+        this.#host.enqueue(flow, spec, "null", now, { kind: "schedule", at: held });
+        this.#db
+          .prepare("UPDATE flow SET last_scheduled_run_at = ? WHERE org_id = ? AND id = ?")
+          .run(now, flow.orgId, flow.id);
+        this.#moveCursor(flow, held);
+        return;
+      }
       if (count > 1) {
         this.#audit.append(
           flow.orgId,
@@ -185,6 +207,9 @@ export class FlowTriggers {
   }
 
   #moveCursor(flow: TriggeredFlow, cursor: number): void {
+    const key = heldKey(flow);
+    const held = this.#held.get(key);
+    if (held !== undefined && held <= cursor) this.#held.delete(key);
     this.#db
       .prepare("UPDATE flow_trigger SET cursor = ? WHERE org_id = ? AND flow_id = ? AND version = ?")
       .run(cursor, flow.orgId, flow.id, flow.version);
