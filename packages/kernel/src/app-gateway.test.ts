@@ -33,8 +33,9 @@ const runs: {
   /** Lets the refusal of that write propagate out of the App, as an App that does not catch it does. */
   propagateRefusal: boolean;
   attempts: string[];
-  /** Holds a `add` in flight until it is released. */
+  /** Holds the selected method in flight until it is released. */
   hold: Promise<void> | undefined;
+  holdMethod: string;
   holding: number;
   /** The binding that the fake App calls: `NOTES` for the notes App, `ITEMS` for a checklist. */
   binding: string;
@@ -45,6 +46,7 @@ const runs: {
   propagateRefusal: false,
   attempts: [],
   hold: undefined,
+  holdMethod: "add",
   holding: 0,
   binding: "NOTES",
 };
@@ -74,7 +76,7 @@ const driver: RuntimeDriver = {
             if (runs.propagateRefusal && attempt.status === "error")
               throw new GuestError(attempt.code, attempt.message);
           }
-          if (method === "add" && runs.hold) {
+          if (method === runs.holdMethod && runs.hold) {
             runs.holding++;
             await runs.hold;
           }
@@ -720,23 +722,71 @@ test("a read_only_caller refusal that the App lets propagate reaches the Shell w
   assert.equal((await view()).status, 200, "control: the same view answers when the App writes nothing");
 });
 
-/** Holds an `add` in flight, so that the next write of the App waits in the gate. */
-function holdWrites(t: TestContext) {
+/** Holds an App method in flight until the test releases it. */
+function holdInvocation(t: TestContext, method = "add") {
   const release = Promise.withResolvers<void>();
   runs.hold = release.promise;
+  runs.holdMethod = method;
   runs.holding = 0;
   t.after(() => {
     runs.hold = undefined;
+    runs.holdMethod = "add";
     release.resolve();
   });
   return release.resolve;
 }
 
+test("the App Gateway withholds a read-only result after logout", async (t) => {
+  const g = await setup(t);
+  const first = await g.open(NOTES, OWNER);
+  const second = await g.open(NOTES, OWNER, first.control);
+  const added = await g.app(NOTES, "/.agos/api/add", first.cookie, {
+    method: "POST",
+    origin: NOTES,
+    body: { text: "nota privada" },
+  });
+  assert.equal(added.status, 200);
+  const list = (cookie: string) => g.app(NOTES, "/.agos/api/list", cookie);
+  const release = holdInvocation(t, "list");
+  const reading = list(first.cookie);
+  while (runs.holding < 1) await setImmediate();
+  const logout = await g.app(NOTES, "/.agos/logout", first.cookie, { method: "POST", origin: NOTES });
+  release();
+  assert.equal(logout.status, 200);
+  const refused = await reading;
+  const control = await list(second.cookie);
+  assert.equal(control.status, 200);
+  assert.deepEqual(JSON.parse(control.body), ["nota privada"]);
+  assert.equal(refused.status, 401);
+  assert.doesNotMatch(refused.body, /nota privada/);
+});
+
+test("the Shell withholds a view when its App is published during the invocation", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  const cookie = await g.signIn(OWNER);
+  const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
+  assert.deepEqual(JSON.parse((await view()).body), { title: "Lista", items: [] });
+  assert.ok(g.shellAppId);
+  const release = holdInvocation(t, "view");
+  const reading = view();
+  while (runs.holding < 1) await setImmediate();
+  const store = new Store(g.db);
+  try {
+    store.appAccess.publish(store.localOrg(), new Map([[NOTES, g.shellAppId]]));
+  } finally {
+    await store.close();
+    release();
+  }
+  const refused = await reading;
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body, "");
+});
+
 test("the App Gateway asks again for the session when a POST that waited in the gate starts", async (t) => {
   const g = await setup(t);
   const first = await g.open(NOTES, OWNER);
   const second = await g.open(NOTES, OWNER, first.control);
-  const release = holdWrites(t);
+  const release = holdInvocation(t);
   const post = (cookie: string, text: string) =>
     g.app(NOTES, "/.agos/api/add", cookie, { method: "POST", origin: NOTES, body: { text } });
   const writing = post(first.cookie, "lenta");
@@ -768,7 +818,7 @@ test("the Shell asks again for the session when a POST that waited in the gate s
       "POST",
       JSON.stringify({ text }),
     );
-  const release = holdWrites(t);
+  const release = holdInvocation(t);
   const writing = post(first, "lenta");
   while (runs.holding < 1) await setImmediate();
   const queued = post(second, "tarde");
@@ -790,7 +840,7 @@ test("RPC asks again for the token when an invoke that waited in the gate starts
   const first = (await g.rpc({ authorization: `Bearer ${kept.token}` })) as unknown as Api;
   const second = (await g.rpc({ authorization: `Bearer ${revoked.token}` })) as unknown as Api;
   const { id } = await first.startApp(g.appId as AppId);
-  const release = holdWrites(t);
+  const release = holdInvocation(t);
   const writing = Promise.resolve(first.invoke(id, "add", ["lenta"]));
   while (runs.holding < 1) await setImmediate();
   const queued = Promise.resolve(second.invoke(id, "add", ["tarde"]));

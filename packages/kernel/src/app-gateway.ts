@@ -363,22 +363,22 @@ export function createAppGateway(options: {
     const current = writing ? access.authorize(origin, value) : grant;
     if (current === "invalid") return refuse(401, "session");
     if (current === "not_owner") return refuse(403, "not_owner");
+    const authorize = (): AccessDecision => {
+      const now = access.authorize(origin, value);
+      if (now === "invalid") return { status: "denied", code: "session", message: "La sesión ya no es válida." };
+      if (now === "not_owner") return { status: "denied", code: "not_owner", message: "No tienes acceso a esta app." };
+      return { status: "allowed", level: "owner" };
+    };
     let result: JsonValue;
     try {
       // Rendering is read-only for every actor, the owner included. Writes go only through the POST operations.
       result = await run(current, url.pathname.slice("/.agos/api/".length), args, {
         expireWhenIdle: checklist,
         readOnly: operation.readOnly === true,
-        // The session may end while the request waits for the App or runs. The kernel asks again before it starts and
-        // before each write, and the denial is the one that this route gives.
-        access: (): AccessDecision => {
-          const now = access.authorize(origin, value);
-          if (now === "invalid") return { status: "denied", code: "session", message: "La sesión ya no es válida." };
-          if (now === "not_owner")
-            return { status: "denied", code: "not_owner", message: "No tienes acceso a esta app." };
-          return { status: "allowed", level: "owner" };
-        },
+        access: authorize,
       });
+      const final = authorize();
+      if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
     } catch (error) {
       if (error instanceof AccessDeniedError) return refuse(error.code === "not_owner" ? 403 : 401, error.code);
       if (error instanceof AppBusyError) {

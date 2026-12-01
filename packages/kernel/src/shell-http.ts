@@ -447,24 +447,23 @@ export function createShell(
             return response.writeHead(400).end();
           }
         }
+        const authorize = (): AccessDecision => {
+          if (!oidc.sessionActive(session)) return { status: "denied", code: "session", message: SESSION_ENDED };
+          if (!appDrafts.app(user, app.id)) return { status: "denied", code: "unavailable", message: APP_UNAVAILABLE };
+          if (appAccess.published(user.orgId, app.id)) {
+            return { status: "denied", code: "published", message: "La app está publicada." };
+          }
+          return { status: "allowed", level: "owner" };
+        };
         try {
           // Rendering is read-only for every actor, the owner included. Writes go only through the POST routes.
           const result = await run(user, app.id, method, args, {
             expireWhenIdle: true,
             readOnly: method === "view",
-            // The session may end, or the App may be published, while the request waits for the App or runs. The
-            // kernel asks again before it starts and before each write, and the denial is the one this route gives.
-            access: (): AccessDecision => {
-              if (!oidc.sessionActive(session)) return { status: "denied", code: "session", message: SESSION_ENDED };
-              if (!appDrafts.app(user, app.id))
-                return { status: "denied", code: "unavailable", message: APP_UNAVAILABLE };
-              if (appAccess.published(user.orgId, app.id)) {
-                return { status: "denied", code: "published", message: "La app está publicada." };
-              }
-              return { status: "allowed", level: "owner" };
-            },
+            access: authorize,
           });
-          if (!oidc.sessionActive(session)) return response.writeHead(401).end();
+          const final = authorize();
+          if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
           return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
         } catch (error) {
           if (error instanceof AccessDeniedError) {
