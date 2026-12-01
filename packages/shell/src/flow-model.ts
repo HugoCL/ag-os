@@ -330,7 +330,7 @@ export function constantDraft(value: unknown): { type: ConstantType; text: strin
   return { type: "json", text: JSON.stringify(value ?? null) };
 }
 
-type Json = Extract<FlowArgument, { constant: unknown }>["constant"];
+export type Json = Extract<FlowArgument, { constant: unknown }>["constant"];
 
 /** The JSON value the owner typed, or `undefined` when the text is not one of that type. */
 export function constantValue(type: ConstantType, text: string): Json | undefined {
@@ -499,7 +499,8 @@ export function nodeSummary(node: FlowNode, apps: readonly FlowApp[]): string {
         ? `Claves: ${node.watch.keys.join(", ")}`
         : `Tablas: ${node.watch.tables.join(", ")}`;
     case "app.invoke": {
-      const app = apps.find((item) => item.id === node.appId)?.name ?? (node.appId ? "App sin nombre" : "Sin app");
+      const app =
+        apps.find((item) => item.id === node.appId)?.name ?? (node.appId ? "App sin nombre" : "Elige una app");
       return node.method ? `${app} · ${node.method}` : app;
     }
     case "branch":

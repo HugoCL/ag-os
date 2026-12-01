@@ -1,7 +1,7 @@
 import { defaultPreset, presets } from "virtual:ag-os-theme";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
@@ -73,6 +73,10 @@ type ShellMessage = UIMessage<unknown, { sources: SourceParts }>;
 const textOf = (message: ShellMessage) => message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 
 const agentsPath = destinationPath({ kind: "agents" });
+const flowsPath = destinationPath({ kind: "flows" });
+// Flujos loads on its first visit, so the chat does not download the canvas.
+const FlowList = lazy(() => import("./flows").then((module) => ({ default: module.FlowList })));
+const FlowEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowEditor })));
 const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });
 
 const viewHere = (navigation: number) => viewAt(window.location.pathname, window.location.search, navigation);
@@ -766,7 +770,10 @@ function Shell() {
               ) : undefined
             }
             logo={brand.logo}
-            views={[{ id: "agents", title: "Agentes", href: agentsPath }]}
+            views={[
+              { id: "agents", title: "Agentes", href: agentsPath },
+              { id: "flows", title: "Flujos", href: flowsPath },
+            ]}
             chats={railChats}
             apps={railApps}
             current={current.row}
@@ -797,6 +804,20 @@ function Shell() {
         {logoutAlert}
         {destination.kind === "agents" ? (
           <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
+        ) : destination.kind === "flows" || destination.kind === "flow" ? (
+          <Suspense
+            fallback={
+              <p role="status" className="ag-hint">
+                Cargando Flujos…
+              </p>
+            }
+          >
+            {destination.kind === "flows" ? (
+              <FlowList key={workspaceId ?? ""} workspaceId={workspaceId} onOpen={(id) => go(`${flowsPath}/${id}`)} />
+            ) : (
+              <FlowEditor key={destination.flowId} flowId={destination.flowId} onBack={() => go(flowsPath)} />
+            )}
+          </Suspense>
         ) : destination.kind === "apps" ? (
           <AppList
             apps={apps}

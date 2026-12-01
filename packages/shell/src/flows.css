@@ -1,0 +1,475 @@
+/* Flujos. The canvas needs more than the reading column; it stays one column beside the rail. */
+@media (min-width: 901px) {
+  .ag-shell-body:has(.flow-editor) {
+    max-width: 75rem;
+  }
+}
+
+.flows {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.flows h2 {
+  margin: 0;
+  font: 600 1.5rem / 1.2 var(--font-heading);
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.flows-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.flows-header > div:first-child {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 40rem;
+}
+.flows-empty {
+  padding: var(--space-6) 0;
+}
+
+.flow-rows {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  color: var(--foreground);
+  text-decoration: none;
+  transition: border-color 0.15s;
+}
+.flow-row:hover {
+  border-color: var(--ring);
+}
+.flow-row:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.flow-row-name {
+  min-width: 0;
+  font: 600 0.9375rem / 1.4 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+.flow-row-meta,
+.flow-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+.flow-state {
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-title {
+  display: grid;
+  gap: var(--space-1);
+}
+.flow-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  justify-self: start;
+  color: var(--muted-foreground);
+  font: 500 0.8125rem / 1.4 var(--font-sans);
+  text-decoration: none;
+}
+.flow-back:hover {
+  color: var(--foreground);
+}
+.flow-back-icon {
+  transform: scaleX(-1);
+}
+.flow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.flow-notice {
+  margin: 0;
+}
+
+.flow-canvas-view {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+  min-width: 0;
+}
+.flow-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.flow-canvas {
+  min-height: 22rem;
+  max-height: 70dvh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background-color: var(--muted);
+  background-image: radial-gradient(
+    circle,
+    color-mix(in oklab, var(--muted-foreground) 28%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 16px 16px;
+  overscroll-behavior: contain;
+}
+.flow-canvas svg {
+  display: block;
+  touch-action: none;
+}
+
+.flow-edge path {
+  fill: none;
+  stroke: var(--muted-foreground);
+  stroke-width: 1.5;
+}
+.flow-arrow {
+  fill: var(--muted-foreground);
+}
+.flow-edge-label {
+  display: flex;
+  justify-content: center;
+  height: 100%;
+  align-items: center;
+}
+.flow-edge-label span {
+  padding: 0.0625rem 0.4375rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--card);
+  color: var(--foreground);
+  font: 500 0.6875rem / 1.4 var(--font-sans);
+  white-space: nowrap;
+}
+
+.flow-node {
+  cursor: grab;
+  outline: none;
+}
+.flow-node:active {
+  cursor: grabbing;
+}
+.flow-node-box {
+  fill: var(--card);
+  stroke: var(--border);
+  stroke-width: 1;
+  transition: stroke 0.15s;
+}
+.flow-node:hover .flow-node-box {
+  stroke: var(--muted-foreground);
+}
+.flow-node[data-selected] .flow-node-box {
+  stroke: var(--foreground);
+  stroke-width: 1.5;
+}
+.flow-node:focus-visible .flow-node-box {
+  stroke: var(--ring);
+  stroke-width: 2.5;
+}
+/* An invalid node has a dashed edge and a flag, so the error does not rest on the red alone. */
+.flow-node[data-invalid] .flow-node-box {
+  stroke: var(--destructive);
+  stroke-dasharray: 5 3;
+  stroke-width: 1.5;
+}
+.flow-node-body {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  height: 100%;
+  padding: 0.625rem 0.75rem;
+  color: var(--card-foreground);
+  pointer-events: none;
+  user-select: none;
+}
+.flow-node-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+  color: var(--secondary-foreground);
+}
+.flow-node-text {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+}
+.flow-node-kind {
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font: 500 0.65625rem / 1.4 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-node-id {
+  overflow: hidden;
+  font: 600 0.875rem / 1.35 var(--font-sans);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-node-summary {
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font: 400 0.75rem / 1.4 var(--font-sans);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-node-flag {
+  flex: none;
+  color: var(--destructive);
+}
+.flow-node-error {
+  align-items: flex-start;
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+.flow-node-error .ag-icon {
+  margin-top: 0.0625rem;
+}
+
+/* At wide widths a node's settings open as a sheet on the right; at narrow ones the Dialog docks to the bottom. */
+@media (min-width: 721px) {
+  .ag-dialog.flow-sheet {
+    width: min(28rem, 100%);
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0 0 0 auto;
+    border-width: 0 0 0 1px;
+    border-radius: var(--radius-xl) 0 0 var(--radius-xl);
+  }
+}
+.flow-sheet .ag-dialog-footer {
+  position: sticky;
+  bottom: 0;
+  padding-top: var(--space-4);
+  background: var(--card);
+}
+.flow-form {
+  display: grid;
+  gap: var(--space-4);
+}
+.flow-group {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  min-width: 0;
+}
+.flow-group legend {
+  padding: 0 var(--space-1);
+}
+.flow-group > .ag-btn {
+  justify-self: start;
+}
+.flow-links {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-links li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font: 500 0.875rem / 1.4 var(--font-sans);
+}
+.flow-links li > span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.flow-inline {
+  display: flex;
+  gap: var(--space-2);
+}
+.flow-inline > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.flow-argument {
+  display: grid;
+  gap: var(--space-2);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.flow-argument-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.flow-argument-name {
+  font: 600 0.8125rem / 1.4 var(--font-sans);
+}
+.flow-constant {
+  display: grid;
+  grid-template-columns: minmax(7rem, 2fr) 3fr;
+  gap: var(--space-2);
+  align-items: start;
+}
+.flow-mono {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+
+.flow-runs {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+}
+.flow-runs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.flow-runs-head h3 {
+  margin: 0;
+  font: 600 1rem / 1.3 var(--font-heading);
+}
+.flow-run-rows {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-run-row {
+  display: grid;
+  grid-template-columns: minmax(7rem, 1fr) auto minmax(0, auto) auto;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  color: var(--foreground);
+  font: 400 0.875rem / 1.4 var(--font-sans);
+  text-align: start;
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.flow-run-row:hover {
+  border-color: var(--ring);
+}
+.flow-run-row:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.flow-run-row[aria-expanded="true"] {
+  border-color: var(--foreground);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.flow-run-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+.flow-run-row time,
+.flow-run-version {
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 560px) {
+  .flow-run-row {
+    grid-template-columns: 1fr auto;
+  }
+}
+.flow-run {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--foreground);
+  border-top: 0;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  background: var(--card);
+}
+.flow-steps {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-step {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+.flow-step:last-child {
+  border-bottom: 0;
+}
+.flow-step p {
+  margin: 0;
+}
+.flow-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.flow-step-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font: 600 0.875rem / 1.4 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+.flow-step[data-state="skipped"] .flow-step-title {
+  color: var(--muted-foreground);
+}
+.flow-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+}
+.flow-output summary {
+  width: fit-content;
+  color: var(--muted-foreground);
+  font: 500 0.8125rem / 1.4 var(--font-sans);
+  cursor: pointer;
+}
+.flow-output pre {
+  max-height: 16rem;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3);
+  overflow: auto;
+  border-radius: var(--radius);
+  background: var(--code);
+  color: var(--code-foreground);
+  font: 400 0.75rem / 1.5 var(--font-mono);
+}
