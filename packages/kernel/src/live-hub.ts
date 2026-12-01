@@ -13,16 +13,12 @@ export const LIVE_RECHECK_MS = 60_000;
 /** How often the hub asks whether the session of each stream is still active. Expiry has no event. */
 export const LIVE_SESSION_SWEEP_MS = 5_000;
 
-/** Why a live view ended. The browser shows one text for all of them. The audit log keeps the reason. */
-export type LiveEndReason =
+/** Why a person lost a live view. The browser shows one text for all of them, and the audit log keeps the reason. */
+export type LiveLossReason =
   | "session_ended"
   | "signed_out"
   | "published"
   | "access_lost"
-  | "disconnected"
-  | "closed"
-  | "replaced"
-  | "kernel_stopped"
   // The causes of read-through sharing 04, 05, and 06 and of the growth helper of live-apps 07 pass these.
   | "revoked"
   | "share_ended"
@@ -30,8 +26,11 @@ export type LiveEndReason =
   | "requirements_changed"
   | "unpublished";
 
+/** Why a live view ended. Only a loss of access is pushed to the browser, as `ended`. The others are in the audit log. */
+export type LiveEndReason = LiveLossReason | "disconnected" | "closed" | "replaced" | "kernel_stopped";
+
 /** What the hub pushes to a stream. A push carries no App data and no sequence. */
-export type LiveEvent = { type: "stale"; live: string } | { type: "ended"; live: string; reason: LiveEndReason };
+export type LiveEvent = { type: "stale"; live: string } | { type: "ended"; live: string; reason: LiveLossReason };
 
 /**
  * Where a stream's events go. `send` may throw when the connection is gone, and the hub then closes the stream.
@@ -95,6 +94,10 @@ type View = {
   applied: number;
 };
 
+/** A stream ends with an `ended` event for each live view and its connection closed, or because it is already gone. */
+const TOLD = { notify: true, close: true };
+const GONE = { notify: false, close: false };
+
 const sameBinding = (a: LiveBinding, b: LiveBinding) =>
   a.session === b.session && a.surface === b.surface && a.origin === b.origin;
 
@@ -106,7 +109,7 @@ function sameSequences(before: ChangeSequences, after: ChangeSequences) {
   return true;
 }
 
-function reasonOf(decision: Extract<AccessDecision, { status: "denied" }>): LiveEndReason {
+function reasonOf(decision: Extract<AccessDecision, { status: "denied" }>): LiveLossReason {
   switch (decision.code) {
     case "session":
       return "session_ended";
@@ -132,6 +135,7 @@ export class LiveHub {
   #streamsOf = new Map<string, number>();
   #viewsOf = new Map<string, number>();
   #viewsOfApp = new Map<string, number>();
+  #closed = false;
   #sweep: NodeJS.Timeout | undefined;
   #recheck: NodeJS.Timeout | undefined;
 
@@ -146,7 +150,8 @@ export class LiveHub {
   }
 
   /** Opens a stream for a person. The id is random and works only for the session, surface, and origin that opened it. */
-  openStream(user: Identity, binding: LiveBinding, sink: LiveSink): { id: string } | "limit" {
+  openStream(user: Identity, binding: LiveBinding, sink: LiveSink): { id: string } | "limit" | "closed" {
+    if (this.#closed) return "closed";
     const person = `${user.orgId}:${user.id}`;
     if ((this.#streamsOf.get(person) ?? 0) >= this.#limits.streamsPerUser) return "limit";
     const id = randomBytes(32).toString("base64url");
@@ -159,7 +164,7 @@ export class LiveHub {
   /** The connection of a stream closed. Its live views end with no event, because nobody is there to get one. */
   closeStream(id: string): void {
     const stream = this.#streams.get(id);
-    if (stream) this.#endStream(stream, "disconnected", false);
+    if (stream) this.#endStream(stream, "disconnected", GONE);
   }
 
   /**
@@ -282,13 +287,13 @@ export class LiveHub {
    * session. A revoke, the end of a share, a level change, a requirement bump, a publish, the end of a session, and a
    * logout call it. It answers how many live views it ended.
    */
-  end(target: LiveEndTarget, reason: LiveEndReason): number {
+  end(target: LiveEndTarget, reason: LiveLossReason): number {
     let ended = 0;
     if ("session" in target) {
       for (const stream of [...this.#streams.values()]) {
         if (stream.binding.session !== target.session) continue;
         ended += stream.views.size;
-        this.#endStream(stream, reason, true);
+        this.#endStream(stream, reason, TOLD);
       }
       return ended;
     }
@@ -301,9 +306,14 @@ export class LiveHub {
     return ended;
   }
 
-  /** Ends every stream and stops the timers. */
+  /**
+   * Ends every stream with no event and refuses new ones, so that a server that stops can close its connections. A
+   * browser that loses its stream reconnects, opens its live views again, and reloads each view.
+   */
   close(): void {
-    for (const stream of [...this.#streams.values()]) this.#endStream(stream, "kernel_stopped", true);
+    this.#closed = true;
+    for (const stream of [...this.#streams.values()])
+      this.#endStream(stream, "kernel_stopped", { notify: false, close: true });
     this.#stopTimers();
   }
 
@@ -327,14 +337,14 @@ export class LiveHub {
   #push(view: View) {
     this.#unmark(view);
     const stream = view.stream;
-    if (!this.#sessionActive(stream)) return this.#endStream(stream, "session_ended", true);
+    if (!this.#sessionActive(stream)) return this.#endStream(stream, "session_ended", TOLD);
     const lapsed = this.#lapse(view);
     if (lapsed) return this.#endView(view, lapsed, true);
     this.#send(stream, { type: "stale", live: view.id });
   }
 
   /** The reason that a live view lost access, or nothing. A decision that throws denies. */
-  #lapse(view: View): LiveEndReason | undefined {
+  #lapse(view: View): LiveLossReason | undefined {
     try {
       const decision = view.decide();
       return decision.status === "denied" ? reasonOf(decision) : undefined;
@@ -355,7 +365,7 @@ export class LiveHub {
     try {
       stream.sink.send(event);
     } catch {
-      if (this.#streams.has(stream.id)) this.#endStream(stream, "disconnected", false);
+      if (this.#streams.has(stream.id)) this.#endStream(stream, "disconnected", GONE);
     }
   }
 
@@ -369,7 +379,8 @@ export class LiveHub {
     const { orgId, id: userId } = stream.user;
     this.#decrement(this.#viewsOf, `${orgId}:${userId}`);
     this.#decrement(this.#viewsOfApp, `${orgId}:${view.app}`);
-    if (notify) this.#send(stream, { type: "ended", live: view.id, reason });
+    // Only a loss of access reaches `end` and `#push`, so a notified reason is a LiveLossReason.
+    if (notify) this.#send(stream, { type: "ended", live: view.id, reason: reason as LiveLossReason });
     try {
       this.#options.audit(orgId, "live_view.end", view.id, { appId: view.app, reason }, userId);
     } catch {
@@ -377,13 +388,13 @@ export class LiveHub {
     }
   }
 
-  #endStream(stream: Stream, reason: LiveEndReason, notify: boolean) {
+  #endStream(stream: Stream, reason: LiveEndReason, { notify, close }: { notify: boolean; close: boolean }) {
     if (this.#streams.get(stream.id) !== stream) return;
     // Out of the table first, so that a sink that throws while it gets the events cannot end the stream twice.
     this.#streams.delete(stream.id);
     this.#decrement(this.#streamsOf, `${stream.user.orgId}:${stream.user.id}`);
     for (const view of [...stream.views.values()]) this.#endView(view, reason, notify);
-    if (notify) {
+    if (close) {
       try {
         stream.sink.close();
       } catch {}
@@ -400,13 +411,13 @@ export class LiveHub {
   #startTimers() {
     this.#sweep ??= setInterval(() => {
       for (const stream of [...this.#streams.values()]) {
-        if (!this.#sessionActive(stream)) this.#endStream(stream, "session_ended", true);
+        if (!this.#sessionActive(stream)) this.#endStream(stream, "session_ended", TOLD);
       }
     }, this.#options.sweepMs ?? LIVE_SESSION_SWEEP_MS).unref();
     this.#recheck ??= setInterval(() => {
       for (const view of [...this.#views.values()]) {
         const lapsed = this.#sessionActive(view.stream) ? this.#lapse(view) : "session_ended";
-        if (lapsed === "session_ended") this.#endStream(view.stream, lapsed, true);
+        if (lapsed === "session_ended") this.#endStream(view.stream, lapsed, TOLD);
         else if (lapsed) this.#endView(view, lapsed, true);
       }
     }, this.#options.recheckMs ?? LIVE_RECHECK_MS).unref();

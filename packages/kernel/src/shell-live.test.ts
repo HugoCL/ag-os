@@ -195,6 +195,7 @@ async function fixture(t: TestContext, options: StoreOptions = {}) {
       body: JSON.stringify(body),
     });
   return {
+    server,
     store,
     kernel,
     shell,
@@ -577,10 +578,20 @@ test("the kernel audits the start and the end of a live view with the reason, an
   assert.ok(!log.includes(f.ana.session));
 });
 
-test("the kernel closes its streams when it shuts down, so that the server can close", async (t) => {
+test("the kernel closes its streams with no ended event when it stops, and the server then closes with no force", async (t) => {
   const f = await fixture(t);
   const one = await tab(f);
   f.shell.close();
-  assert.equal((await one.stream.next("ended")).data.reason, "kernel_stopped");
   assert.ok(await one.stream.waitClosed());
+  assert.deepEqual(
+    one.stream.frames.filter((frame) => frame.event === "ended"),
+    [],
+  );
+  // A browser that reconnects on a kept-alive connection while the kernel stops gets no stream that nothing would end.
+  assert.equal((await f.stream()).status, 503);
+  const closed = await Promise.race([
+    new Promise<boolean>((resolve) => f.server.close(() => resolve(true))),
+    sleep(2_000).then(() => false),
+  ]);
+  assert.equal(closed, true, "the server waited for a connection that nothing ends");
 });

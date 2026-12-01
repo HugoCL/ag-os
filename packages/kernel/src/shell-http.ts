@@ -38,9 +38,10 @@ const liveViewId = /^[0-9a-f-]{36}$/;
  *     event: stale     data: {"live":"<live view id>"}               reload that view through its route
  *     event: ended     data: {"live":"<live view id>","reason":"..."}  the view is gone: show the loss of access
  *
- * A push carries no App data and no sequence. The reason is one of `LiveEndReason`, and the browser shows the same
- * text for every one of them. A line that starts with a colon is a keepalive. After an `ended` for a session that
- * ended, the server closes the stream.
+ * A push carries no App data and no sequence. `ended` means the person lost the view: the reason is one of
+ * `LiveLossReason`, and the browser shows the same text, "Ya no tienes acceso a esta app.", for every one of them.
+ * A line that starts with a colon is a keepalive. After the `ended` events of a session that ended, the server closes
+ * the stream. A kernel that stops sends no `ended`: it closes the stream, and the browser reconnects.
  */
 function liveFrame(event: LiveEvent | { type: "stream"; id: string }): string {
   const data =
@@ -285,6 +286,7 @@ export function createShell(
           close: () => response.end(),
           sessionActive: () => oidc.sessionActive(session),
         });
+        if (opened === "closed") return response.writeHead(503).end();
         if (opened === "limit") {
           return sendJson(response, 429, { code: "live_limit", error: "Hay demasiadas conexiones abiertas." });
         }

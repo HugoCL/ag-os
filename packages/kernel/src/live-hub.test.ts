@@ -598,14 +598,19 @@ test("a stream whose sink throws is closed and ends its live views", () => {
   assert.deepEqual(audits.at(-1)?.detail, { appId: APP, reason: "disconnected" });
 });
 
-test("closing the hub ends every stream and stops its timers", () => {
+test("closing the hub closes every stream with no event, refuses new ones, and stops its timers", () => {
   const { hub, tab } = setup();
   const ana = tab();
   const live = ana.open();
   hub.close();
-  assert.deepEqual(ana.ended(), [{ type: "ended", live, reason: "kernel_stopped" }]);
+  assert.deepEqual(ana.events, [], "a stop is no loss of access, so the browser reconnects instead");
   assert.equal(ana.sink.closed, true);
   assert.deepEqual(hub.stats(), { streams: 0, views: 0 });
+  assert.equal(hub.beginRender(live, binding(), ORG, APP), undefined);
+  assert.equal(
+    hub.openStream(person("ana"), binding(), { send() {}, close() {}, sessionActive: () => true }),
+    "closed",
+  );
   mock.timers.tick(120_000);
-  assert.equal(ana.events.length, 1);
+  assert.deepEqual(ana.events, []);
 });
