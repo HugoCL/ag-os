@@ -155,25 +155,27 @@ test("only the selected-source tool runs once, and its excerpts reach inference 
 });
 
 type Tools = { displayUi: boolean; appDraft: boolean; flowDraft?: boolean };
-type ModelRequest = { tools?: { function: { name: string } }[]; messages: { role: string; content: unknown }[] };
+type ModelRequest = {
+  tools?: { function: { name: string; parameters: unknown } }[];
+  messages: { role: string; content: unknown }[];
+};
 
-async function fakeModel(t: TestContext) {
+async function fakeModel(t: TestContext, proposal?: { name: string; arguments: string }) {
   const calls: ModelRequest[] = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     calls.push(JSON.parse(Buffer.concat(chunks).toString()));
     const readsFirst = calls.length === 1 && toolNames(calls[0]).includes("readApprovedSources");
-    const delta = readsFirst
+    const call = readsFirst ? { name: "readApprovedSources", arguments: "{}" } : proposal;
+    const delta = call
       ? {
-          tool_calls: [
-            { index: 0, id: "call_0", type: "function", function: { name: "readApprovedSources", arguments: "{}" } },
-          ],
+          tool_calls: [{ index: 0, id: `call_${calls.length}`, type: "function", function: call }],
         }
       : { content: "Listo." };
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.end(
-      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: readsFirst ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: call ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
     );
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -241,6 +243,48 @@ test("the model is instructed to propose drafts for general app requests and int
   const [call] = await turn(model, { displayUi: true, appDraft: true }, undefined);
   assert.ok(toolNames(call).includes("proposeApp"));
   assert.match(systemPrompt(call), /pide una app.*seguimiento de solicitudes.*llama a proposeApp/);
+});
+
+test("only sourced app proposals advertise and accept sales filters", async (t) => {
+  const spec = {
+    version: 2,
+    title: "Ventas",
+    sections: [
+      { columns: [{ blocks: [{ kind: "filters", title: "Filtros", binding: "sales", fields: ["region"] }] }] },
+    ],
+  };
+  const unsourced = await fakeModel(t, { name: "proposeApp", arguments: JSON.stringify(spec) });
+  const drafts = t.mock.fn(() => ({ draftId: "local" }));
+  const localReply = createReply(unsourced.config({ appDraft: true, displayUi: false }))(
+    [{ role: "user", content: "Crea una app" }],
+    AbortSignal.timeout(5000),
+    undefined,
+    undefined,
+    drafts,
+  );
+  const stream = await localReply.response.text();
+  assert.equal(drafts.mock.callCount(), 0);
+  assert.match(stream, /fuente de ventas autorizada/);
+  assert.doesNotMatch(JSON.stringify(unsourced.calls[0]?.tools?.[0]?.function.parameters), /"filters"/);
+
+  const sourced = await fakeModel(t, { name: "proposeSourcedApp", arguments: JSON.stringify(spec) });
+  const sourcedDrafts = t.mock.fn(() => ({ draftId: "sales" }));
+  const salesReply = createReply(sourced.config({ appDraft: true, displayUi: false }))(
+    [{ role: "user", content: "Crea una app con estos datos" }],
+    AbortSignal.timeout(5000),
+    undefined,
+    sourceReads,
+    undefined,
+    undefined,
+    undefined,
+    { available: () => true, propose: sourcedDrafts },
+  );
+  await salesReply.response.text();
+  assert.deepEqual(
+    sourcedDrafts.mock.calls.map(({ arguments: args }) => args),
+    [[spec]],
+  );
+  assert.match(JSON.stringify(sourced.calls[1]?.tools?.[0]?.function.parameters), /"filters"/);
 });
 
 test("profile instructions follow the fixed prompt as bounded task guidance in every mode", async (t) => {

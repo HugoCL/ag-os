@@ -45,9 +45,23 @@ const form = z.strictObject({
   action: text(32).optional(),
 });
 
-const appBlockSchema = z.union([
+const localBlocks = [
   z.strictObject({ kind: z.literal("text"), title: text(80), text: text(480) }),
   z.strictObject({ kind: z.literal("badge"), text: text(48) }),
+  z.strictObject({ kind: z.literal("table"), title: text(80), binding: state, collection }),
+  z.strictObject({
+    kind: z.literal("checklist"),
+    title: text(80),
+    binding: state,
+    collection,
+    items: z.array(text(120)).max(20),
+  }),
+  z.union([form.extend({ label: text(60) }), form.extend({ fields: formFields })]),
+  z.strictObject({ kind: z.literal("list"), title: text(80), binding: state, collection }),
+] as const;
+
+const appBlockSchema = z.union([
+  ...localBlocks,
   z.strictObject({
     kind: z.literal("filters"),
     title: text(80),
@@ -71,62 +85,54 @@ const appBlockSchema = z.union([
     metric: z.enum(["revenue", "orders"]),
     style: z.enum(["bar", "line"]),
   }),
-  z.discriminatedUnion("binding", [
-    z.strictObject({
-      kind: z.literal("table"),
-      title: text(80),
-      binding: sales,
-      columns: z
-        .array(z.enum(["month", "region", "revenue", "target", "orders"]))
-        .min(1)
-        .max(5)
-        .refine((columns) => new Set(columns).size === columns.length),
-    }),
-    z.strictObject({ kind: z.literal("table"), title: text(80), binding: state, collection }),
-  ]),
   z.strictObject({
-    kind: z.literal("checklist"),
+    kind: z.literal("table"),
     title: text(80),
-    binding: state,
-    collection,
-    items: z.array(text(120)).max(20),
+    binding: sales,
+    columns: z
+      .array(z.enum(["month", "region", "revenue", "target", "orders"]))
+      .min(1)
+      .max(5)
+      .refine((columns) => new Set(columns).size === columns.length),
   }),
-  z.union([form.extend({ label: text(60) }), form.extend({ fields: formFields })]),
-  z.strictObject({ kind: z.literal("list"), title: text(80), binding: state, collection }),
 ]);
 
-export const compositionSpecSchema = z
-  .strictObject({
-    version: z.literal(2),
-    title: text(80),
-    sections: z
-      .array(
-        z.strictObject({
-          title: text(80).optional(),
-          columns: z
-            .array(z.strictObject({ blocks: z.array(appBlockSchema).min(1).max(5) }))
-            .min(1)
-            .max(3),
-        }),
-      )
-      .min(1)
-      .max(8),
-  })
-  .refine((spec) => {
-    const blocks = compositionBlocks(spec);
-    const lists = blocks.flatMap((block) => (block.kind === "checklist" ? [block.collection] : []));
-    const forms = blocks.filter((block) => block.kind === "form");
-    return (
-      blocks.length <= 24 &&
-      new Set(lists).size === lists.length &&
-      forms.every(
-        (form) =>
-          !("fields" in form) ||
-          (!lists.includes(form.collection) &&
-            forms.filter((other) => other.collection === form.collection).length === 1),
-      )
-    );
-  });
+const compositionSchema = <Block extends z.ZodType<z.infer<typeof appBlockSchema>>>(block: Block) =>
+  z
+    .strictObject({
+      version: z.literal(2),
+      title: text(80),
+      sections: z
+        .array(
+          z.strictObject({
+            title: text(80).optional(),
+            columns: z
+              .array(z.strictObject({ blocks: z.array(block).min(1).max(5) }))
+              .min(1)
+              .max(3),
+          }),
+        )
+        .min(1)
+        .max(8),
+    })
+    .refine((spec) => {
+      const blocks = compositionBlocks(spec);
+      const lists = blocks.flatMap((block) => (block.kind === "checklist" ? [block.collection] : []));
+      const forms = blocks.filter((block) => block.kind === "form");
+      return (
+        blocks.length <= 24 &&
+        new Set(lists).size === lists.length &&
+        forms.every(
+          (form) =>
+            !("fields" in form) ||
+            (!lists.includes(form.collection) &&
+              forms.filter((other) => other.collection === form.collection).length === 1),
+        )
+      );
+    });
+
+export const compositionSpecSchema = compositionSchema(appBlockSchema);
+export const localCompositionSpecSchema = compositionSchema(z.union(localBlocks));
 
 export const salesSnapshotSchema = z.strictObject({
   rows: z

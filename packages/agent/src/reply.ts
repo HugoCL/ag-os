@@ -8,19 +8,36 @@ import {
   jsonSchema,
   streamText,
   type ToolSet,
+  TypeValidationError,
   tool,
   type UIMessageChunk,
 } from "ai";
 import { z } from "zod";
 import type { AgentProfile } from "./agent-profile.ts";
-import { type AppSpec, appSpecSchema, type CompositionSpec, compositionSpecSchema } from "./app-spec.ts";
+import {
+  type AppSpec,
+  appSpecSchema,
+  type CompositionSpec,
+  compositionSpecSchema,
+  localCompositionSpecSchema,
+  usesSales,
+} from "./app-spec.ts";
 import { type FlowApp, type ProposedFlow, proposedFlowSchema } from "./flow-spec.ts";
 import { type UiSurfaceV1, uiSurfaceSchema } from "./ui-surface.ts";
 
-const appToolSchema = jsonSchema<AppSpec>(z.toJSONSchema(compositionSpecSchema, { target: "draft-7" }), {
+class SalesSourceRequiredError extends Error {
+  constructor() {
+    super("Los bloques de ventas requieren una fuente de ventas autorizada.");
+  }
+}
+
+const appToolSchema = jsonSchema<AppSpec>(z.toJSONSchema(localCompositionSpecSchema, { target: "draft-7" }), {
   validate(value) {
     const result = appSpecSchema.safeParse(value);
-    return result.success ? { success: true, value: result.data } : { success: false, error: result.error };
+    if (!result.success) return { success: false, error: result.error };
+    if (result.data.version === 2 && usesSales(result.data))
+      return { success: false, error: new SalesSourceRequiredError() };
+    return { success: true, value: result.data };
   },
 });
 
@@ -362,6 +379,12 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
           failed = true;
           settle("failed", text);
         }
+        if (
+          InvalidToolInputError.isInstance(error) &&
+          TypeValidationError.isInstance(error.cause) &&
+          error.cause.cause instanceof SalesSourceRequiredError
+        )
+          return error.cause.cause.message;
         return "No se pudo generar la respuesta.";
       },
       onFinish({ isAborted }: { isAborted: boolean }) {
