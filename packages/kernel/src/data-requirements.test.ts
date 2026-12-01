@@ -501,7 +501,11 @@ test("a sourced chat previews its source labels, and its App and an App that hol
   assert.ok(preview.status === "ready");
   assert.deepEqual(preview.sources, ["Norte"]);
   assert.deepEqual(store.blueprints.preview(owner, appId), { status: "private" });
-  assert.deepEqual(store.appDrafts.app(owner, appId), { id: appId, private: true });
+  assert.deepEqual(
+    store.appDrafts.app(owner, appId),
+    { id: appId, private: true, capacity: 100 },
+    "a seeded list holds 100",
+  );
   assert.deepEqual(store.appDrafts.apps(owner), [{ id: appId, name: "Lista de la fuente", private: true }]);
   assert.throws(
     () => store.appAccess.publish(org, new Map([["https://inventario.apps.localhost", appId]])),
@@ -534,7 +538,7 @@ test("a sourced chat previews its source labels, and its App and an App that hol
   const created = store.appDrafts.confirm(owner, draft.draftId);
   assert.ok(typeof created === "object");
   assert.equal(store.blueprints.preview(owner, created.appId).status, "ready", "control: an unsourced App previews");
-  assert.deepEqual(store.appDrafts.app(owner, created.appId), { id: created.appId, private: false });
+  assert.deepEqual(store.appDrafts.app(owner, created.appId), { id: created.appId, private: false, capacity: 20 });
 });
 
 test("a draft made before the chat read a source is refused after the read, and new drafts need the sourced chat", (t) => {

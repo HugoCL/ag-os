@@ -73,7 +73,7 @@ try {
       );
       const view = await checkedJson(await recipient(`apps/${appId}`));
       const elapsed = performance.now() - start;
-      assert.deepEqual(view, { title: spec.title, items: [] });
+      assert.deepEqual(view, { title: spec.title, items: [], capacity: 20 });
       const process = db.prepare("SELECT id FROM process WHERE org_id = ? AND app_id = ?").get(org, appId);
       await kernel.stopProcess(member, process.id);
       return elapsed;

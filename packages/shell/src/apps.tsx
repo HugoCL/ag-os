@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
+import { type Checklist, canAdd } from "./app-view.ts";
 import { UiSurface } from "./ui-surface";
 import "./apps.css";
 
@@ -13,7 +14,6 @@ export type AppDraft = {
   sourced?: true;
 };
 
-type Checklist = { title: string; items: { text: string; done: boolean }[]; private?: true };
 type AppAccess = {
   origin: string;
   alternate: boolean;
@@ -170,7 +170,6 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   const [pending, setPending] = useState(false);
   const [text, setText] = useState("");
   const path = `/shell/api/apps/${id}`;
-  const limit = view?.private ? 100 : 20;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -245,7 +244,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
               </label>
             )}
           />
-          {view.items.length < limit ? (
+          {canAdd(view) ? (
             <form
               className="app-actions"
               onSubmit={(event) => {
@@ -265,7 +264,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
               </button>
             </form>
           ) : (
-            <p className="muted">La lista llegó al límite de {limit} tareas.</p>
+            <p className="muted">La lista llegó al límite de {view.capacity} tareas.</p>
           )}
         </>
       )}

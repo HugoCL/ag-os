@@ -392,6 +392,30 @@ test("enabling a sourced flow's version carries its requirements to every App it
   assert.equal(f.version(first), 1, "enabling the same version again grows nothing");
 });
 
+test("a plain list a sourced flow invokes turns private but keeps the capacity of its template", async (t) => {
+  const f = fixture(t);
+  const draft = f.store.appDrafts.create(f.owner, f.chat(), {
+    version: 1,
+    kind: "checklist",
+    title: "Mudanza",
+    items: ["cajas"],
+  });
+  assert.ok(draft);
+  const created = f.store.appDrafts.confirm(f.owner, draft.draftId);
+  assert.ok(typeof created === "object");
+  const { appId } = created;
+  assert.deepEqual(f.store.appDrafts.app(f.owner, appId), { id: appId, private: false, capacity: 20 });
+  const proposal = f.store.flows.propose(f.owner, f.sourcedChat(), flowOf(appId));
+  const flow = f.store.flows.confirmProposal(f.owner, proposal.id, "Correo", flowOf(appId));
+  await f.store.flows.enable(f.owner, flow.id);
+  assert.deepEqual(effectiveRequirements(f.db, f.org, appId), [northRequirement]);
+  assert.deepEqual(
+    f.store.appDrafts.app(f.owner, appId),
+    { id: appId, private: true, capacity: 20 },
+    "the template still refuses a 21st item, so the Shell offers no Añadir at 20",
+  );
+});
+
 test("control: an unsourced chat's flow carries no requirements and links nothing when enabled", async (t) => {
   const f = fixture(t);
   const appId = f.app("Lista");

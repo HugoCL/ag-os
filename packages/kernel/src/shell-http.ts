@@ -612,7 +612,7 @@ export function createShell(
             typeof body.index === "number" &&
             Number.isInteger(body.index) &&
             body.index >= 0 &&
-            body.index < (app.private ? 100 : 20) &&
+            body.index < app.capacity &&
             typeof body.done === "boolean"
           ) {
             args = [body.index, body.done];
@@ -645,7 +645,11 @@ export function createShell(
           });
           const final = authorize();
           if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
-          return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
+          return sendJson(response, 200, {
+            ...(result as object),
+            ...(app.private ? { private: true } : {}),
+            capacity: app.capacity,
+          });
         } catch (caught) {
           // Ask the route again before any other answer, so the status never shows how a lapsed invocation ended.
           const lapsed = caught instanceof AccessDeniedError ? undefined : authorize();

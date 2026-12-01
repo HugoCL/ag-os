@@ -575,7 +575,11 @@ test("a Blueprint installs an empty independent app for an actively granted reci
   assert.deepEqual(await (await request("apps", recipient)).json(), { apps: [{ id: copy, name: spec.title }] });
   assert.equal((await request(appPath, recipient)).status, 404);
   assert.equal((await request(`apps/${copy}`, owner)).status, 404);
-  assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), { title: spec.title, items: [] });
+  assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), {
+    title: spec.title,
+    items: [],
+    capacity: 20,
+  });
   await request(`apps/${copy}/add`, recipient, { text: "Recipient item" });
   const original = await json<{ items: { text: string; done: boolean }[] }>(await request(appPath));
   assert.equal(original.items.at(-1)?.text, "Private item");
@@ -601,6 +605,7 @@ test("a Blueprint installs an empty independent app for an actively granted reci
   assert.deepEqual(await (await request(`apps/${copy}`, recipient)).json(), {
     title: spec.title,
     items: [{ text: "Recipient item", done: false }],
+    capacity: 20,
   });
 });
 
@@ -1143,8 +1148,13 @@ test("the agent proposes a flow in a chat, only the owner reaches it, and the co
   assert.equal(((await (await get(sourcedPath)).json()) as { sourced: boolean }).sourced, true);
   const sourcedFlow = await post(`${sourcedPath}/confirm`, { name: "Inventario", spec });
   assert.equal(sourcedFlow.status, 201);
-  const carried = (await sourcedFlow.json()) as { flow: { enabled: boolean }; sourced: boolean };
+  const carried = (await sourcedFlow.json()) as { flow: { id: string; enabled: boolean }; sourced: boolean };
   assert.deepEqual([carried.flow.enabled, carried.sourced], [false, true]);
+
+  // Enabling it makes the plain list private, and the list keeps the capacity of its template.
+  assert.equal((await post(`flows/${carried.flow.id}/enable`)).status, 200);
+  const privateView = (await (await get(`apps/${appId}`)).json()) as { private?: true; capacity: number };
+  assert.deepEqual([privateView.private, privateView.capacity], [true, 20]);
 });
 
 test("only the owner reads an older version of a flow through the Shell", async (t) => {
