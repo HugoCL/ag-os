@@ -196,6 +196,7 @@ export class Store {
   #limits: HostLimits;
   #freeDiskFraction: () => number;
   #sql = new SqlPool();
+  #pendingSqlOutcomes = new Map<string, (() => unknown)[]>();
   #appState: string;
   #policy: Policy;
   #audit: Audit;
@@ -780,6 +781,7 @@ export class Store {
       }
       return this.#db.prepare(`SELECT a.org_id, ${ACTION_FIELDS} FROM action a WHERE a.state = 'approved'`).all();
     });
+    this.#pendingSqlOutcomes.clear();
     for (const { org_id, ...row } of approved) await this.#applyAction(org_id as OrgId, actionFrom(row));
   }
 
@@ -830,6 +832,22 @@ export class Store {
           writeSet: { orgId: org, appId: app, entries: [{ kind: "app" }] },
         },
       );
+    }
+  }
+
+  /** Reconcile completed SQL effects before admitting more work from the App. */
+  reconcileAppSqlEffects(org: OrgId, app: AppId): boolean {
+    const key = gateKey(org, app);
+    const pending = this.#pendingSqlOutcomes.get(key);
+    if (!pending) return true;
+    try {
+      transaction(this.#db, () => {
+        for (const record of pending) record();
+      });
+      this.#pendingSqlOutcomes.delete(key);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -1014,6 +1032,7 @@ export class Store {
         return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call, { actor }));
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
+      if (!this.reconcileAppSqlEffects(org, appId)) return refuse("internal");
       if (implementation.write) {
         // Before the approval branch, so that a call of a read-only invocation never proposes an action.
         const refused = this.#refuseWrite(actor, context);
@@ -1205,15 +1224,37 @@ export class Store {
     if (mode === "query" && reads && outcome.tables !== undefined) {
       this.#addSqlTables(reads, org, app, outcome.tables);
     }
-    return transaction(this.#db, () =>
-      this.#recordCall(org, refs.processId, binding, mode, outcome.result, {
+    const record = (recorded: SqlOutcome) =>
+      this.#recordCall(org, refs.processId, binding, mode, recorded.result, {
         actor,
         read: mode === "query" ? refs : undefined,
-        writeSet: callId ? this.#sqlWriteSet(org, app, outcome) : undefined,
-        unknown: callId !== undefined && outcome.lost === true,
+        writeSet: callId ? this.#sqlWriteSet(org, app, recorded) : undefined,
+        unknown: callId !== undefined && recorded.lost === true,
         callId,
-      }),
-    );
+      });
+    return callId ? this.#completeSqlEffect(org, app, outcome, record) : transaction(this.#db, () => record(outcome));
+  }
+
+  #completeSqlEffect<T>(org: OrgId, app: AppId, outcome: SqlOutcome, record: (outcome: SqlOutcome) => T): T {
+    try {
+      return transaction(this.#db, () => record(outcome));
+    } catch {
+      // Retry the control transaction. The worker has already finished.
+    }
+    try {
+      return transaction(this.#db, () => record(outcome));
+    } catch {
+      const recordUnknown = () => record({ result: refuse("internal"), tables: null, lost: true });
+      try {
+        return transaction(this.#db, recordUnknown);
+      } catch (error) {
+        const key = gateKey(org, app);
+        const pending = this.#pendingSqlOutcomes.get(key) ?? [];
+        pending.push(recordUnknown);
+        this.#pendingSqlOutcomes.set(key, pending);
+        throw error;
+      }
+    }
   }
 
   #durable<T>(write: () => T): T {
@@ -1311,8 +1352,8 @@ export class Store {
     };
     if ("sql" in method) {
       const outcome = await this.#runSql(org, app, method.sql, action.args);
-      action.state = transaction(this.#db, () =>
-        recordOutcome(outcome.result, this.#sqlWriteSet(org, app, outcome), outcome.lost),
+      action.state = this.#completeSqlEffect(org, app, outcome, (recorded) =>
+        recordOutcome(recorded.result, this.#sqlWriteSet(org, app, recorded), recorded.lost),
       );
     } else {
       action.state = transaction(this.#db, () => {

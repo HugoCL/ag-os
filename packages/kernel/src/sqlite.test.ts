@@ -9,6 +9,7 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { UserId } from "../../protocol/src/index.ts";
 import { type ChangeSet, ChangeSetBuilder, meets } from "./change-sets.ts";
+import { Kernel, RefusedError } from "./kernel.ts";
 import { SQL_DATABASE_BYTES, SQL_RESULT_BYTES, SqlPool, sqlWriterLockPath } from "./sqlite.ts";
 import { type InvocationActor, LOCAL_OWNER, Store } from "./store.ts";
 
@@ -251,6 +252,85 @@ test("an orphan SQL worker cannot write after startup recovery", { timeout: 15_0
     await restarted.close();
   }
 });
+
+for (const failure of ["once", "precise", "all"] as const) {
+  test(`SQL audit outcome failure (${failure}) preserves the App's change sequence`, async (t) => {
+    const { path, store, org, app } = fixture(t);
+    const kernel = new Kernel(store, {
+      container: () => ({
+        runtime: "container",
+        async spawn() {
+          return {
+            exited: new Promise<never>(() => {}),
+            invoke: async () => "rendered",
+            stop: async () => {},
+          };
+        },
+        shutdown: async () => {},
+      }),
+    });
+    t.after(() => store.close());
+    const renderProcess = await kernel.startApp(org, app.id);
+    const render = () => kernel.invoke(org, renderProcess.id, "render", [], { readOnly: true });
+    const call = (mode: string, sql: string) => store.dispatch(org, renderProcess.id, "DB", mode, [sql]);
+    assert.equal((await call("exec", create)).status, "done");
+    using db = new DatabaseSync(path);
+    const sequence = () => db.prepare("SELECT change_sequence AS n FROM app WHERE id = ?").get(app.id)?.n;
+    const before = Number(sequence());
+
+    const prepare = DatabaseSync.prototype.prepare;
+    let remaining = failure === "once" ? 1 : Infinity;
+    t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+      const statement = prepare.call(this, sql);
+      if (sql.includes("INSERT INTO audit_event")) {
+        const run = statement.run;
+        statement.run = (...args: unknown[]): ReturnType<typeof run> => {
+          const detail = typeof args[6] === "string" ? JSON.parse(args[6]) : null;
+          if (
+            remaining > 0 &&
+            args[3] === "capability.call" &&
+            detail?.callId &&
+            (failure === "all" || detail.status !== "unknown")
+          ) {
+            remaining--;
+            throw new Error("control database write failed");
+          }
+          return Reflect.apply(run, statement, args);
+        };
+      }
+      return statement;
+    });
+
+    const result = await call("exec", insert);
+    if (failure === "once") {
+      assert.equal(result.status, "done", "retry records the original outcome");
+    } else {
+      assert.equal(result.status === "error" && result.code, "internal");
+    }
+    if (failure === "all") {
+      assert.equal(sequence(), before);
+      const blocked = await call("query", select);
+      assert.equal(
+        blocked.status === "error" && blocked.code,
+        "internal",
+        "the App refuses calls while reconciliation fails",
+      );
+      await assert.rejects(render(), (error) => error instanceof RefusedError && error.code === "internal");
+      remaining = 0;
+    }
+    assert.deepEqual(await call("query", select), { status: "done", value: [{ text: "durable" }] });
+    assert.equal(await render(), "rendered");
+    assert.equal(sequence(), before + 1);
+    const outcome = db
+      .prepare(`SELECT detail FROM audit_event WHERE kind = 'capability.call'
+      AND detail ->> '$.method' = 'exec' ORDER BY sequence DESC LIMIT 1`)
+      .get();
+    const detail = JSON.parse(String(outcome?.detail));
+    assert.equal(detail.status, failure === "once" ? "done" : "unknown");
+    if (failure !== "once") assert.deepEqual(writeSet(detail)?.entries, [{ kind: "app" }]);
+    await kernel.shutdown();
+  });
+}
 
 test("killing the kernel after SQL commits recovers the durable start once", { timeout: 15_000 }, async (t) => {
   const { path, store, org, app, process: guest } = fixture(t);

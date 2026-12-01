@@ -350,6 +350,7 @@ export class Kernel {
       if (this.#running.get(running.info.id) !== running) throw new StoreInputError("Proceso no disponible.");
       const decision = access?.();
       if (lapsed) throw lapsed;
+      this.#requireSqlReconciled(org, running.info.appId);
       // The level of now decides, but only toward less: an invocation that took the gate as a reader stays one.
       if (decision?.status === "allowed" && actor.kind === "person") actor = { ...actor, level: decision.level };
       readOnly ||= isReadOnly(actor);
@@ -390,8 +391,13 @@ export class Kernel {
     }
     // A write of `init` that needed an approval did not apply, whatever the App did with its refusal.
     if (setup.blocked) throw new RefusedError("approval_required", REFUSALS.approval_required);
+    this.#requireSqlReconciled(org, app);
     this.#store.recordInit(org, app, running.bundle);
     running.initDone = true;
+  }
+
+  #requireSqlReconciled(org: OrgId, app: AppId): void {
+    if (!this.#store.reconcileAppSqlEffects(org, app)) throw new RefusedError("internal", REFUSALS.internal);
   }
 
   /** One invocation on a process that the caller already admitted. It does not take the gate. */
