@@ -33,6 +33,7 @@ export {
   checklistSpecSchema,
   compositionBlocks,
   compositionSpecSchema,
+  parseFormValues,
   type SalesSnapshot,
   salesSnapshotSchema,
   usesSales,
@@ -292,7 +293,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
                   ? {
                       proposeApp: tool({
                         description:
-                          "Propón un borrador de cualquier app que la persona pida, componiendo bloques del catálogo con version 2, secciones y columnas. Usa state y el mismo nombre de colección para vincular formularios con tablas, listas o checklists. No uses sales sin fuente. No crea ni ejecuta la app.",
+                          "Propón un borrador de app con version 2, secciones y columnas. Para registrar varias piezas de información, usa un form con fields en orden (kind text o select; select requiere options) y una table de state con la misma collection. Las columnas se derivan de los campos. Usa label en lugar de fields para un formulario simple de checklist. No uses sales sin fuente. No crea ni ejecuta la app.",
                         inputSchema: appToolSchema,
                         execute: async (spec) => {
                           abortSignal.throwIfAborted();

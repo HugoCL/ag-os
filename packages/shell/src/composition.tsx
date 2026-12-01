@@ -1,6 +1,12 @@
 import { type CSSProperties, useState } from "react";
-import type { AppBlock, AppState, CompositionSpec, SalesSnapshot } from "../../agent/src/app-spec";
-import { Badge, Button, Card, Field, Input, UiSurface } from "./ui";
+import {
+  type AppBlock,
+  type AppState,
+  type CompositionSpec,
+  compositionBlocks,
+  type SalesSnapshot,
+} from "../../agent/src/app-spec";
+import { Badge, Button, Card, Field, Input, Select, UiSurface } from "./ui";
 
 export type CompositionView = { spec: CompositionSpec; snapshot?: SalesSnapshot | null; state?: AppState };
 type Action = (action: "add" | "toggle", body: Record<string, unknown>) => Promise<boolean>;
@@ -63,26 +69,46 @@ function Entry({
   act?: Action | undefined;
   pending: boolean;
 }) {
-  const [text, setText] = useState("");
-  if (!act) return <Card title={block.title} description={block.label} />;
+  const fields = block.fields ?? [{ kind: "text" as const, label: block.label ?? "" }];
+  const [values, setValues] = useState<string[]>([]);
+  const ready = fields.every((_, index) => values[index]?.trim());
+  if (!act) return <Card title={block.title} description={fields.map(({ label }) => label).join(" · ")} />;
   return (
     <Card title={block.title}>
       <form
         className="composition-entry"
         onSubmit={async (event) => {
           event.preventDefault();
-          if (text.trim() && (await act?.("add", { collection: block.collection, text }))) setText("");
+          if (
+            ready &&
+            (await act("add", {
+              collection: block.collection,
+              ...(block.fields ? { values } : { text: values[0] }),
+            }))
+          )
+            setValues([]);
         }}
       >
-        <Field label={block.label}>
-          <Input
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            maxLength={120}
-            disabled={!act || pending}
-          />
-        </Field>
-        <Button type="submit" disabled={!act || pending || !text.trim()}>
+        {fields.map((field, index) => {
+          const value = values[index] ?? "";
+          const update = (next: string) =>
+            setValues((current) => fields.map((_, at) => (at === index ? next : (current[at] ?? ""))));
+          return (
+            <Field key={field.label} label={field.label} required>
+              {field.kind === "select" ? (
+                <Select value={value} options={field.options} onValueChange={update} disabled={pending} />
+              ) : (
+                <Input
+                  value={value}
+                  onChange={(event) => update(event.target.value)}
+                  maxLength={120}
+                  disabled={pending}
+                />
+              )}
+            </Field>
+          );
+        })}
+        <Button type="submit" disabled={pending || !ready}>
           {block.action ?? "Añadir"}
         </Button>
       </form>
@@ -98,6 +124,7 @@ export function Composition({
   pending = false,
 }: CompositionView & { act?: Action; pending?: boolean }) {
   const sales = snapshot?.rows ?? [];
+  const blocks = compositionBlocks(spec);
   function render(block: AppBlock) {
     if (block.kind === "badge") return <Badge tone="signal">{block.text}</Badge>;
     if (block.kind === "text")
@@ -173,15 +200,15 @@ export function Composition({
         </Card>
       );
     const collection = block.collection;
-    const seed = spec.sections
-      .flatMap((section) => section.columns.flatMap(({ blocks }) => blocks))
-      .find((item) => item.kind === "checklist" && item.collection === collection);
+    const seed = blocks.find((item) => item.kind === "checklist" && item.collection === collection);
+    const form = blocks.find((item) => item.kind === "form" && item.collection === collection);
+    const columns = form?.kind === "form" ? form.fields : undefined;
     const rows =
       state?.[collection] ?? (seed?.kind === "checklist" ? seed.items.map((text) => ({ text, done: false })) : []);
     if (block.kind === "checklist")
       return (
         <UiSurface
-          checklist={{ title: block.title, items: rows }}
+          checklist={{ title: block.title, items: rows.filter((row) => "text" in row) }}
           {...(act
             ? { onToggle: (index: number, done: boolean) => void act("toggle", { collection, index, done }) }
             : {})}
@@ -190,25 +217,41 @@ export function Composition({
       );
     return (
       <Card title={block.title}>
-        {!rows.length ? (
+        {!rows.length && !(block.kind === "table" && columns) ? (
           <p className="ag-muted">Todavía no hay registros.</p>
         ) : block.kind === "table" ? (
           <div className="composition-table">
             <table aria-label={block.title}>
               <thead>
                 <tr>
-                  <th scope="col">Registro</th>
-                  <th scope="col">Estado</th>
+                  {columns ? (
+                    columns.map(({ label }) => (
+                      <th key={label} scope="col">
+                        {label}
+                      </th>
+                    ))
+                  ) : (
+                    <>
+                      <th scope="col">Registro</th>
+                      <th scope="col">Estado</th>
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody>
                 {rows.map((row, index) => (
                   // biome-ignore lint/suspicious/noArrayIndexKey: Rows are append-only and may repeat.
-                  <tr key={`${index}:${row.text}`}>
-                    <td>{row.text}</td>
-                    <td>
-                      <Badge tone={row.done ? "success" : "neutral"}>{row.done ? "Completo" : "Pendiente"}</Badge>
-                    </td>
+                  <tr key={index}>
+                    {"values" in row ? (
+                      columns?.map(({ label }, at) => <td key={label}>{row.values[at]}</td>)
+                    ) : (
+                      <>
+                        <td>{row.text}</td>
+                        <td>
+                          <Badge tone={row.done ? "success" : "neutral"}>{row.done ? "Completo" : "Pendiente"}</Badge>
+                        </td>
+                      </>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -218,10 +261,11 @@ export function Composition({
           <ul>
             {rows.map((row, index) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: Rows are append-only and may repeat.
-              <li key={`${index}:${row.text}`}>{row.text}</li>
+              <li key={index}>{"values" in row ? row.values.join(" · ") : row.text}</li>
             ))}
           </ul>
         )}
+        {block.kind === "table" && columns && !rows.length && <p className="ag-muted">Todavía no hay registros.</p>}
       </Card>
     );
   }

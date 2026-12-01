@@ -7,6 +7,7 @@ import {
   compositionBlocks,
   type createReply,
   defaultAgentProfileId,
+  parseFormValues,
   replayReply,
   type SalesSnapshot,
   salesSnapshotSchema,
@@ -626,20 +627,25 @@ export function createShell(
               }
             } else {
               const { collection, text, index, done } = body;
-              const enabled = compositionBlocks(opened.spec).some(
+              const enabled = compositionBlocks(opened.spec).find(
                 (block) =>
                   block.kind === (action === "add" ? "form" : "checklist") &&
                   "collection" in block &&
                   block.collection === collection,
               );
               if (typeof collection !== "string" || !enabled) return response.writeHead(400).end();
-              if (
+              if (action === "add" && enabled.kind === "form" && enabled.fields) {
+                const values = parseFormValues(enabled.fields, body.values);
+                if (Object.keys(body).length !== 2 || !values) return response.writeHead(400).end();
+                await run(user, opened.id, action, [collection, values], { expireWhenIdle: true, access });
+              } else if (
                 action === "add" &&
                 Object.keys(body).length === 2 &&
                 typeof text === "string" &&
                 text.trim().length > 0 &&
                 text.trim().length <= 120 &&
-                text.isWellFormed()
+                text.isWellFormed() &&
+                !text.includes("\0")
               ) {
                 await run(user, opened.id, action, [collection, text.trim()], { expireWhenIdle: true, access });
               } else if (

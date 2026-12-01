@@ -15,12 +15,32 @@ export default class App {
     };
   }
 
-  add(collection, text) {
-    if (!fields.add.includes(collection)) throw new Error("Colección no disponible.");
-    if (typeof text !== "string" || !text.trim() || text.trim().length > 120) throw new Error("Registro no válido.");
+  add(collection, input) {
+    const valid = (value) =>
+      typeof value === "string" &&
+      value.trim() &&
+      value.trim().length <= 120 &&
+      value.isWellFormed() &&
+      !value.includes("\0");
+    let row;
+    if (Object.hasOwn(fields.rows, collection)) {
+      const options = fields.rows[collection];
+      if (
+        !Array.isArray(input) ||
+        input.length !== options.length ||
+        !input.every((value, index) => valid(value) && (!options[index] || options[index].includes(value.trim())))
+      ) {
+        throw new Error("Registro no válido.");
+      }
+      row = { values: input.map((value) => value.trim()) };
+    } else {
+      if (!fields.add.includes(collection)) throw new Error("Colección no disponible.");
+      if (!valid(input)) throw new Error("Registro no válido.");
+      row = { text: input.trim(), done: false };
+    }
     return this.#update(collection, (rows) => {
       if (rows.length >= 20) throw new Error("La colección llegó al límite.");
-      return [...rows, { text: text.trim(), done: false }];
+      return [...rows, row];
     });
   }
 

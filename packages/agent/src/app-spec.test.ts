@@ -43,6 +43,37 @@ test("an AppSpec composes catalog blocks without code or live values", () => {
   assert.equal(appSpecSchema.safeParse({ ...spec, sections: Array(9).fill(spec.sections[0]) }).success, false);
 });
 
+test("multi-field forms bound labels, options and collection row shape", () => {
+  const form = {
+    kind: "form",
+    title: "Registrar",
+    binding: "state",
+    collection: "incidents",
+    fields: [
+      { kind: "text", label: "Incidencia" },
+      { kind: "select", label: "Impacto", options: ["Alto", "Bajo"] },
+    ],
+  };
+  const parse = (...blocks: unknown[]) =>
+    specs.compositionSpecSchema.safeParse({ version: 2, title: "App", sections: [{ columns: [{ blocks }] }] });
+  assert.equal(parse(form).success, true);
+  for (const fields of [
+    [],
+    Array(7).fill(form.fields[0]),
+    [form.fields[0], form.fields[0]],
+    [{ kind: "select", label: "Impacto", options: ["Alto", " Alto "] }],
+    [{ kind: "select", label: "Impacto", options: Array(13).fill("Alto") }],
+  ]) {
+    assert.equal(parse({ ...form, fields }).success, false);
+  }
+  assert.equal(parse({ ...form, label: "Antiguo" }).success, false);
+  assert.equal(parse(form, form).success, false);
+  assert.equal(
+    parse(form, { kind: "checklist", title: "Tareas", binding: "state", collection: "incidents", items: [] }).success,
+    false,
+  );
+});
+
 test("sales snapshots accept bounded numbers, not numeric strings or duplicate rows", () => {
   const row = { month: "2026-01", region: "Norte", revenue: 12500, target: 15000, orders: 30 };
   assert.equal(specs.salesSnapshotSchema.safeParse({ rows: [row] }).success, true);

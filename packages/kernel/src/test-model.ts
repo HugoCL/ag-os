@@ -149,7 +149,8 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
         }
       : undefined;
     const tracker =
-      offered("proposeApp") && prompt === "Crea una app de incidencias"
+      offered("proposeApp") &&
+      (prompt === "Crea una app de incidencias" || prompt === "Crea una app de incidencias con campos")
         ? {
             version: 2,
             title: "Seguimiento de incidencias",
@@ -168,7 +169,15 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
                         binding: "state",
                         title: "Registrar una incidencia",
                         collection: "incidents",
-                        label: "Descripción",
+                        ...(prompt.endsWith("con campos")
+                          ? {
+                              fields: [
+                                { kind: "text", label: "Incidencia" },
+                                { kind: "text", label: "Servicio" },
+                                { kind: "select", label: "Impacto", options: ["Alto", "Bajo"] },
+                              ],
+                            }
+                          : { label: "Descripción" }),
                       },
                     ],
                   },
