@@ -35,6 +35,7 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Chat | A private conversation in a workspace. It contains ordered turns. |
 | Turn | A user's message and the attempt to produce a reply to it. |
 | Trace | What the agent did for a reply, shown under it in the Shell: its reasoning, each tool call with its state, and the sources it read. Each is one line that opens to its detail. It shows only what the reply's stream already sends to the browser. |
+| Artifact | The panel in the Shell that shows one thing the agent made, with its own title bar, beside the chat. Today it holds an AppDraft. At 900px and below it replaces the chat until the person goes back. |
 | Theme preset | A versioned set of visual tokens and bundled brand assets for the Shell. |
 | Precise | The Shell's default look: ink on paper, one hue, a sans for people and a mono for system labels. A Theme preset carries its values. See ADR 0016. |
 | Signal | The one hue in a Theme preset. It marks the agent, selection, focus, links, and the first data series. A preset without it falls back to its primary colour. |

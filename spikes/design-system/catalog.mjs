@@ -439,9 +439,9 @@ render(<Demo />);`,
   ],
   [
     "Artifact", AI, 380, true,
-    `A generated thing with its own title bar, beside or inside the chat: an AppDraft, a preview, a document. Pass \`title\`, optional \`description\` and \`badge\`, \`actions\` for the bar, \`footer\`, \`onClose\`, and the content as children.
+    `A generated thing with its own title bar, beside or inside the chat: an AppDraft, a preview, a document. Pass \`title\`, optional \`description\` and \`badge\`, \`actions\` for the bar, \`footer\`, \`onClose\`, and the content as children. In the Shell, \`titleId\` makes the title a focus target, and the bar holds "Volver al chat" instead of \`onClose\`.
 
-- This is the Shell's draft panel: a second inset panel next to the chat, with the same \`radius-xl\` and hairline.
+- This is the Shell's draft panel: a second inset panel next to the chat, with the same \`radius-xl\` and hairline. At 900px and below it replaces the chat, and "Volver al chat" returns to it.
 - Mark what the agent just made with a \`signal\` badge: "Borrador".
 - The footer holds the decision: "Crear app" primary, "Cancelar borrador" beside it.
 - State the trust boundary in the description: "Solo lectura. No se ha creado ninguna app."`,
@@ -463,7 +463,7 @@ render(<Demo />);`,
   /* ---------------- Generative UI ---------------- */
   [
     "UiSurface", G, 520, true,
-    `Renders a UiSurface payload: the versioned, bounded list of blocks a model proposes through the \`displayUi\` tool. Pass the validated \`surface\` (\`{version, blocks}\`); optionally \`checklistItem(text, index)\` to draw each checklist row yourself and \`onChoice(block, ids)\` for a \`choice\` block.
+    `Renders a UiSurface payload: the versioned, bounded list of blocks a model proposes through the \`displayUi\` tool. Pass the validated \`surface\` (\`{version, blocks}\`); optionally \`checklist\` (\`{checked, onToggle, disabled}\`, a running app's own state) to make its checklist rows live, and \`onChoice(block, ids)\` for a \`choice\` block.
 
 - Validate with the catalog schema (\`uiSurfaceSchema\`) before you render. The component trusts the shape it is given, and shows "No se pudo mostrar la vista generada." for a missing surface or an unknown \`kind\`.
 - The model supplies words and numbers only. It cannot send markup, styles, URLs or actions, and every block draws with the Shell's tokens, so a generated view re-themes with the preset.
@@ -490,7 +490,7 @@ render(<Demo />);`,
 
 - Read-only in a chat and in a draft: each row shows an empty, hairline box, so it reads as a checklist that is not live yet.
 - In a running app the host passes \`checked\` (booleans) and \`onToggle(index, next)\`, and the rows become real checkboxes. The model never sets that state; the app's own storage does.
-- \`renderItem(text, index)\` replaces a row entirely.`,
+- \`disabled\` while a toggle is saving: the boxes ignore input and keep focus (\`aria-disabled\`, not \`disabled\`).`,
     `function Demo(){ const [c,setC]=React.useState([true,false,false]);
   return <>
     <A.ChecklistBlock title="Semana 1 (vista previa)" items={["Pedir cajas","Avisar al edificio","Contratar el camión"]} />
