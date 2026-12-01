@@ -32,6 +32,8 @@ export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
 export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
 /** After that backoff, the terminal start-failure write keeps being retried at this steady interval. */
 export const FAILURE_RETRY_MS = 30_000;
+/** How long shutdown waits for an in-flight step to settle after its driver has stopped. */
+export const FLOW_DRAIN_MS = 10_000;
 
 export type StepState = "ready" | "started" | "waiting" | "skipped" | "done" | "failed" | "unknown";
 
@@ -185,11 +187,23 @@ export class Flows {
     for (const stop of cancel) stop();
   }
 
-  /** Resolves when every step that was already in flight has finished. Shutdown cancels retries first. */
-  drain(): Promise<void> {
+  /**
+   * Resolves when every step that was already in flight has finished, or when `timeoutMs` elapses.
+   * Shutdown stops drivers first, then waits here so a settlement can still be written.
+   */
+  drain(timeoutMs = FLOW_DRAIN_MS): Promise<void> {
     if (this.#busy.size === 0) return Promise.resolve();
     return new Promise((resolve) => {
-      this.#drainWaiters.push(resolve);
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(finish, timeoutMs);
+      this.#drainWaiters.push(finish);
     });
   }
 
@@ -618,7 +632,26 @@ export class Flows {
     } catch {
       attempt = { status: "silent", unknownWrite: false, invocationId: "" };
     }
+    // Shutdown closed the scheduler before the App was called. Leave the step ready; if this write cannot land, the
+    // started row and its effect marker are what recovery reads.
+    if (this.#closed && attempt.status === "silent" && attempt.invocationId === "" && !attempt.unknownWrite) {
+      this.#restoreUninvoked(job, plan.stepId);
+      return;
+    }
     await this.#saveResult(job, plan.stepId, attempt);
+  }
+
+  #restoreUninvoked(job: Job, stepId: string) {
+    try {
+      transaction(this.#db, () => {
+        const step = this.#step(job.orgId, stepId);
+        if (step?.state !== "started") return;
+        transition("started", "ready");
+        this.#db.prepare("UPDATE flow_step SET state = 'ready' WHERE org_id = ? AND id = ?").run(job.orgId, stepId);
+      });
+    } catch {
+      // The store may already be closed.
+    }
   }
 
   /**

@@ -25,6 +25,7 @@ import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
 import { createChatSources, type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
+import { FLOW_DRAIN_MS } from "./flows.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -285,9 +286,11 @@ function createControl(options: ServerOptions) {
         });
     } finally {
       try {
+        // Cancel scheduling before stopping drivers, so an in-flight invoke settles while SQLite is still open.
         store.flows.close();
-        await store.flows.drain();
+        kernel.close();
         await kernel.shutdown();
+        await store.flows.drain(FLOW_DRAIN_MS);
       } finally {
         try {
           await store.close();

@@ -221,6 +221,8 @@ export class Kernel {
   #started = new Map<Runtime, RuntimeDriver>();
   #running = new Map<ProcessId, Running>();
   #apps = new Map<string, AppProcess>();
+  /** Shutdown has begun. New starts and process replacements are refused. */
+  #closed = false;
 
   constructor(store: Store, drivers: Partial<Record<Runtime, () => RuntimeDriver>>, options: KernelOptions = {}) {
     this.#store = store;
@@ -301,6 +303,10 @@ export class Kernel {
         slot.release();
       }
     };
+    if (this.#closed) {
+      this.#store.endProcess(scope, process.id, "stopped");
+      throw new ProcessGoneError();
+    }
     const calls: GuestCalls = {
       call: async (invocation, binding, method, args) => {
         const live = typeof invocation === "string" ? invocations.get(invocation) : undefined;
@@ -326,6 +332,13 @@ export class Kernel {
       const reason = error instanceof GuestError ? error.code : "start_failed";
       this.#store.endProcess(scope, process.id, reason);
       throw new StoreInputError("La app no pudo iniciar.");
+    }
+    // The start can resolve after shutdown began. Stop it here: nothing has been invoked, and `shutdown` already
+    // walked the registry.
+    if (this.#closed) {
+      await handle.stop().catch(() => {});
+      this.#store.endProcess(scope, process.id, "stopped");
+      throw new ProcessGoneError();
     }
     if (violated) {
       await handle.stop().catch(() => {});
@@ -552,6 +565,7 @@ export class Kernel {
     let current = this.#apps.get(key);
     if (current?.stopping) {
       await current.stopping;
+      if (this.#closed) throw new ProcessGoneError();
       return this.runApp(scope, appId, method, args, options, admission);
     }
     if (current && scopeOf(current.scope).actor !== scopeOf(scope).actor) {
@@ -560,6 +574,7 @@ export class Kernel {
       current = undefined;
     }
     if (!current) {
+      if (this.#closed) throw new ProcessGoneError();
       current = {
         scope,
         id: this.startApp(scope, appId).then((process) => process.id),
@@ -575,6 +590,8 @@ export class Kernel {
     let id: ProcessId | undefined;
     try {
       id = await running.id;
+      // Shutdown can win against a start that was already in flight. The App has not been called.
+      if (this.#closed) throw new ProcessGoneError();
       return await this.invoke(scope, id, method, args, {
         actor: options.actor,
         readOnly: options.readOnly === true,
@@ -591,13 +608,13 @@ export class Kernel {
         void stop(running);
       }
       // The id was stale before the App ran. Start the process the org keeps now, once.
-      if (error instanceof ProcessGoneError && !admission.reResolved) {
+      if (error instanceof ProcessGoneError && !admission.reResolved && !this.#closed) {
         forget(running);
         return this.runApp(scope, appId, method, args, options, { ...admission, reResolved: true });
       }
       throw error;
     } finally {
-      if (--running.active === 0 && running.expire && this.#apps.get(key) === running) {
+      if (--running.active === 0 && running.expire && !this.#closed && this.#apps.get(key) === running) {
         running.timer = setTimeout(() => {
           running.stopping = stop(running).then(() => forget(running));
         }, 60_000).unref();
@@ -655,7 +672,14 @@ export class Kernel {
     return running.info;
   }
 
+  /** Refuse new processes and replacements. In-flight starts must not invoke once they resolve. */
+  close(): void {
+    this.#closed = true;
+    for (const app of this.#apps.values()) clearTimeout(app.timer);
+  }
+
   async shutdown(): Promise<void> {
+    this.close();
     for (const running of [...this.#running.values()]) await this.stopProcess(running.scope, running.info.id);
     for (const driver of this.#started.values()) await driver.shutdown();
     this.#started.clear();
