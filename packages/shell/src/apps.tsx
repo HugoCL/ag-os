@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppSpec } from "../../agent/src/app-spec";
 import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { liveViews } from "./live.ts";
@@ -186,7 +186,9 @@ async function lostAccess(response: Response) {
 }
 
 export function RunningApp({ id, onShare }: { id: string; onShare: () => void }) {
-  const [view, setView] = useState<Checklist>();
+  const [view, setShownView] = useState<Checklist>();
+  const [updates, setUpdates] = useState(0);
+  const latest = useRef<string>(undefined);
   const [access, setAccess] = useState<AppAccess>();
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
@@ -199,6 +201,10 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
   const heading = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(false);
   const path = `/shell/api/apps/${id}`;
+  const setView = useCallback((next: Checklist | undefined) => {
+    latest.current = next && JSON.stringify(next);
+    setShownView(next);
+  }, []);
   const limit = view?.private ? 100 : 20;
 
   useEffect(() => {
@@ -235,7 +241,10 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
             (shown.current ? setRefreshError : setError)(await failure(response, fallback));
             continue;
           }
-          setView(await response.json());
+          const next = (await response.json()) as Checklist;
+          // A reload that changes what is on screen came from someone else. Assistive tech hears it once.
+          if (shown.current && JSON.stringify(next) !== latest.current) setUpdates((count) => count + 1);
+          setView(next);
           // The first view replaces the error of an earlier failed load. Later ones keep the error of an action.
           if (!shown.current) setError("");
           setRefreshError("");
@@ -276,7 +285,7 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       reload.current = () => {};
       shown.current = false;
     };
-  }, [id, path]);
+  }, [id, path, setView]);
 
   useEffect(() => {
     if (lost && focusHeading.current) heading.current?.focus();
@@ -331,6 +340,9 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
       )}
       {error && <p role="alert">{error}</p>}
       {refreshError && refreshError !== error && <p role="alert">{refreshError}</p>}
+      <p className="ag-sr" role="status">
+        {updates > 0 && <span key={updates}>La lista cambió.</span>}
+      </p>
       {!view && !access && !error && <p role="status">Cargando app…</p>}
       {access && <AccessPanel path={`${path}/access`} access={access} onChange={setAccess} />}
       {view && (
