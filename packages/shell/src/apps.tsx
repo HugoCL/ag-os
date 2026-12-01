@@ -21,6 +21,12 @@ type AppAccess = {
   providers: { id: string; label: string; linked: boolean }[];
 };
 
+/** The kernel's 409 codes for a draft whose sources forbid an app, in the words the panel uses. */
+const refusals = new Map([
+  ["source_restricted", "Este chat usó fuentes externas; no se puede crear la app."],
+  ["source_unavailable", "La selección de la fuente ya no está disponible."],
+]);
+
 function checklist(items: string[]): UiSurfaceProps["surface"] {
   return { version: 1, blocks: [{ kind: "checklist", title: "Tareas", items }] };
 }
@@ -48,6 +54,7 @@ export function AppDraftPanel({
   const [error, setError] = useState("");
   const [confirmationRefused, setConfirmationRefused] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
   const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
@@ -56,11 +63,16 @@ export function AppDraftPanel({
     try {
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
       if (action === "confirm" && response.status === 409) {
-        const refusal = (await response.json()) as { code?: string };
-        if (refusal.code === "source_restricted" || refusal.code === "source_unavailable") {
-          // Crear app goes away while it has focus; Cancelar borrador is the decision left.
-          flushSync(() => setConfirmationRefused(true));
-          cancelButton.current?.focus();
+        const refusal = refusals.get(((await response.json()) as { code?: string }).code ?? "");
+        if (refusal) {
+          // Crear app goes away. If it still had focus, Cancelar borrador is the decision left; focus that moved on
+          // since the press, such as into the composer, stays where it is.
+          const hadFocus = document.activeElement === createButton.current;
+          flushSync(() => {
+            setConfirmationRefused(true);
+            setError(refusal);
+          });
+          if (hadFocus) cancelButton.current?.focus();
           return;
         }
       }
@@ -102,7 +114,7 @@ export function AppDraftPanel({
             Cancelar borrador
           </Button>
           {!blocked && (
-            <Button aria-disabled={pending || undefined} onClick={() => void decide("confirm")}>
+            <Button ref={createButton} aria-disabled={pending || undefined} onClick={() => void decide("confirm")}>
               Crear app
             </Button>
           )}
