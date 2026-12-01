@@ -16,7 +16,15 @@ import type {
 import { GuestError, InvokeTimeout, parseJsonValue, StoreInputError } from "@ag-os/protocol";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { CallLimiter, GateBusy, type GateRelease } from "./limits.ts";
-import { type AccessDecision, actorOf, gateKey, type InvocationActor, isReadOnly, type Store } from "./store.ts";
+import {
+  type AccessDecision,
+  actorOf,
+  gateKey,
+  type InvocationActor,
+  isReadOnly,
+  REFUSALS,
+  type Store,
+} from "./store.ts";
 
 export type KernelOptions = {
   limits?: Partial<ProcessLimits>;
@@ -42,14 +50,17 @@ export class AppBusyError extends StoreInputError {
   }
 }
 
-/** The decision of the route denied a person whose invocation waited. It carries the answer that the route gives. */
-export class AccessDeniedError extends StoreInputError {
+/** A refusal with a code that a route can answer with, so that it does not become a bare error of the App. */
+export class RefusedError extends StoreInputError {
   readonly code: string;
   constructor(code: string, message: string) {
     super(message);
     this.code = code;
   }
 }
+
+/** The decision of the route denied a person whose invocation waited. It carries the answer that the route gives. */
+export class AccessDeniedError extends RefusedError {}
 
 /** The App did not answer within the invoke limit. The driver has ended the process. */
 export class InvokeTimeoutError extends StoreInputError {}
@@ -118,8 +129,16 @@ function waiterOf(actor: InvocationActor): string {
   }
 }
 
+/**
+ * The refusals of the kernel that an App may let propagate out of an invocation. The caller gets the code with the
+ * kernel's own text, which read-through sharing needs to tell a reader why a write did not happen.
+ */
+const PROPAGATED = ["read_only_caller"] as const satisfies readonly (keyof typeof REFUSALS)[];
+
 /** What the caller of an invocation sees of a failure: the message of the App, and no more. */
 function failure(error: unknown): StoreInputError {
+  const refused = PROPAGATED.find((code) => error instanceof GuestError && error.code === code);
+  if (refused) return new RefusedError(refused, REFUSALS[refused]);
   const message = error instanceof GuestError ? error.message.replace(CONTROL_CHARS, "") : "La app no respondió.";
   // The class is the driver's. An App that sets the code `timeout` itself reaches here as a plain GuestError.
   return error instanceof InvokeTimeout ? new InvokeTimeoutError(message) : new StoreInputError(message);

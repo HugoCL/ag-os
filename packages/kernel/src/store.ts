@@ -137,7 +137,7 @@ function isUnknownOutcome(code: string, callId?: string): boolean {
 }
 
 /** The refusals that a guest can see. Each one is a code and a short message. */
-const REFUSALS = {
+export const REFUSALS = {
   unknown_process: "Proceso desconocido.",
   process_stopped: "El proceso está detenido.",
   no_grant: "No hay una grant para ese binding.",

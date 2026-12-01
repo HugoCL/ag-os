@@ -4,7 +4,7 @@ import type { AppId, JsonValue } from "@ag-os/protocol";
 import { sha256 } from "@ag-os/protocol";
 import type { AppAccess, AppGrant, LinkAttempt, Publication } from "./app-access.ts";
 import { appProviderConfig } from "./app-providers.ts";
-import { AppBusyError, type RunOptions } from "./kernel.ts";
+import { AppBusyError, RefusedError, type RunOptions } from "./kernel.ts";
 import { ATTEMPT_TTL, finishOidc, oidcAttempts, oidcClient, readCookie, startOidc } from "./oidc.ts";
 
 const HANDOFF_TTL_MS = 60_000;
@@ -374,6 +374,11 @@ export function createAppGateway(options: {
         return response
           .writeHead(503, { "content-type": "application/json" })
           .end(JSON.stringify({ code: "busy", error: error.message }));
+      }
+      if (error instanceof RefusedError) {
+        return response
+          .writeHead(403, { "content-type": "application/json" })
+          .end(JSON.stringify({ code: error.code, error: error.message }));
       }
       return response.writeHead(502).end();
     }

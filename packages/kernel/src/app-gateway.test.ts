@@ -30,13 +30,24 @@ const runs: {
   invoked: number;
   /** Makes `list` and `view` try a write first, and records how each attempt ended. */
   tryWriteWhenReading: boolean;
+  /** Lets the refusal of that write propagate out of the App, as an App that does not catch it does. */
+  propagateRefusal: boolean;
   attempts: string[];
   /** Holds a `add` in flight until it is released. */
   hold: Promise<void> | undefined;
   holding: number;
   /** The binding that the fake App calls: `NOTES` for the notes App, `ITEMS` for a checklist. */
   binding: string;
-} = { spawned: 0, invoked: 0, tryWriteWhenReading: false, attempts: [], hold: undefined, holding: 0, binding: "NOTES" };
+} = {
+  spawned: 0,
+  invoked: 0,
+  tryWriteWhenReading: false,
+  propagateRefusal: false,
+  attempts: [],
+  hold: undefined,
+  holding: 0,
+  binding: "NOTES",
+};
 
 const driver: RuntimeDriver = {
   runtime: "container",
@@ -60,6 +71,8 @@ const driver: RuntimeDriver = {
           if (runs.tryWriteWhenReading && (method === "view" || method === "list")) {
             const attempt = await calls.call(invocation, runs.binding, "put", ["probe", 1]);
             runs.attempts.push(attempt.status === "error" ? attempt.code : attempt.status);
+            if (runs.propagateRefusal && attempt.status === "error")
+              throw new GuestError(attempt.code, attempt.message);
           }
           if (method === "add" && runs.hold) {
             runs.holding++;
@@ -665,4 +678,44 @@ test("the Shell runs its app view as a read-only invocation, and answers busy wi
   release.resolve();
   assert.equal((await writing).status, 200);
   assert.deepEqual((await Promise.all(reads)).map((read) => read.status).sort(), [200, 503]);
+});
+
+const READ_ONLY_REFUSAL = { code: "read_only_caller", error: "La invocación es de solo lectura." };
+
+test("a read_only_caller refusal that the App lets propagate reaches the App Gateway with its code and text", async (t) => {
+  const g = await setup(t);
+  const owner = await g.open(NOTES, OWNER);
+  runs.tryWriteWhenReading = true;
+  runs.propagateRefusal = true;
+  t.after(() => {
+    runs.tryWriteWhenReading = false;
+    runs.propagateRefusal = false;
+  });
+  const refused = await g.app(NOTES, "/.agos/api/list", owner.cookie);
+  assert.equal(refused.status, 403);
+  assert.deepEqual(JSON.parse(refused.body), READ_ONLY_REFUSAL);
+  // Control: the same list answers when the App writes nothing.
+  runs.propagateRefusal = false;
+  runs.tryWriteWhenReading = false;
+  assert.equal((await g.app(NOTES, "/.agos/api/list", owner.cookie)).status, 200);
+});
+
+test("a read_only_caller refusal that the App lets propagate reaches the Shell with its code and text", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  runs.binding = "ITEMS";
+  runs.tryWriteWhenReading = true;
+  runs.propagateRefusal = true;
+  t.after(() => {
+    runs.binding = "NOTES";
+    runs.tryWriteWhenReading = false;
+    runs.propagateRefusal = false;
+  });
+  const cookie = await g.signIn(OWNER);
+  const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
+  const refused = await view();
+  assert.equal(refused.status, 403);
+  assert.deepEqual(JSON.parse(refused.body), READ_ONLY_REFUSAL);
+  runs.propagateRefusal = false;
+  runs.tryWriteWhenReading = false;
+  assert.equal((await view()).status, 200, "control: the same view answers when the App writes nothing");
 });

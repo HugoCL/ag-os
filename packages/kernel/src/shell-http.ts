@@ -6,7 +6,7 @@ import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply
 import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
-import { AppBusyError } from "./kernel.ts";
+import { AppBusyError, RefusedError } from "./kernel.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
@@ -454,6 +454,7 @@ export function createShell(
           if (error instanceof AppBusyError) {
             return sendJson(response, 503, { code: "busy", error: error.message });
           }
+          if (error instanceof RefusedError) return sendJson(response, 403, { code: error.code, error: error.message });
           return sendJson(response, 502, { error: "La app no pudo responder." });
         }
       }
