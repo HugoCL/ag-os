@@ -587,7 +587,7 @@ const proposalLayout = (proposalId: string) => `proposal-${proposalId}`;
 /**
  * A flow that the agent proposed in a chat. The owner changes it on the canvas and confirms it, which creates the flow
  * disabled, or discards it. Nothing here saves a version or runs anything before the confirm. `onUnsavedChange` lets
- * the Shell ask before it navigates away from edits; Confirmar and Descartar leave without asking.
+ * the Shell ask before it navigates away from edits or reloads; Confirmar and Descartar leave without asking.
  */
 export function FlowProposalEditor({
   proposalId,
@@ -653,10 +653,6 @@ export function FlowProposalEditor({
     proposalEdited(canvas, proposed, name);
   useEffect(() => {
     onUnsavedChange?.(edited);
-    if (!edited) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
   }, [edited, onUnsavedChange]);
   useEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 
