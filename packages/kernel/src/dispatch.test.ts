@@ -614,6 +614,9 @@ test("KV get, list, put and delete match by resource and keep stable hashes acro
   const listA = await read("A", "list", []);
   assert.equal(listA.entries[0]?.kind, "kv-resource");
   assert.notDeepEqual(getA.entries, getB.entries);
+  const hashOf = (entries: readonly { kind: string; hash?: string }[]) => entries.map((entry) => entry.hash);
+  assert.ok(hashOf(getA.entries)[0], "a kv key read records a hash");
+  assert.notEqual(hashOf(getA.entries)[0], hashOf(getB.entries)[0], "one key in two resources has two hashes");
   assert.equal((await store.dispatch(org, process.id, "A", "put", [...key, 1])).status, "done");
   const putA = auditWrite(store);
   assert.ok(putA);
