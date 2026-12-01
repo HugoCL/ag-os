@@ -138,6 +138,8 @@ export interface DialogProps {
   size?: "sm" | "md" | "lg";
   /** Documentation only: render in the flow instead of as a modal. */
   inline?: boolean;
+  /** The Shell: false while the dialog's work must finish first; Escape and Cerrar do nothing. */
+  dismissible?: boolean;
   className?: string;
   children?: React.ReactNode;
 }
@@ -167,6 +169,7 @@ export interface ConversationProps extends React.HTMLAttributes<HTMLDivElement> 
 export declare function Conversation(props: ConversationProps): React.ReactElement;
 
 export interface ConversationEmptyStateProps {
+  /** The Shell: `null` leaves the label out. */
   eyebrow?: React.ReactNode;
   /** Wrap the last word in <em> to set it in ink; the rest is grey. */
   title?: React.ReactNode;
