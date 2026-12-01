@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { AppSpec } from "../../agent/src/app-spec";
-import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { liveViews, lostAccess, serialLoads } from "./live.ts";
-import { UiSurface } from "./ui-surface";
+import { Artifact, Badge, Button, UiSurface } from "./ui";
 import "./apps.css";
 
 export type AppSummary = { id: string; name: string; private?: true };
@@ -22,9 +22,11 @@ type AppAccess = {
   providers: { id: string; label: string; linked: boolean }[];
 };
 
-function checklist(title: string, items: string[]): UiSurfaceV1 {
-  return { version: 1, blocks: [{ kind: "checklist", title, items }] };
-}
+/** The kernel's 409 codes for a draft whose sources forbid an app, in the words the panel uses. */
+const refusals = new Map([
+  ["source_restricted", "Este chat usó fuentes externas; no se puede crear la app."],
+  ["source_unavailable", "La selección de la fuente ya no está disponible."],
+]);
 
 function post(path: string, body: Record<string, unknown> = {}) {
   return fetch(path, {
@@ -48,6 +50,8 @@ export function AppDraftPanel({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmationRefused, setConfirmationRefused] = useState(false);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
   const blocked = confirmationRefused || (draft.sourced ? draft.spec.items.length === 0 : externallySourced);
 
   async function decide(action: "confirm" | "cancel") {
@@ -56,9 +60,16 @@ export function AppDraftPanel({
     try {
       const response = await post(`/shell/api/drafts/${draft.id}/${action}`);
       if (action === "confirm" && response.status === 409) {
-        const refusal = (await response.json()) as { code?: string };
-        if (refusal.code === "source_restricted" || refusal.code === "source_unavailable") {
-          setConfirmationRefused(true);
+        const refusal = refusals.get(((await response.json()) as { code?: string }).code ?? "");
+        if (refusal) {
+          // Crear app goes away. If it still had focus, Cancelar borrador is the decision left; focus that moved on
+          // since the press, such as into the composer, stays where it is.
+          const hadFocus = document.activeElement === createButton.current;
+          flushSync(() => {
+            setConfirmationRefused(true);
+            setError(refusal);
+          });
+          if (hadFocus) cancelButton.current?.focus();
           return;
         }
       }
@@ -73,14 +84,41 @@ export function AppDraftPanel({
   }
 
   return (
-    <aside className="app-draft" aria-labelledby="app-draft-heading">
-      <button type="button" className="draft-back" onClick={onBack}>
-        Volver al chat
-      </button>
-      <h2 id="app-draft-heading" tabIndex={-1}>
-        App en borrador
-      </h2>
-      <p className="muted" role="status">
+    <Artifact
+      className="ag-draft"
+      titleId="app-draft-heading"
+      title={draft.spec.title}
+      badge={<Badge tone="signal">Borrador</Badge>}
+      description="Solo lectura. No se ha creado ninguna app."
+      actions={
+        <Button variant="ghost" size="sm" className="ag-draft-back" onClick={onBack}>
+          Volver al chat
+        </Button>
+      }
+      footer={
+        <>
+          {error && (
+            <p className="ag-error" role="alert">
+              {error}
+            </p>
+          )}
+          <Button
+            ref={cancelButton}
+            variant="outline"
+            aria-disabled={pending || undefined}
+            onClick={() => void decide("cancel")}
+          >
+            Cancelar borrador
+          </Button>
+          {!blocked && (
+            <Button ref={createButton} aria-disabled={pending || undefined} onClick={() => void decide("confirm")}>
+              Crear app
+            </Button>
+          )}
+        </>
+      }
+    >
+      <p className="ag-hint" role="status">
         {draft.sourced
           ? blocked
             ? "La selección de la fuente ya no está disponible."
@@ -90,23 +128,9 @@ export function AppDraftPanel({
             : "Revisa la lista antes de crear la app."}
       </p>
       {!(draft.sourced && blocked) && (
-        <UiSurface
-          surface={checklist(draft.spec.title, draft.spec.items)}
-          checklistItem={(text) => (draft.sourced ? <span className="source-excerpt">{text}</span> : text)}
-        />
+        <UiSurface checklist={{ title: "Tareas", items: draft.spec.items.map((text) => ({ text })) }} />
       )}
-      <div className="app-actions">
-        {!blocked && (
-          <button type="button" className="primary" disabled={pending} onClick={() => void decide("confirm")}>
-            Confirmar
-          </button>
-        )}
-        <button type="button" disabled={pending} onClick={() => void decide("cancel")}>
-          Cancelar
-        </button>
-      </div>
-      {error && <p role="alert">{error}</p>}
-    </aside>
+    </Artifact>
   );
 }
 
@@ -334,21 +358,9 @@ export function RunningApp({ id, onShare }: { id: string; onShare: () => void })
         <>
           {view.items.length === 0 && <p className="muted">Todavía no hay tareas.</p>}
           <UiSurface
-            surface={checklist(
-              "Tareas",
-              view.items.map((item) => item.text),
-            )}
-            checklistItem={(label, index) => (
-              <label className="app-check">
-                <input
-                  type="checkbox"
-                  checked={view.items[index]?.done ?? false}
-                  disabled={pending}
-                  onChange={(event) => void mutate("toggle", { index, done: event.target.checked })}
-                />
-                {view.private ? <span className="source-excerpt">{label}</span> : label}
-              </label>
-            )}
+            checklist={{ title: "Tareas", items: view.items }}
+            onToggle={(index, done) => void mutate("toggle", { index, done })}
+            disabled={pending}
           />
           {view.items.length < limit ? (
             <form

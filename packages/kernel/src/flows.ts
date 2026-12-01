@@ -16,11 +16,14 @@ import type { Audit } from "./audit.ts";
 import type { ChangeHashes } from "./change-sets.ts";
 import { applyGrowth } from "./data-requirements.ts";
 import {
+  chooseEdge,
   executionOrder,
+  type FlowNode,
   type FlowSpec,
   flowLinks,
   invokable,
   isTrigger,
+  MINUTE_MS,
   parseFlowSpec,
   resolveArguments,
 } from "./flow-spec.ts";
@@ -118,6 +121,21 @@ type StepRow = {
   error: string | null;
 };
 
+/** A run that waits at a delay or an approval: a step of it is `waiting`. */
+const PARKED = `EXISTS (SELECT 1 FROM flow_step w WHERE w.org_id = r.org_id AND w.run_id = r.id AND w.state = 'waiting')`;
+
+type StepViewRow = {
+  id: string;
+  nodeId: string;
+  state: string;
+  invocationId: string | null;
+  attempts: string;
+  output: string | null;
+  error: string | null;
+  wakeAt: number | null;
+  decision: "approved" | "denied" | null;
+};
+
 const unavailable = () => new StoreInputError("Ese flujo no está disponible.");
 const notRunnable = () => new StoreInputError("El flujo está deshabilitado.");
 const flowBusy = () => new StoreInputError("El workspace no admite otra ejecución (flow_busy).");
@@ -207,12 +225,17 @@ export class Flows {
   pumpInBackground(): void {
     if (this.#closed) return;
     if (!this.#pumpRetry) {
-      try {
-        this.#triggers.scan();
-        this.#armTriggers();
-      } catch (error) {
-        this.#failPump(error);
+      // A trigger scan that keeps failing must not starve the delays, so each has its own try.
+      let failed = false;
+      for (const work of [() => this.#triggers.scan(), () => this.#wakeDelays()]) {
+        try {
+          work();
+        } catch (error) {
+          if (!failed) this.#failPump(error);
+          failed = true;
+        }
       }
+      if (!failed) this.#armTriggers();
     }
     if (this.#pumping) {
       try {
@@ -478,9 +501,11 @@ export class Flows {
   }
 
   #hasRunRoom(flow: FlowWorkspace): boolean {
+    // Every unfinished run counts toward the waiting bound, including one still in flight. An admitted run can
+    // then pause or wait without a second check, and the workspace cannot go past the bound.
     return (
       this.#count(flow.orgId, flow.workspaceId, "active") < MAX_IN_FLIGHT &&
-      this.#count(flow.orgId, flow.workspaceId, "waiting") < MAX_WAITING
+      this.#count(flow.orgId, flow.workspaceId, "unfinished") < MAX_WAITING
     );
   }
 
@@ -526,8 +551,10 @@ export class Flows {
     return (
       this.#db
         .prepare(
-          `SELECT id, flow_id AS flowId, version, state, created_at AS createdAt FROM flow_run
-           WHERE org_id = ? AND flow_id = ? ORDER BY created_at DESC, id DESC`,
+          `SELECT id, flow_id AS flowId, version,
+                  CASE WHEN state = 'active' AND ${PARKED} THEN 'waiting' ELSE state END AS state,
+                  created_at AS createdAt
+           FROM flow_run r WHERE org_id = ? AND flow_id = ? ORDER BY created_at DESC, id DESC`,
         )
         .all(flow.orgId, flow.id) as { id: string; flowId: string; version: number; state: string; createdAt: number }[]
     ).map((row) => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
@@ -575,9 +602,9 @@ export class Flows {
     const run = this.#ownedRun(scope, runId);
     transaction(this.#db, () => {
       if (run.state === "paused") {
-        const step = this.#nextReady(run.orgId, run.id);
+        const step = this.#stepWhere(run.orgId, run.id, "waiting") ?? this.#nextReady(run.orgId, run.id);
         if (!step) throw new StoreInputError("La ejecución no tiene un paso en espera.");
-        transition("ready", "failed");
+        transition(step.state as StepState, "failed");
         this.#failStep(run, step, "El dueño canceló la ejecución.");
         this.#audit.append(
           run.orgId,
@@ -608,9 +635,142 @@ export class Flows {
     return this.show(scope, run.id);
   }
 
+  async approve(scope: Scope, runId: unknown, stepId: unknown): Promise<FlowRunView> {
+    return this.#decide(scope, runId, stepId, "approved");
+  }
+
+  async deny(scope: Scope, runId: unknown, stepId: unknown): Promise<FlowRunView> {
+    return this.#decide(scope, runId, stepId, "denied");
+  }
+
+  /**
+   * The owner's decision on one approval. The compare-and-swap names that run and that step while it is `waiting`
+   * and the node is an approval, so a retry of an earlier step cannot decide the next one. A step that is no longer
+   * waiting is refused the same way every time.
+   */
+  async #decide(scope: Scope, runId: unknown, stepId: unknown, decision: "approved" | "denied"): Promise<FlowRunView> {
+    if (this.#closed) throw stopping();
+    const run = this.#ownedRun(scope, runId);
+    const refused = () => new StoreInputError("Ese paso no espera una aprobación.");
+    if (typeof stepId !== "string") throw refused();
+    transaction(this.#db, () => {
+      const state = this.#runState(run.orgId, run.id);
+      const step = this.#step(run.orgId, stepId);
+      const node = step && this.#spec(run.orgId, run.flowId, run.version).nodes.find((item) => item.id === step.nodeId);
+      if (
+        !step ||
+        step.runId !== run.id ||
+        step.state !== "waiting" ||
+        node?.kind !== "approval" ||
+        (state !== "active" && state !== "paused")
+      ) {
+        throw refused();
+      }
+      const to = decision === "approved" ? "done" : "failed";
+      transition("waiting", to);
+      const result = this.#db
+        .prepare(
+          `UPDATE flow_step SET state = ?, error = ?, decision = ?, decided_by = ?, decided_at = ?
+           WHERE org_id = ? AND run_id = ? AND id = ? AND state = 'waiting'`,
+        )
+        .run(
+          to,
+          decision === "denied" ? "El dueño rechazó la aprobación." : null,
+          decision,
+          run.actor ?? "local-owner",
+          this.#now(),
+          run.orgId,
+          run.id,
+          step.id,
+        );
+      if (Number(result.changes) !== 1) throw refused();
+      const job = this.#jobFrom(run);
+      this.#audit.append(
+        run.orgId,
+        decision === "approved" ? "flow.approve" : "flow.deny",
+        step.id,
+        { flowId: run.flowId, runId: run.id, decision },
+        actorOf(run.actor),
+      );
+      this.#record(job, step, to);
+      if (to === "done") this.#release(job);
+      else this.#failRunState(job);
+    });
+    await this.#untilSettled(run.id);
+    return this.show(scope, run.id);
+  }
+
+  /**
+   * Wakes each delay whose time has come, one transaction per step. A failed write is reported once for the scan
+   * and retried on the pump backoff. The scan continues, so that failure cannot starve a later due delay.
+   */
+  #wakeDelays(): void {
+    if (this.#closed) return;
+    const due = this.#db
+      .prepare(
+        `SELECT s.org_id AS orgId, s.id AS stepId FROM flow_step s
+         JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id
+         JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
+         WHERE s.state = 'waiting' AND s.wake_at IS NOT NULL AND s.wake_at <= ? AND r.state = 'active' AND f.enabled = 1
+         ORDER BY s.wake_at, s.id`,
+      )
+      .all(this.#now()) as { orgId: string; stepId: string }[];
+    let failed = false;
+    for (const row of due) {
+      if (this.#closed) return;
+      try {
+        transaction(this.#db, () => this.#wakeOne(row.orgId, row.stepId));
+      } catch (error) {
+        if (!failed) this.#failPump(error);
+        failed = true;
+      }
+    }
+  }
+
+  /** Ends one delay. It reads the run again, so a pause, a disable, or another scan since the list is honored. */
+  #wakeOne(orgId: string, stepId: string): void {
+    const row = this.#db
+      .prepare(
+        `SELECT s.id, s.run_id AS runId, s.node_id AS nodeId, s.invocation_id AS invocationId,
+                r.flow_id AS flowId, r.version, r.workspace_id AS workspaceId, r.input,
+                r.state AS runState, f.enabled
+         FROM flow_step s
+         JOIN flow_run r ON r.org_id = s.org_id AND r.id = s.run_id
+         JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
+         WHERE s.org_id = ? AND s.id = ?`,
+      )
+      .get(orgId, stepId) as (Job & StepRow & { runState: string }) | undefined;
+    if (row?.runState !== "active" || row.enabled !== 1) return;
+    transition("waiting", "done");
+    const result = this.#db
+      .prepare(
+        `UPDATE flow_step SET state = 'done' WHERE org_id = ? AND id = ?
+         AND state = 'waiting' AND wake_at IS NOT NULL AND wake_at <= ?`,
+      )
+      .run(orgId, stepId, this.#now());
+    if (Number(result.changes) !== 1) return;
+    const job: Job = { ...row, orgId, stepId: row.id, notBefore: 0 };
+    this.#record(job, row, "done");
+    this.#release(job);
+  }
+
+  /**
+   * A waiting step ended well. The run is in flight again, so when the workspace already runs ten it waits its turn
+   * paused, and `#resume` starts it when a slot frees. The next step is admitted only by `#plan`, which checks the flow.
+   */
+  #release(job: Job): void {
+    this.#advance(job);
+    if (this.#runState(job.orgId, job.runId) !== "active") return;
+    if (this.#count(job.orgId, job.workspaceId, "active") <= MAX_IN_FLIGHT) return;
+    this.#db
+      .prepare("UPDATE flow_run SET state = 'paused', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'active'")
+      .run(this.#now(), job.orgId, job.runId);
+  }
+
   /** Runs every due step that is not already in flight, and waits for the runs this call started. */
   async pump(): Promise<void> {
     this.#triggers.scan();
+    this.#wakeDelays();
     return this.#pumpSteps();
   }
 
@@ -985,6 +1145,12 @@ export class Flows {
       this.#failRun(job, step, "El paso ya no está en el flujo.");
       return;
     }
+    if (!isTrigger(node) && !this.#reached(job, spec, node)) {
+      transition("ready", "skipped");
+      this.#save(job, step, "skipped", null, null);
+      this.#advance(job);
+      return;
+    }
     if (isTrigger(node)) {
       const text = JSON.stringify(JSON.parse(job.input) as JsonValue);
       if (exceedsOutputLimit(text)) {
@@ -1004,6 +1170,17 @@ export class Flows {
       this.#advance(job);
       return;
     }
+    if (node.kind === "branch") {
+      const edge = chooseEdge(node, JSON.parse(job.input) as JsonValue, this.#outputs(job)) ?? null;
+      transition("ready", "done");
+      this.#save(job, step, "done", null, JSON.stringify({ edge }));
+      this.#advance(job);
+      return;
+    }
+    if (node.kind === "delay" || node.kind === "approval") {
+      this.#wait(job, step, node);
+      return;
+    }
     const invoke = invokable(node);
     const args = resolveArguments(invoke, JSON.parse(job.input) as JsonValue, this.#outputs(job));
     if (!args) {
@@ -1013,6 +1190,33 @@ export class Flows {
       return;
     }
     return { stepId: step.id, appId: invoke.appId as AppId, method: invoke.method, args };
+  }
+
+  /** A step runs when an edge into it is active: its source is done and, from a branch, is the edge that it picked. */
+  #reached(job: Job, spec: FlowSpec, node: FlowNode): boolean {
+    const parents = spec.edges.filter((edge) => edge.to === node.id).map((edge) => edge.from);
+    if (parents.length === 0) return true;
+    const states = new Map(
+      this.#db
+        .prepare("SELECT node_id AS nodeId, state FROM flow_step WHERE org_id = ? AND run_id = ?")
+        .all(job.orgId, job.runId)
+        .map((row) => [row.nodeId as string, row.state as string]),
+    );
+    const outputs = this.#outputs(job);
+    return parents.some((parent) => {
+      if (states.get(parent) !== "done") return false;
+      if (spec.nodes.find((item) => item.id === parent)?.kind !== "branch") return true;
+      return (outputs.get(parent) as { edge: string | null } | undefined)?.edge === node.id;
+    });
+  }
+
+  /** A delay or an approval. The run leaves the in-flight count while it waits, so its slot goes to another run. */
+  #wait(job: Job, step: StepRow, node: FlowNode) {
+    transition("ready", "waiting");
+    this.#save(job, step, "waiting", null, null);
+    const wakeAt = node.kind === "delay" ? this.#now() + node.minutes * MINUTE_MS : null;
+    this.#db.prepare("UPDATE flow_step SET wake_at = ? WHERE org_id = ? AND id = ?").run(wakeAt, job.orgId, step.id);
+    this.#resume(job.orgId, job.workspaceId);
   }
 
   #settle(job: Job, stepId: string, attempt: FlowAttempt) {
@@ -1066,6 +1270,10 @@ export class Flows {
     this.#db
       .prepare("UPDATE flow_step SET state = ?, error = ?, output = ? WHERE org_id = ? AND id = ?")
       .run(state, error, output, job.orgId, step.id);
+    this.#record(job, step, state);
+  }
+
+  #record(job: Job, step: Pick<StepRow, "id" | "nodeId" | "invocationId">, state: StepState) {
     this.#audit.append(
       job.orgId as OrgId,
       "flow.step",
@@ -1078,7 +1286,7 @@ export class Flows {
   #advance(job: Job) {
     const remaining = this.#db
       .prepare(
-        `SELECT count(*) AS count FROM flow_step WHERE org_id = ? AND run_id = ? AND state IN ('ready', 'started')`,
+        `SELECT count(*) AS count FROM flow_step WHERE org_id = ? AND run_id = ? AND state IN ('ready', 'started', 'waiting')`,
       )
       .get(job.orgId, job.runId)?.count;
     const now = this.#now();
@@ -1161,23 +1369,23 @@ export class Flows {
   #resume(orgId: string, workspaceId: string): string[] {
     const activated: string[] = [];
     let room = MAX_IN_FLIGHT - this.#count(orgId, workspaceId, "active");
-    if (room <= 0) return activated;
     const paused = this.#db
       .prepare(
-        `SELECT r.id FROM flow_run r JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
+        `SELECT r.id, ${PARKED} AS parked FROM flow_run r JOIN flow f ON f.org_id = r.org_id AND f.id = r.flow_id
          WHERE r.org_id = ? AND r.workspace_id = ? AND r.state = 'paused' AND f.enabled = 1
          ORDER BY r.created_at, r.id`,
       )
-      .all(orgId, workspaceId) as { id: string }[];
+      .all(orgId, workspaceId) as { id: string; parked: number }[];
     for (const row of paused) {
-      if (room <= 0) return activated;
+      // A run that waits at a delay or an approval holds no slot, so it needs none to go back to waiting.
+      if (!row.parked && room <= 0) continue;
       const result = this.#db
         .prepare(
           "UPDATE flow_run SET state = 'active', updated_at = ? WHERE org_id = ? AND id = ? AND state = 'paused'",
         )
         .run(this.#now(), orgId, row.id);
       if (Number(result.changes) > 0) activated.push(row.id);
-      room -= 1;
+      if (!row.parked) room -= 1;
     }
     return activated;
   }
@@ -1235,10 +1443,24 @@ export class Flows {
       .all() as Job[];
   }
 
-  #count(orgId: string, workspaceId: string, which: "active" | "waiting") {
-    const states = which === "active" ? "('active')" : "('paused', 'blocked')";
+  #count(orgId: string, workspaceId: string, which: "active" | "unfinished") {
+    // In flight is an active run with no waiting step. Unfinished is every run that is not done or failed:
+    // in flight, paused, blocked, or waiting. Admission holds that count under the waiting bound.
+    let match: string;
+    switch (which) {
+      case "active":
+        match = `r.state = 'active' AND NOT ${PARKED}`;
+        break;
+      case "unfinished":
+        match = `r.state NOT IN ('done', 'failed')`;
+        break;
+      default: {
+        const unreachable: never = which;
+        throw unreachable;
+      }
+    }
     const row = this.#db
-      .prepare(`SELECT count(*) AS count FROM flow_run WHERE org_id = ? AND workspace_id = ? AND state IN ${states}`)
+      .prepare(`SELECT count(*) AS count FROM flow_run r WHERE r.org_id = ? AND r.workspace_id = ? AND ${match}`)
       .get(orgId, workspaceId);
     return Number(row?.count ?? 0);
   }
@@ -1308,37 +1530,22 @@ export class Flows {
   #view(run: OwnedRun): FlowRunView {
     const steps = this.#db
       .prepare(
-        `SELECT id, node_id AS nodeId, state, invocation_id AS invocationId, attempts, output, error
+        `SELECT id, node_id AS nodeId, state, invocation_id AS invocationId, attempts, output, error,
+                wake_at AS wakeAt, decision
          FROM flow_step WHERE org_id = ? AND run_id = ? ORDER BY position`,
       )
-      .all(run.orgId, run.id) as {
-      id: string;
-      nodeId: string;
-      state: string;
-      invocationId: string | null;
-      attempts: string;
-      output: string | null;
-      error: string | null;
-    }[];
+      .all(run.orgId, run.id) as StepViewRow[];
     return {
       id: run.id,
       flowId: run.flowId,
       version: run.version,
-      state: run.state,
+      state: run.state === "active" && steps.some((step) => step.state === "waiting") ? "waiting" : run.state,
       input: JSON.parse(run.input) as JsonValue,
       steps: steps.map((step) => this.#stepView(step)),
     };
   }
 
-  #stepView(step: {
-    id: string;
-    nodeId: string;
-    state: string;
-    invocationId: string | null;
-    attempts: string;
-    output: string | null;
-    error: string | null;
-  }): FlowStepView {
+  #stepView(step: StepViewRow): FlowStepView {
     return {
       id: step.id,
       nodeId: step.nodeId,
@@ -1347,6 +1554,8 @@ export class Flows {
       attempts: JSON.parse(step.attempts) as string[],
       output: step.output === null ? null : (JSON.parse(step.output) as JsonValue),
       error: step.error,
+      until: step.state === "waiting" && step.wakeAt !== null ? new Date(step.wakeAt).toISOString() : null,
+      decision: step.decision,
     };
   }
 

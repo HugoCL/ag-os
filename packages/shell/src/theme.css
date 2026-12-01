@@ -100,76 +100,18 @@ main {
   padding: clamp(0.75rem, 3vw, 1.5rem);
 }
 
-.chat-layout,
-.chat-thread {
-  flex: 1;
-  min-width: 0;
-}
-
-.chat-thread {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space);
-}
-
-.chat-layout {
-  display: flex;
-}
-
-.app-draft,
 .app-view {
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.app-draft {
-  border-inline-start: 1px solid var(--border);
-  padding-inline-start: var(--space);
-}
-
-.draft-back,
-.draft-open-button {
-  display: none;
-}
-
-.app-actions,
-.app-check {
+.app-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
 }
 
-.app-check input {
-  accent-color: var(--primary);
-}
-
-@media (min-width: 901px) {
-  .has-draft {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(14rem, 19rem);
-    gap: var(--space);
-  }
-}
-
-@media (max-width: 900px) {
-  .app-draft {
-    display: none;
-    border: 0;
-    padding: 0;
-  }
-  .draft-open-button,
-  .draft-open .app-draft,
-  .draft-open .draft-back {
-    display: block;
-  }
-  .draft-open .chat-thread {
-    display: none;
-  }
-  .draft-open .app-draft {
-    flex: 1;
-  }
-}
 .empty {
   margin-block: clamp(1rem, 11vh, 6rem) 1.5rem;
 }
@@ -192,38 +134,6 @@ output {
 }
 a.eyebrow {
   color: var(--signal);
-}
-
-.ui-surface {
-  display: grid;
-  gap: var(--space);
-  margin-block: var(--space);
-}
-.ui-surface section {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--card);
-  padding: var(--space);
-  white-space: pre-wrap;
-}
-.ui-surface h3,
-.ui-surface p,
-.ui-surface ul {
-  margin: 0;
-}
-.ui-surface ul {
-  padding-inline-start: calc(var(--space) * 2);
-}
-.ui-preview {
-  width: min(32rem, calc(100% - var(--space) * 2));
-  color: var(--foreground);
-  background: var(--background);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  overflow-wrap: anywhere;
-}
-.ui-preview::backdrop {
-  background: rgb(0 0 0 / 55%);
 }
 
 .source-dialog {

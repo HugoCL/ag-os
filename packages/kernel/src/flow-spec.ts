@@ -9,10 +9,9 @@ export const MAX_FLOW_NODES = 50;
 const MAX_ARGUMENTS = 32;
 const MAX_ID = 64;
 
-export type FlowArgument =
-  | { constant: JsonValue }
-  | { source: "input"; pointer: string }
-  | { source: "node"; node: string; pointer: string };
+/** A value found by JSON pointer in the run input or in the output of a graph predecessor. */
+export type FlowReference = { source: "input"; pointer: string } | { source: "node"; node: string; pointer: string };
+export type FlowArgument = { constant: JsonValue } | FlowReference;
 
 export type ChangeWatch =
   | { kind: "kv"; resourceId: string; keys: string[] }
@@ -28,12 +27,23 @@ export type InvokeNode = {
   method: string;
   arguments: FlowArgument[];
 };
-export type FlowNode = TriggerNode | InvokeNode;
+export const COMPARISONS = ["equals", "not_equals", "less_than", "greater_than", "exists"] as const;
+export type Comparison = (typeof COMPARISONS)[number];
+/** One comparison of a branch. `exists` has no constant, and every other comparison has one. */
+export type BranchCase = { read: FlowReference; compare: Comparison; value?: JsonValue; to: string };
+export type BranchNode = { id: string; kind: "branch"; cases: BranchCase[]; default?: string };
+export const MAX_BRANCH_CASES = 16;
+/** A delay lasts from one minute to 30 days. */
+export const MIN_DELAY_MINUTES = 1;
+export const MAX_DELAY_MINUTES = 30 * 24 * 60;
+export type DelayNode = { id: string; kind: "delay"; minutes: number };
+export type ApprovalNode = { id: string; kind: "approval" };
+export type FlowNode = TriggerNode | InvokeNode | BranchNode | DelayNode | ApprovalNode;
 
 /** The roots of a flow. Only a trigger starts a run, and only a trigger is completed with the run input. */
 export const isTrigger = (node: FlowNode): node is TriggerNode => node.kind.startsWith("trigger.");
 
-/** The node the scheduler may call an App for. A kind it does not know, such as a later `branch`, is a bug here. */
+/** The node the scheduler may call an App for. The kernel evaluates or waits on every other kind itself, so one here is a bug. */
 export function invokable(node: FlowNode): InvokeNode {
   if (node.kind !== "app.invoke") throw new Error(`El nodo ${node.id} no se puede invocar.`);
   return node;
@@ -173,13 +183,8 @@ const pointer = (value: unknown) => {
   return text;
 };
 
-const argument = (value: unknown, predecessors: ReadonlySet<string>): FlowArgument => {
-  if (!isRecord(value)) return refuse("Un argumento del flujo no es válido.");
-  if (keysAre(value, ["constant"])) {
-    const parsed = parseJsonValue(value.constant);
-    if (!parsed.ok) return refuse("Un argumento constante no es JSON.");
-    return { constant: parsed.value };
-  }
+/** The run input or a graph predecessor, and a pointer into it. An argument and a branch share this check. */
+const reference = (value: Record<string, unknown>, predecessors: ReadonlySet<string>): FlowReference | undefined => {
   if (keysAre(value, ["source", "pointer"]) && value.source === "input") {
     return { source: "input", pointer: pointer(value.pointer) };
   }
@@ -188,8 +193,45 @@ const argument = (value: unknown, predecessors: ReadonlySet<string>): FlowArgume
     if (!predecessors.has(node)) return refuse("Un argumento apunta a un nodo que no es predecesor.");
     return { source: "node", node, pointer: pointer(value.pointer) };
   }
-  return refuse("Un argumento del flujo no es válido.");
+  return undefined;
 };
+
+const argument = (value: unknown, predecessors: ReadonlySet<string>): FlowArgument => {
+  if (!isRecord(value)) return refuse("Un argumento del flujo no es válido.");
+  if (keysAre(value, ["constant"])) {
+    const parsed = parseJsonValue(value.constant);
+    if (!parsed.ok) return refuse("Un argumento constante no es JSON.");
+    return { constant: parsed.value };
+  }
+  return reference(value, predecessors) ?? refuse("Un argumento del flujo no es válido.");
+};
+
+const badBranch = "Una bifurcación no es válida.";
+const badDelay = "La espera debe durar de 1 minuto a 30 días.";
+
+/** The cases of a branch. Each `to` is an edge that leaves the branch, so a case cannot jump over the graph. */
+function branchCases(value: unknown, predecessors: ReadonlySet<string>, successors: readonly string[]): BranchCase[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_BRANCH_CASES) return refuse(badBranch);
+  return value.map((item: unknown) => {
+    if (!isRecord(item) || !isRecord(item.read)) return refuse(badBranch);
+    const compare = COMPARISONS.find((name) => name === item.compare);
+    if (!compare) return refuse(badBranch);
+    const read = reference(item.read, predecessors);
+    const to = identifier(item.to, badBranch);
+    if (!read || !successors.includes(to)) return refuse(badBranch);
+    if (compare === "exists") {
+      if (!keysAre(item, ["read", "compare", "to"])) return refuse(badBranch);
+      return { read, compare, to };
+    }
+    if (!keysAre(item, ["read", "compare", "value", "to"])) return refuse(badBranch);
+    const parsed = parseJsonValue(item.value);
+    if (!parsed.ok) return refuse(badBranch);
+    if ((compare === "less_than" || compare === "greater_than") && typeof parsed.value !== "number") {
+      return refuse(badBranch);
+    }
+    return { read, compare, value: parsed.value, to };
+  });
+}
 
 const ancestorsOf = (incoming: ReadonlyMap<string, readonly string[]>) => {
   const memo = new Map<string, Set<string>>();
@@ -261,6 +303,7 @@ export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>, resource
   if (hasCycle(ids, outgoing)) return refuse("El flujo tiene un ciclo.");
   const ancestors = ancestorsOf(incoming);
   const nodes: FlowNode[] = [];
+  const branches = new Set<string>();
   let triggers = 0;
   for (const node of raw.nodes) {
     if (!isRecord(node) || typeof node.kind !== "string") return refuse("Un nodo del flujo no es válido.");
@@ -297,8 +340,48 @@ export function parseFlowSpec(raw: unknown, apps?: ReadonlySet<string>, resource
         });
         break;
       }
+      case "branch": {
+        const hasDefault = Object.hasOwn(node, "default");
+        if (!keysAre(node, hasDefault ? ["id", "kind", "cases", "default"] : ["id", "kind", "cases"]))
+          return refuse(badBranch);
+        const successors = outgoing.get(id) ?? [];
+        const fallback = hasDefault ? identifier(node.default, badBranch) : undefined;
+        if (fallback !== undefined && !successors.includes(fallback)) return refuse(badBranch);
+        branches.add(id);
+        nodes.push({
+          id,
+          kind: "branch",
+          cases: branchCases(node.cases, ancestors.get(id) ?? new Set(), successors),
+          ...(fallback === undefined ? {} : { default: fallback }),
+        });
+        break;
+      }
+      case "delay": {
+        if (!keysAre(node, ["id", "kind", "minutes"])) return refuse(badDelay);
+        const minutes = node.minutes;
+        if (
+          typeof minutes !== "number" ||
+          !Number.isInteger(minutes) ||
+          minutes < MIN_DELAY_MINUTES ||
+          minutes > MAX_DELAY_MINUTES
+        ) {
+          return refuse(badDelay);
+        }
+        nodes.push({ id, kind: "delay", minutes });
+        break;
+      }
+      case "approval":
+        if (!keysAre(node, ["id", "kind"])) return refuse("Una aprobación no es válida.");
+        nodes.push({ id, kind: "approval" });
+        break;
       default:
         return refuse("El flujo tiene un tipo de nodo que esta versión no admite.");
+    }
+  }
+  // After a branch each node has one incoming edge, so that edge alone says whether the step runs or is skipped.
+  for (const [id, parents] of incoming) {
+    if (parents.length > 1 && [...(ancestors.get(id) ?? [])].some((parent) => branches.has(parent))) {
+      return refuse("Un nodo después de una bifurcación no puede tener más de una arista de entrada.");
     }
   }
   const trigger = nodes.find(isTrigger);
@@ -396,6 +479,16 @@ export function jsonPointer(document: JsonValue, path: string): JsonValue | unde
   return current;
 }
 
+/** The value a reference points at, or `undefined` when its document or its path is missing. */
+export function resolveReference(
+  item: FlowReference,
+  input: JsonValue,
+  outputs: ReadonlyMap<string, JsonValue>,
+): JsonValue | undefined {
+  const document = item.source === "input" ? input : outputs.get(item.node);
+  return document === undefined ? undefined : jsonPointer(document, item.pointer);
+}
+
 /** The arguments of one `app.invoke`, or `undefined` when a pointer does not resolve. */
 export function resolveArguments(
   node: InvokeNode,
@@ -404,15 +497,59 @@ export function resolveArguments(
 ): JsonValue[] | undefined {
   const args: JsonValue[] = [];
   for (const item of node.arguments) {
-    if ("constant" in item) {
-      args.push(item.constant);
-      continue;
-    }
-    const document = item.source === "input" ? input : outputs.get(item.node);
-    if (document === undefined) return undefined;
-    const value = jsonPointer(document, item.pointer);
+    const value = "constant" in item ? item.constant : resolveReference(item, input, outputs);
     if (value === undefined) return undefined;
     args.push(value);
   }
   return args;
+}
+
+const sameJson = (left: JsonValue, right: JsonValue): boolean => {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => sameJson(item, right[index] as JsonValue))
+    );
+  }
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameJson(left[key] as JsonValue, right[key] as JsonValue))
+  );
+};
+
+/**
+ * Whether one comparison holds. A value that is not there holds nothing but `exists`, and an order compares two
+ * numbers only, so a missing or mistyped value is never an accident of coercion.
+ */
+function holds(item: BranchCase, found: JsonValue | undefined): boolean {
+  if (found === undefined) return false;
+  if (item.compare === "exists") return true;
+  const value = item.value as JsonValue;
+  switch (item.compare) {
+    case "equals":
+      return sameJson(found, value);
+    case "not_equals":
+      return !sameJson(found, value);
+    case "less_than":
+      return typeof found === "number" && typeof value === "number" && found < value;
+    case "greater_than":
+      return typeof found === "number" && typeof value === "number" && found > value;
+  }
+}
+
+/** The edge that a branch follows: the first case that holds, else its default, else none. */
+export function chooseEdge(
+  node: BranchNode,
+  input: JsonValue,
+  outputs: ReadonlyMap<string, JsonValue>,
+): string | undefined {
+  for (const item of node.cases) {
+    if (holds(item, resolveReference(item.read, input, outputs))) return item.to;
+  }
+  return node.default;
 }

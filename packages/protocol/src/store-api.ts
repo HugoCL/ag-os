@@ -72,7 +72,9 @@ export type AuditKind =
   | "flow.retry"
   | "flow.schedule.skipped"
   | "flow.trigger.gap"
-  | "flow.drop";
+  | "flow.drop"
+  | "flow.approve"
+  | "flow.deny";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;
@@ -124,6 +126,10 @@ export type FlowStepView = {
   attempts: string[];
   output: JsonValue | null;
   error: string | null;
+  /** When a waiting delay ends. `null` for every other step. */
+  until: string | null;
+  /** What the owner decided on an approval. `null` until then, and for every other step. */
+  decision: "approved" | "denied" | null;
 };
 
 export type FlowRunView = {
@@ -154,6 +160,8 @@ export interface FlowApi {
   flowShow(runId: string): FlowRunView;
   flowRetry(runId: string): Promise<FlowRunView>;
   flowDrop(runId: string): FlowRunView;
+  flowApprove(runId: string, stepId: string): Promise<FlowRunView>;
+  flowDeny(runId: string, stepId: string): Promise<FlowRunView>;
 }
 
 /** What a person does with apps that run. These calls wait on a runtime driver. */
