@@ -20,6 +20,8 @@ test("each Shell path parses to one destination", () => {
   assert.deepEqual(parseDestination("/shell/agents", ""), { kind: "agents" });
   assert.deepEqual(parseDestination("/shell/apps", ""), { kind: "apps" });
   assert.deepEqual(parseDestination("/shell/apps/a1", ""), { kind: "app", appId: "a1" });
+  assert.deepEqual(parseDestination("/shell/flows", ""), { kind: "flows" });
+  assert.deepEqual(parseDestination("/shell/flows/f1", ""), { kind: "flow", flowId: "f1" });
 });
 
 test("a path the Shell does not know is a new chat", () => {
@@ -36,6 +38,8 @@ test("a destination's path parses back to it", () => {
     { kind: "agents" },
     { kind: "apps" },
     { kind: "app", appId: "a1" },
+    { kind: "flows" },
+    { kind: "flow", flowId: "f1" },
   ];
   for (const destination of all) {
     const [pathname = "", search = ""] = destinationPath(destination).split(/(?=\?)/);
@@ -51,6 +55,8 @@ test("the bar names the destination", () => {
   assert.equal(destinationTitle({ kind: "app", appId: "a1" }, chats, undefined), "App", "the app list still loading");
   assert.equal(title({ kind: "apps" }), "Apps");
   assert.equal(title({ kind: "agents" }), "Agentes");
+  assert.equal(title({ kind: "flows" }), "Flujos");
+  assert.equal(title({ kind: "flow", flowId: "f1" }), "Flujos");
   assert.equal(title({ kind: "new-chat", appBrief: true }), "Nuevo chat");
 });
 
@@ -58,6 +64,8 @@ test("exactly one place in the rail is current, or none for a new chat", () => {
   assert.deepEqual(railCurrent({ kind: "chat", chatId: "c1" }), { row: "c1", appList: false });
   assert.deepEqual(railCurrent({ kind: "app", appId: "a1" }), { row: "a1", appList: false });
   assert.deepEqual(railCurrent({ kind: "agents" }), { row: "agents", appList: false });
+  assert.deepEqual(railCurrent({ kind: "flows" }), { row: "flows", appList: false });
+  assert.deepEqual(railCurrent({ kind: "flow", flowId: "f1" }), { row: "flows", appList: false });
   assert.deepEqual(railCurrent({ kind: "apps" }), { row: undefined, appList: true });
   assert.deepEqual(railCurrent({ kind: "new-chat", appBrief: false }), { row: undefined, appList: false });
 });

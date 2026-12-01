@@ -4,15 +4,21 @@ export type Destination =
   | { kind: "chat"; chatId: string }
   | { kind: "agents" }
   | { kind: "apps" }
-  | { kind: "app"; appId: string };
+  | { kind: "app"; appId: string }
+  | { kind: "flows" }
+  | { kind: "flow"; flowId: string };
 
 const chatPath = /^\/shell\/chats\/([A-Za-z0-9-]+)$/;
 const appPath = /^\/shell\/apps\/([A-Za-z0-9-]+)$/;
+const flowPath = /^\/shell\/flows\/([A-Za-z0-9-]+)$/;
 
 /** Any other path under /shell is a new chat. */
 export function parseDestination(pathname: string, search: string): Destination {
   if (pathname === "/shell/agents") return { kind: "agents" };
   if (pathname === "/shell/apps") return { kind: "apps" };
+  if (pathname === "/shell/flows") return { kind: "flows" };
+  const flowId = pathname.match(flowPath)?.[1];
+  if (flowId) return { kind: "flow", flowId };
   const appId = pathname.match(appPath)?.[1];
   if (appId) return { kind: "app", appId };
   const chatId = pathname.match(chatPath)?.[1];
@@ -50,6 +56,10 @@ export function destinationPath(destination: Destination): string {
       return "/shell/apps";
     case "app":
       return `/shell/apps/${destination.appId}`;
+    case "flows":
+      return "/shell/flows";
+    case "flow":
+      return `/shell/flows/${destination.flowId}`;
   }
 }
 
@@ -72,6 +82,9 @@ export function destinationTitle(
       return "Apps";
     case "app":
       return apps?.find(({ id }) => id === destination.appId)?.title ?? "App";
+    case "flows":
+    case "flow":
+      return "Flujos";
   }
 }
 
@@ -84,6 +97,9 @@ export function railCurrent(destination: Destination): { row: string | undefined
       return { row: destination.appId, appList: false };
     case "agents":
       return { row: "agents", appList: false };
+    case "flows":
+    case "flow":
+      return { row: "flows", appList: false };
     case "apps":
       return { row: undefined, appList: true };
     case "new-chat":
