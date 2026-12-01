@@ -4,7 +4,7 @@
 
 **Blocked by:** [02](./02-let-one-writer-at-a-time-change-an-app.md), and [read-through sharing 01](../../read-through-sharing/issues/01-record-what-each-chat-and-app-was-built-from.md), which adds the data requirement ledger and the one function for effective requirements. A flow moves data between Apps, so it cannot land before that function exists.
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/66
 
