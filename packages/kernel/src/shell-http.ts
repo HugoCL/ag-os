@@ -465,7 +465,10 @@ export function createShell(
           const final = authorize();
           if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
           return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
-        } catch (error) {
+        } catch (caught) {
+          // Ask the route again before any other answer, so the status never shows how a lapsed invocation ended.
+          const lapsed = caught instanceof AccessDeniedError ? undefined : authorize();
+          const error = lapsed?.status === "denied" ? new AccessDeniedError(lapsed.code, lapsed.message) : caught;
           if (error instanceof AccessDeniedError) {
             if (error.code === "session") return response.writeHead(401).end();
             if (error.code === "published") return response.writeHead(403).end();

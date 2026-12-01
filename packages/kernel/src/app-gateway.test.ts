@@ -37,6 +37,8 @@ const runs: {
   hold: Promise<void> | undefined;
   holdMethod: string;
   holding: number;
+  /** Makes the held method fail once it is released, as an App error. */
+  failAfterHold: boolean;
   /** The binding that the fake App calls: `NOTES` for the notes App, `ITEMS` for a checklist. */
   binding: string;
 } = {
@@ -48,6 +50,7 @@ const runs: {
   hold: undefined,
   holdMethod: "add",
   holding: 0,
+  failAfterHold: false,
   binding: "NOTES",
 };
 
@@ -79,6 +82,7 @@ const driver: RuntimeDriver = {
           if (method === runs.holdMethod && runs.hold) {
             runs.holding++;
             await runs.hold;
+            if (runs.failAfterHold) throw new GuestError("app_error", "falló");
           }
           if (method === "view") return { title: "Lista", items: [] };
           const notes = ((await kv("get", ["notes"])) ?? []) as JsonValue[];
@@ -731,6 +735,7 @@ function holdInvocation(t: TestContext, method = "add") {
   t.after(() => {
     runs.hold = undefined;
     runs.holdMethod = "add";
+    runs.failAfterHold = false;
     release.resolve();
   });
   return release.resolve;
@@ -759,6 +764,44 @@ test("the App Gateway withholds a read-only result after logout", async (t) => {
   assert.deepEqual(JSON.parse(control.body), ["nota privada"]);
   assert.equal(refused.status, 401);
   assert.doesNotMatch(refused.body, /nota privada/);
+});
+
+test("the App Gateway answers the denial, not the App error, when access lapses before the App fails", async (t) => {
+  const g = await setup(t);
+  const first = await g.open(NOTES, OWNER);
+  const second = await g.open(NOTES, OWNER, first.control);
+  const list = (cookie: string) => g.app(NOTES, "/.agos/api/list", cookie);
+  const release = holdInvocation(t, "list");
+  runs.failAfterHold = true;
+  const reading = list(first.cookie);
+  while (runs.holding < 1) await setImmediate();
+  assert.equal((await g.app(NOTES, "/.agos/logout", first.cookie, { method: "POST", origin: NOTES })).status, 200);
+  release();
+  assert.equal((await reading).status, 401, "the denial of the route, not 502");
+  // Control: the same failure with a valid session is the App's 502.
+  const failing = list(second.cookie);
+  assert.equal((await failing).status, 502);
+});
+
+test("the Shell answers the denial, not the App error, when its App is published before the App fails", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  const cookie = await g.signIn(OWNER);
+  const view = () => g.send(new URL(`/shell/api/apps/${g.shellAppId}`, g.control), { cookie });
+  assert.ok(g.shellAppId);
+  const release = holdInvocation(t, "view");
+  runs.failAfterHold = true;
+  const reading = view();
+  while (runs.holding < 1) await setImmediate();
+  const store = new Store(g.db);
+  try {
+    store.appAccess.publish(store.localOrg(), new Map([[NOTES, g.shellAppId]]));
+  } finally {
+    await store.close();
+    release();
+  }
+  const refused = await reading;
+  assert.equal(refused.status, 403, "the denial of the route, not 502");
+  assert.equal(refused.body, "");
 });
 
 test("the Shell withholds a view when its App is published during the invocation", async (t) => {

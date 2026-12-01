@@ -379,7 +379,10 @@ export function createAppGateway(options: {
       });
       const final = authorize();
       if (final.status === "denied") throw new AccessDeniedError(final.code, final.message);
-    } catch (error) {
+    } catch (caught) {
+      // Ask the route again before any other answer, so the status never shows how a lapsed invocation ended.
+      const lapsed = caught instanceof AccessDeniedError ? undefined : authorize();
+      const error = lapsed?.status === "denied" ? new AccessDeniedError(lapsed.code, lapsed.message) : caught;
       if (error instanceof AccessDeniedError) return refuse(error.code === "not_owner" ? 403 : 401, error.code);
       if (error instanceof AppBusyError) {
         return response
