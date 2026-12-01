@@ -70,6 +70,8 @@ type Waiter = {
   mode: GateMode;
   actor: string | undefined;
   timer: NodeJS.Timeout | undefined;
+  /** When the wait ends, on the gate's monotonic clock. An invocation has one. The timer is only the wake-up. */
+  deadline: number | undefined;
   start(release: GateRelease): void;
   fail(error: GateBusy): void;
 };
@@ -83,6 +85,11 @@ type Gate = { readers: number; writing: boolean; queue: Waiter[] };
  */
 export class AppGates {
   #gates = new Map<string, Gate>();
+  #clock: () => number;
+
+  constructor(clock: () => number = () => performance.now()) {
+    this.#clock = clock;
+  }
 
   /**
    * Resolves when the caller may run. With `wait`, the caller is an invocation: it fails with `GateBusy` when
@@ -110,6 +117,7 @@ export class AppGates {
         mode,
         actor: bounds?.actor,
         timer: undefined,
+        deadline: bounds && this.#clock() + bounds.startMs,
         start: resolve,
         fail: reject,
       };
@@ -152,7 +160,9 @@ export class AppGates {
     for (let head = gate.queue[0]; head && this.#canStart(gate, head.mode); head = gate.queue[0]) {
       gate.queue.shift();
       clearTimeout(head.timer);
-      head.start(this.#enter(key, gate, head.mode));
+      // The timer may be overdue: a release that ran first must not start a waiter whose time is up.
+      if (head.deadline !== undefined && this.#clock() >= head.deadline) head.fail(new GateBusy());
+      else head.start(this.#enter(key, gate, head.mode));
     }
     this.#retire(key, gate);
   }

@@ -219,6 +219,32 @@ test("a writer that gave up lets the readers behind it start", async () => {
   assert.deepEqual(gates.state(APP), { running: 0, waiting: 0 });
 });
 
+test("a waiter whose deadline passed before its timer ran fails with busy when a slot frees", async () => {
+  let now = 0;
+  const gates = new AppGates(() => now);
+  const writer = await gates.acquire(APP, "write", wait("ana"));
+  const late = gates.acquire(APP, "write", wait("luz", { startMs: 1_000 }));
+  const next = gates.acquire(APP, "write", wait("zoe"));
+  // The clock passes the deadline and the release runs in the same turn, before the overdue timer callback.
+  now = 1_500;
+  writer();
+  await assert.rejects(late, GateBusy);
+  // The one behind it starts, so the expired waiter did not take the slot.
+  (await next)();
+  assert.deepEqual(gates.state(APP), { running: 0, waiting: 0 });
+});
+
+test("a waiter whose deadline has not passed starts when a slot frees, with the clock controlled", async () => {
+  let now = 0;
+  const gates = new AppGates(() => now);
+  const writer = await gates.acquire(APP, "write", wait("ana"));
+  const prompt = gates.acquire(APP, "write", wait("luz", { startMs: 1_000 }));
+  now = 999;
+  writer();
+  (await prompt)();
+  assert.deepEqual(gates.state(APP), { running: 0, waiting: 0 });
+});
+
 test("releasing a hold twice does not free the App for another", async () => {
   const gates = new AppGates();
   const first = await gates.acquire(APP, "write", wait("ana"));
