@@ -19,11 +19,14 @@ import { Store, type StoreOptions } from "./store.ts";
 type Oidc = Awaited<ReturnType<typeof createOidc>>;
 type Frame = { event: string; data: Record<string, string>; raw: string };
 
+type Holds = { view: Promise<void> | undefined; spawnFails?: boolean };
+
 /** The checklist template runs as the guest shim would run it. A test can hold the next `view` in flight. */
-function checklistDriver(holds: { view: Promise<void> | undefined }): RuntimeDriver {
+function checklistDriver(holds: Holds): RuntimeDriver {
   return {
     runtime: "container",
     async spawn(spec, calls) {
+      if (holds.spawnFails) throw new Error("El runtime no responde.");
       const { promise, resolve } = Promise.withResolvers<"stopped">();
       const current = new AsyncLocalStorage<string>();
       const bytes = spec.bundle.files.get(spec.bundle.entry);
@@ -116,7 +119,7 @@ async function openStream(url: string, headers: Record<string, string>) {
 async function fixture(t: TestContext, options: StoreOptions = {}) {
   const dir = mkdtempSync(join(homedir(), ".agos-live-"));
   const file = join(dir, "control.sqlite");
-  const holds: { view: Promise<void> | undefined } = { view: undefined };
+  const holds: Holds = { view: undefined };
   const store = new Store(file, {
     freeDiskFraction: () => 1,
     ...options,
@@ -358,8 +361,9 @@ test("a write that the last render did not read refreshes nothing, and the same 
 test("a view that loads with the live view id of another session loads without refresh and changes nothing", async (t) => {
   const f = await fixture(t);
   const sibling = f.checklist("Otra");
-  const unrelated = f.store.createResource(f.ana.user, f.workspace.id, "kv");
-  f.store.createGrant(f.ana.user, sibling, unrelated.id, "OTHER", ["get", "put"]);
+  const resource = f.db.prepare("SELECT resource_id AS id FROM capability_grant WHERE app_id = ?").get(f.appId)
+    ?.id as string;
+  f.store.createGrant(f.ana.user, sibling, resource as never, "SHARED", ["get", "put"]);
   const { process } = f.store.startProcess(f.ana.user, sibling);
   const stream = await f.stream();
   const id = (await stream.next("stream")).data.id as string;
@@ -367,13 +371,33 @@ test("a view that loads with the live view id of another session loads without r
   // The same person in another session names the id of the first one. It is ignored, and the view loads.
   const elsewhere = f.person("ana");
   assert.equal((await f.view(f.appId, live, elsewhere)).status, 200);
-  // The live view has not rendered, so it still reads the whole App, and an unrelated write of another App refreshes it.
-  await f.store.dispatch(f.org, process.id, "OTHER", "put", ["k", 1]);
+  // That load started the App's process, a write of the App itself. Its push is not what this test checks.
+  await stream.since("stale", 150);
+  // The live view has not rendered, so it still reads the whole App: another App's write to a resource that this App
+  // holds a grant to refreshes it, whatever key it wrote.
+  await f.store.dispatch(f.org, process.id, "SHARED", "put", ["k", 1]);
   assert.equal((await stream.next("stale")).data.live, live);
-  // The control: once a load of the session that opened it renders, the same kind of write does not.
+  // The control: once a load of the session that opened it renders, a key that the render did not read does not.
   assert.equal((await f.view(f.appId, live)).status, 200);
-  await f.store.dispatch(f.org, process.id, "OTHER", "put", ["k", 2]);
+  await f.store.dispatch(f.org, process.id, "SHARED", "put", ["k", 2]);
   assert.deepEqual(await stream.since("stale", 250), []);
+  stream.close();
+});
+
+test("an App whose process cannot start pushes no stale to its live view, so the view does not retry on its own", async (t) => {
+  const f = await fixture(t);
+  const stream = await f.stream();
+  const id = (await stream.next("stream")).data.id as string;
+  const { live } = (await (await f.open(f.appId, id)).json()) as { live: string };
+  f.holds.spawnFails = true;
+  assert.equal((await f.view(f.appId, live)).status, 502);
+  assert.deepEqual(await stream.since("stale", 250), [], "a start that failed changed nothing the view shows");
+  // The control: once the process can start, a load renders and a write still pushes `stale` to the same live view.
+  f.holds.spawnFails = false;
+  assert.equal((await f.view(f.appId, live)).status, 200);
+  assert.deepEqual(await stream.since("stale", 150), []);
+  assert.equal((await f.toggle(f.appId, 0, true)).status, 200);
+  assert.equal((await stream.next("stale")).data.live, live);
   stream.close();
 });
 

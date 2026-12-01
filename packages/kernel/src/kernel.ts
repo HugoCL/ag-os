@@ -195,7 +195,7 @@ export class Kernel {
 
   async startApp(scope: Scope, appId: unknown): Promise<ProcessInfo> {
     const { org } = scopeOf(scope);
-    const { process, workspaceId, runtime, bundle, bindings, limits } = this.#store.startProcess(scope, appId);
+    const { process, workspaceId, runtime, bundle, bindings, limits, changes } = this.#store.startProcess(scope, appId);
     for (const key of Object.keys(limits) as (keyof ProcessLimits)[]) {
       limits[key] = Math.min(limits[key], this.#limits[key] ?? limits[key]);
     }
@@ -292,6 +292,8 @@ export class Kernel {
       initDone: false,
       invocations,
     });
+    // Only a process that runs changes what a live view shows. A start that failed would refresh the view into another.
+    this.#store.live.written(changes);
     void started.exited.then((reason) => {
       if (this.#running.get(process.id)?.handle !== started) return;
       this.#running.delete(process.id);

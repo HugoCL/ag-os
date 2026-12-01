@@ -909,7 +909,11 @@ export class Store {
     return state;
   }
 
-  /** Records a new process and returns what a driver needs to start it: the code and the binding names. */
+  /**
+   * Records a new process and returns what a driver needs to start it: the code and the binding names. The start is a
+   * write to the whole App, and `changes` is its write set. The live views hear of it only once the process runs, from
+   * the caller, so that a start that fails refreshes no view.
+   */
   startProcess(
     scope: Scope,
     appId: unknown,
@@ -920,6 +924,7 @@ export class Store {
     bundle: ProcessBundle;
     bindings: string[];
     limits: ProcessLimits;
+    changes: ChangeSet;
   } {
     const { org, actor } = scopeOf(scope);
     return transaction(this.#db, () => {
@@ -967,6 +972,7 @@ export class Store {
         .all(org, appId as string)
         .map((row) => row.binding as string);
       const process: ProcessInfo = { id: randomUUID() as ProcessId, appId: appId as AppId };
+      const changes: ChangeSet = { orgId: org, appId: process.appId, entries: [{ kind: "app" }] };
       this.#db
         .prepare("INSERT INTO process (org_id, id, app_id, state) VALUES (?, ?, ?, 'running')")
         .run(org, process.id, process.appId);
@@ -977,7 +983,8 @@ export class Store {
         {
           appId: process.appId,
           bindings,
-          ...this.#lifecycleChange(org, process.appId),
+          lifecycle: true,
+          writeSet: this.#advanceChanges(changes, false),
         },
         actor ?? undefined,
       );
@@ -989,6 +996,7 @@ export class Store {
         bundle: { id: bundleId, entry, files },
         bindings,
         limits: this.#policy.processLimits(org),
+        changes,
       };
     });
   }
@@ -1181,7 +1189,8 @@ export class Store {
     return result;
   }
 
-  #advanceChanges(writeSet: ChangeSet): JsonValue {
+  /** Advances the change sequences of a write set and, unless the caller does it later, tells the live views. */
+  #advanceChanges(writeSet: ChangeSet, announce = true): JsonValue {
     const { orgId, appId, entries } = writeSet;
     this.#advanceApp.run(orgId, appId);
     const resources = new Set<string>();
@@ -1191,7 +1200,7 @@ export class Store {
     for (const resource of resources) this.#advanceResource.run(orgId, resource);
     // The transaction that holds this write set is synchronous, so the microtask runs after it commits or rolls back.
     // A write that rolled back makes at most one spurious `stale`. A write that committed is never missed.
-    queueMicrotask(() => this.live.written(writeSet));
+    if (announce) queueMicrotask(() => this.live.written(writeSet));
     return { orgId, appId, entries: [...entries] };
   }
 
