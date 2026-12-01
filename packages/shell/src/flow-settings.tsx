@@ -1,5 +1,15 @@
 import { useState } from "react";
-import { constantField, constantInput, delayDraft, delayField, switchWatch, watchListField } from "./flow-editing.ts";
+import {
+  commitName,
+  constantField,
+  constantInput,
+  delayDraft,
+  delayField,
+  nameField,
+  nameInput,
+  switchWatch,
+  watchListField,
+} from "./flow-editing.ts";
 import {
   ancestors,
   type Canvas,
@@ -23,7 +33,6 @@ import {
   MAX_DELAY,
   MIN_DELAY,
   removeNode,
-  renameNode,
   replaceNode,
   setDraft,
   setTrigger,
@@ -62,7 +71,8 @@ export function NodePanel({
   const [name, setName] = useState(node.id);
   const [linkTo, setLinkTo] = useState<string>();
   const [linkError, setLinkError] = useState<string>();
-  const problem = idProblem(canvas.spec, node.id, name);
+  const shownName = nameField(canvas, node.id, name);
+  const problem = draftOf(canvas, node.id, "name") && idProblem(canvas.spec, node.id, shownName);
   const update: Edit = (next, drafts = (same) => same) => onChange(drafts(replaceNode(canvas, next)), node.id);
   const readable = [...ancestors(canvas.spec, node.id)];
   const next = successors(canvas.spec, node.id);
@@ -70,16 +80,20 @@ export function NodePanel({
     (item) => item.id !== node.id && !next.includes(item.id) && !isTriggerKind(item.kind),
   );
 
+  // An invalid name stays a draft on the step, so closing the sheet never drops it.
   const rename = () => {
-    if (problem || name === node.id) return;
-    onChange(renameNode(canvas, node.id, name), node.id);
-    onRenamed(name);
+    const named = commitName(canvas, node.id, shownName);
+    if (named.canvas === canvas) return named.id;
+    onChange(named.canvas, node.id);
+    if (named.id !== node.id) onRenamed(named.id);
+    return named.id;
   };
+  const close = () => onClose(rename());
 
   return (
     <Dialog
       open
-      onOpenChange={() => onClose(node.id)}
+      onOpenChange={close}
       title={kinds[node.kind].label}
       description={isTriggerKind(node.kind) ? "El disparador inicia cada ejecución." : undefined}
       className="flow-sheet"
@@ -98,7 +112,7 @@ export function NodePanel({
               Eliminar paso
             </Button>
           )}
-          <Button onClick={() => onClose(node.id)}>Listo</Button>
+          <Button onClick={close}>Listo</Button>
         </>
       }
     >
@@ -106,8 +120,11 @@ export function NodePanel({
         {error ? <Alert tone="destructive">{error}</Alert> : null}
         <Field label="Nombre del paso" hint="Otros pasos lo usan para leer su salida." error={problem}>
           <Input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
+            value={shownName}
+            onChange={(event) => {
+              setName(event.target.value);
+              onChange(nameInput(canvas, node.id, event.target.value), node.id);
+            }}
             onBlur={rename}
             onKeyDown={(event) => {
               if (event.key === "Enter") rename();

@@ -9,16 +9,20 @@ import {
   type ConstantType,
   constantDraft,
   constantValue,
+  draftOf,
   type FieldDraft,
   type FlowApp,
   type FlowNode,
   type FlowSpec,
+  idProblem,
   invalidDrafts,
   isTriggerKind,
   type Json,
   MAX_DELAY,
   MIN_DELAY,
+  renameNode,
   runIsOpen,
+  setDraft,
 } from "./flow-model.ts";
 
 type ConstantText = { type: ConstantType; text: string };
@@ -59,6 +63,30 @@ export function delayField(draft: FieldDraft | undefined, typed: string | undefi
   if (draft) return draft.text;
   if (typed !== undefined && Number(typed) === minutes && typed.trim()) return typed;
   return String(minutes);
+}
+
+/**
+ * The canvas after the step-name field changes. An invalid name is a draft on the step, like any invalid field, so it
+ * outlives the sheet and blocks Guardar. A valid one clears the draft; the step is renamed by `commitName`.
+ */
+export function nameInput(canvas: Canvas, nodeId: string, text: string): Canvas {
+  const error = idProblem(canvas.spec, nodeId, text);
+  if (!error && !draftOf(canvas, nodeId, "name")) return canvas;
+  return setDraft(canvas, nodeId, "name", error ? { text, error } : undefined);
+}
+
+/** What the step-name field shows: its draft, else the valid name being typed, else the step's name. */
+export function nameField(canvas: Canvas, nodeId: string, typed: string): string {
+  const draft = draftOf(canvas, nodeId, "name");
+  if (draft) return draft.text;
+  return idProblem(canvas.spec, nodeId, typed) ? nodeId : typed;
+}
+
+/** Enter, leaving the field, or closing the sheet: a valid new name renames the step, and an invalid one stays a draft. */
+export function commitName(canvas: Canvas, nodeId: string, text: string): { canvas: Canvas; id: string } {
+  const drafted = nameInput(canvas, nodeId, text);
+  if (draftOf(drafted, nodeId, "name") || text === nodeId) return { canvas: drafted, id: nodeId };
+  return { canvas: renameNode(drafted, nodeId, text), id: text };
 }
 
 /** A flow has unsaved changes when its spec differs from the saved one or a field holds an invalid draft. */

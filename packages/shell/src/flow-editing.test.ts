@@ -3,10 +3,13 @@ import { test } from "node:test";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import {
   afterSave,
+  commitName,
   constantField,
   delayDraft,
   delayField,
   exclusive,
+  nameField,
+  nameInput,
   nextPoll,
   parseRunInput,
   runTarget,
@@ -293,4 +296,31 @@ test("the page names the flow's version once, and the version Ejecutar runs only
   const scheduled: FlowSpec = { ...manual, nodes: [{ id: "inicio", kind: "trigger.schedule", cron: "0 9 * * *" }] };
   const detail = { flow, version: 2, latest: 2, spec: scheduled };
   assert.equal(versionLines(detail, true, runTarget(detail, undefined)).run, undefined, "no Ejecutar, no line");
+});
+
+test("a step name that is invalid when its sheet closes stays as an invalid draft and blocks saving", () => {
+  const canvas = invoking();
+  const saved = JSON.stringify(canvas.spec);
+  // Typed into the field: an empty name is a draft on the step, and the spec keeps the old name.
+  const typed = nameInput(canvas, "app", "");
+  assert.deepEqual(typed.spec, canvas.spec);
+  assert.deepEqual(draftOf(typed, "app", "name"), { text: "", error: "Escribe un nombre." });
+  // The sheet closes: the draft stays, marks the step, and blocks Guardar.
+  const closed = commitName(typed, "app", nameField(typed, "app", ""));
+  assert.equal(closed.id, "app");
+  assert.deepEqual([...invalidDrafts(closed.canvas).keys()], ["app"]);
+  assert.equal(unsaved(closed.canvas, saved), true);
+  // Reopened, the field shows the draft.
+  assert.equal(nameField(closed.canvas, "app", "app"), "");
+  // A name taken by another step is a draft too.
+  assert.equal(draftOf(nameInput(canvas, "app", "espera"), "app", "name")?.error, "Ya hay un paso con ese nombre.");
+  // Discarded: the field shows the step's name again, and closing does not bring the draft back.
+  const discarded = discardDrafts(closed.canvas, "app");
+  assert.equal(nameField(discarded, "app", ""), "app");
+  assert.equal(invalidDrafts(commitName(discarded, "app", nameField(discarded, "app", "")).canvas).size, 0);
+  // Control: a valid name renames the step when the sheet closes, and leaves no draft.
+  const renamed = commitName(nameInput(canvas, "app", "leer"), "app", "leer");
+  assert.equal(renamed.id, "leer");
+  assert.ok(renamed.canvas.spec.nodes.some((node) => node.id === "leer"));
+  assert.equal(invalidDrafts(renamed.canvas).size, 0);
 });
