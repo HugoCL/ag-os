@@ -1,7 +1,7 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import { type Detail, type RunDetail, request } from "./flow-api.ts";
-import { afterSave, exclusive, parseRunInput, runTarget, unsaved } from "./flow-editing.ts";
+import { afterSave, exclusive, parseRunInput, runTarget, unsaved, versionLines } from "./flow-editing.ts";
 import {
   addNode,
   blame,
@@ -295,7 +295,7 @@ export function FlowEditor({
   const { flow } = detail;
   const invalid = invalidDrafts(canvas);
   const target = runTarget(detail, enabledSpec?.version === flow.version ? enabledSpec.spec : undefined);
-  const staleVersion = flow.enabled && detail.latest > flow.version;
+  const lines = versionLines(detail, dirty, target);
 
   function change(next: Canvas, touched?: string) {
     setCanvas(next);
@@ -338,7 +338,7 @@ export function FlowEditor({
     setBusy(undefined);
     if (result.ok) {
       setDetail(result.data);
-      setNotice(action === "enable" ? `Activo con la versión ${result.data.flow.version}.` : "Flujo desactivado.");
+      setNotice(action === "enable" ? "Flujo activado." : "Flujo desactivado.");
     } else setFlowError(result.error ?? "No se pudo cambiar el flujo.");
   }
 
@@ -382,10 +382,7 @@ export function FlowEditor({
           <h2 id="flow-heading">{flow.name}</h2>
           <p className="flow-meta">
             <StateBadge info={enabledInfo(flow.enabled)} />
-            <span className="ag-hint">
-              {flow.enabled ? `Usa la versión ${flow.version}` : `Versión ${detail.latest}`}
-              {dirty ? " · Cambios sin guardar" : ""}
-            </span>
+            <span className="ag-hint">{lines.status}</span>
           </p>
         </div>
         <div className="flow-actions">
@@ -414,7 +411,7 @@ export function FlowEditor({
               loading={busy === "run"}
               disabled={busy === "run"}
               aria-disabled={!target.enabled || undefined}
-              aria-describedby="flow-run-version"
+              aria-describedby={lines.run ? "flow-run-version" : undefined}
               title={target.enabled ? undefined : "Activa el flujo para ejecutarlo."}
               onClick={() => {
                 if (!target.enabled) {
@@ -430,12 +427,9 @@ export function FlowEditor({
           ) : null}
         </div>
       </header>
-      {"manual" in target && target.manual ? (
+      {lines.run ? (
         <p className="ag-hint flow-run-version" id="flow-run-version">
-          {target.enabled
-            ? `Ejecuta la versión ${target.version}.`
-            : `Activa el flujo para ejecutarlo. Ejecutará la versión ${target.version}.`}
-          {dirty && target.enabled ? " Los cambios sin guardar no se ejecutan." : ""}
+          {lines.run}
         </p>
       ) : null}
       {"pending" in target && target.pending === "failed" ? (
@@ -477,7 +471,7 @@ export function FlowEditor({
           {notice}
         </p>
       ) : null}
-      {staleVersion ? (
+      {lines.stale ? (
         <Alert
           tone="warning"
           action={
@@ -486,8 +480,7 @@ export function FlowEditor({
             </Button>
           }
         >
-          El flujo activo usa la versión {flow.version}. Los cambios guardados en la versión {detail.latest} se usan
-          cuando la actives.
+          {lines.stale}
         </Alert>
       ) : null}
       <Dialog

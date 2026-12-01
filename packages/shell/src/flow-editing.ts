@@ -111,6 +111,28 @@ export function runTarget(detail: Detail, enabled: FlowSpec | "failed" | undefin
   return { version, manual: spec.nodes.some((node) => node.kind === "trigger.manual"), enabled: active };
 }
 
+/**
+ * Where the page names a version. The status names the version the flow uses, once. The line under the buttons names
+ * the version Ejecutar runs only when the canvas shows something else, a newer saved version or unsaved changes, and
+ * the warning names a newer saved version that is not active yet.
+ */
+export function versionLines(
+  detail: Detail,
+  dirty: boolean,
+  target: RunTarget,
+): { status: string; run: string | undefined; stale: string | undefined } {
+  const { flow, latest } = detail;
+  const status = `${flow.enabled ? `Usa la versión ${flow.version}` : `Versión ${latest}`}${dirty ? " · Cambios sin guardar" : ""}`;
+  const stale = flow.enabled && latest > flow.version ? `La versión ${latest} guardada aún no está activa.` : undefined;
+  let run: string | undefined;
+  if ("manual" in target && target.manual && (dirty || target.version !== latest)) {
+    const runs = target.enabled ? "Ejecutar usa" : "Al activarlo, Ejecutar usará";
+    const instead = dirty ? "los cambios sin guardar" : "la del lienzo";
+    run = `${runs} la versión ${target.version}, no ${instead}.`;
+  }
+  return { status, run, stale };
+}
+
 /** A manual run's input: empty is `null`, anything else must be JSON. */
 export function parseRunInput(text: string): { ok: true; value: Json } | { ok: false; error: string } {
   if (!text.trim()) return { ok: true, value: null };

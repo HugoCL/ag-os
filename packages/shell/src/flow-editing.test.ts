@@ -13,6 +13,7 @@ import {
   stepOutput,
   switchWatch,
   unsaved,
+  versionLines,
   watchListField,
 } from "./flow-editing.ts";
 import {
@@ -252,4 +253,44 @@ test("Ejecutar tells an enabled version that is loading or failed to load from o
   assert.deepEqual(runTarget(detail, "failed"), { version: 1, pending: "failed" });
   const scheduled: FlowSpec = { ...manual, nodes: [{ id: "inicio", kind: "trigger.schedule", cron: "0 9 * * *" }] };
   assert.deepEqual(runTarget(detail, scheduled), { version: 1, manual: false, enabled: true }, "control: loaded");
+});
+
+test("the page names the flow's version once, and the version Ejecutar runs only when the canvas shows another", () => {
+  const manual = emptySpec();
+  const flow = { id: "f", name: "F", workspaceId: "w" as FlowInfo["workspaceId"], enabled: true, version: 2 };
+  const lines = (detail: { flow: typeof flow; version: number; latest: number; spec: FlowSpec }, dirty: boolean) =>
+    versionLines(detail, dirty, runTarget(detail, manual));
+  const mentions = (shown: Record<string, string | undefined>) =>
+    Object.values(shown)
+      .join(" ")
+      .match(/versión \d/gu)?.length ?? 0;
+
+  const active = lines({ flow, version: 2, latest: 2, spec: manual }, false);
+  assert.deepEqual(active, { status: "Usa la versión 2", run: undefined, stale: undefined });
+  assert.equal(mentions(active), 1);
+
+  assert.deepEqual(lines({ flow, version: 2, latest: 2, spec: manual }, true), {
+    status: "Usa la versión 2 · Cambios sin guardar",
+    run: "Ejecutar usa la versión 2, no los cambios sin guardar.",
+    stale: undefined,
+  });
+  assert.deepEqual(lines({ flow, version: 3, latest: 3, spec: manual }, false), {
+    status: "Usa la versión 2",
+    run: "Ejecutar usa la versión 2, no la del lienzo.",
+    stale: "La versión 3 guardada aún no está activa.",
+  });
+  const inactive = { ...flow, enabled: false };
+  assert.deepEqual(lines({ flow: inactive, version: 3, latest: 3, spec: manual }, false), {
+    status: "Versión 3",
+    run: undefined,
+    stale: undefined,
+  });
+  assert.deepEqual(lines({ flow: inactive, version: 3, latest: 3, spec: manual }, true), {
+    status: "Versión 3 · Cambios sin guardar",
+    run: "Al activarlo, Ejecutar usará la versión 3, no los cambios sin guardar.",
+    stale: undefined,
+  });
+  const scheduled: FlowSpec = { ...manual, nodes: [{ id: "inicio", kind: "trigger.schedule", cron: "0 9 * * *" }] };
+  const detail = { flow, version: 2, latest: 2, spec: scheduled };
+  assert.equal(versionLines(detail, true, runTarget(detail, undefined)).run, undefined, "no Ejecutar, no line");
 });
