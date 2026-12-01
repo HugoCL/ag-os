@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
-import { destinationPath, destinationTitle, promoteDraft, railCurrent, viewAt } from "./destination.ts";
+import { destinationPath, destinationTitle, mayLeave, promoteDraft, railCurrent, viewAt } from "./destination.ts";
 import { rejectedPrompt } from "./draft.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
@@ -625,18 +625,48 @@ function Shell() {
     if (viewRef.current.destination.kind === "apps") loadApps();
   }, [loadApps]);
 
+  // A flow with unsaved changes asks before any in-Shell navigation, the browser's back and forward included.
+  const unsavedFlow = useRef(false);
+  const markUnsavedFlow = useCallback((unsaved: boolean) => {
+    unsavedFlow.current = unsaved;
+  }, []);
+  const mayLeaveFlow = () => mayLeave(unsavedFlow.current, (message) => window.confirm(message));
+
   useEffect(() => {
-    window.addEventListener("popstate", showLocation);
-    return () => window.removeEventListener("popstate", showLocation);
+    const popped = () => {
+      // The URL already changed: staying puts the flow's URL back, which fires no popstate.
+      if (!mayLeave(unsavedFlow.current, (message) => window.confirm(message))) {
+        window.history.pushState(null, "", destinationPath(viewRef.current.destination));
+        return;
+      }
+      showLocation();
+    };
+    window.addEventListener("popstate", popped);
+    return () => window.removeEventListener("popstate", popped);
   }, [showLocation]);
 
+  /** A chat or flow created with no workspace selected landed in the personal one, which the Shell now selects. */
+  function adoptWorkspace(id: string) {
+    if (workspaceId !== null) return;
+    setWorkspaceId(id);
+    if (workspaces.some((workspace) => workspace.id === id)) return;
+    void fetch("/shell/api/workspaces")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { workspaces: Workspace[] } | null) => {
+        if (data) setWorkspaces(data.workspaces);
+      })
+      .catch(() => {});
+  }
+
   function go(path: string) {
+    if (window.location.pathname + window.location.search !== path && !mayLeaveFlow()) return;
     if (window.location.pathname + window.location.search !== path) window.history.pushState(null, "", path);
     showLocation();
   }
 
   /** A new chat's first message created it. While its draft is still the view, its URL replaces the draft's. */
   function showCreatedChat(thread: string, chat: ChatSummary) {
+    adoptWorkspace(chat.workspaceId);
     const promoted = promoteDraft(viewRef.current, thread, chat.id);
     if (!promoted) return;
     window.history.pushState(null, "", destinationPath(promoted.destination));
@@ -655,6 +685,7 @@ function Shell() {
       });
       if (!response.ok) return false;
       const { chat } = (await response.json()) as { chat: ChatSummary };
+      adoptWorkspace(chat.workspaceId);
       // The person moved on while the chat was created, so it waits in its workspace's list.
       if (navigation.current !== started) return true;
       setChats((prev) => [chat, ...prev]);
@@ -813,9 +844,21 @@ function Shell() {
             }
           >
             {destination.kind === "flows" ? (
-              <FlowList key={workspaceId ?? ""} workspaceId={workspaceId} onOpen={(id) => go(`${flowsPath}/${id}`)} />
+              <FlowList
+                key={workspaceId ?? ""}
+                workspaceId={workspaceId}
+                onOpen={(id, flowWorkspace) => {
+                  adoptWorkspace(flowWorkspace);
+                  go(`${flowsPath}/${id}`);
+                }}
+              />
             ) : (
-              <FlowEditor key={destination.flowId} flowId={destination.flowId} onBack={() => go(flowsPath)} />
+              <FlowEditor
+                key={destination.flowId}
+                flowId={destination.flowId}
+                onBack={() => go(flowsPath)}
+                onUnsavedChange={markUnsavedFlow}
+              />
             )}
           </Suspense>
         ) : destination.kind === "apps" ? (

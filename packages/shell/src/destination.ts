@@ -106,3 +106,8 @@ export function railCurrent(destination: Destination): { row: string | undefined
       return { row: undefined, appList: false };
   }
 }
+
+export const LEAVE_UNSAVED_FLOW = "Este flujo tiene cambios sin guardar. ¿Quieres salir y descartarlos?";
+
+/** Whether the Shell may leave the current view: always, unless a flow has unsaved changes and the person stays. */
+export const mayLeave = (unsaved: boolean, ask: (message: string) => boolean) => !unsaved || ask(LEAVE_UNSAVED_FLOW);
