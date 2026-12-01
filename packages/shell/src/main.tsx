@@ -625,8 +625,8 @@ function Shell() {
     if (viewRef.current.destination.kind === "apps") loadApps();
   }, [loadApps]);
 
-  // A flow with unsaved changes asks before any in-Shell navigation, the browser's back and forward included. Every
-  // history entry the Shell adds goes through the guard, which numbers it.
+  // A flow with unsaved changes asks before any in-Shell navigation, the browser's back and forward, a reload, and a
+  // sign-out included. Every history entry the Shell adds goes through the guard, which numbers it.
   const [guard] = useState(() =>
     leaveGuard(
       window.history,
@@ -640,8 +640,15 @@ function Shell() {
     const popped = (event: PopStateEvent) => {
       if (guard.popped(event.state)) showLocation();
     };
+    const warn = (event: BeforeUnloadEvent) => {
+      if (guard.warnsOnUnload()) event.preventDefault();
+    };
     window.addEventListener("popstate", popped);
-    return () => window.removeEventListener("popstate", popped);
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      window.removeEventListener("popstate", popped);
+      window.removeEventListener("beforeunload", warn);
+    };
   }, [guard, showLocation]);
 
   /** A chat or flow created with no workspace selected landed in the personal one, which the Shell now selects. */
@@ -702,14 +709,18 @@ function Shell() {
     setRailOpen(false);
   }
 
+  // An unsaved flow asks before the request: Cancelar keeps the session, so Guardar still works.
   async function signOut() {
-    try {
-      const response = await fetch("/auth/logout", { method: "POST" });
-      if (response.ok || response.status === 401) window.location.replace("/shell");
-      else failSignOut();
-    } catch {
-      failSignOut();
-    }
+    const outcome = await guard.signOut(async () => {
+      try {
+        const response = await fetch("/auth/logout", { method: "POST" });
+        return response.ok || response.status === 401;
+      } catch {
+        return false;
+      }
+    });
+    if (outcome === "signed-out") window.location.replace("/shell");
+    else if (outcome === "failed") failSignOut();
   }
 
   const workspaceName = workspaces.find(({ id }) => id === workspaceId)?.name ?? workspaces[0]?.name ?? "Personal";

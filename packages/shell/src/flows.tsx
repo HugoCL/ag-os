@@ -185,7 +185,7 @@ export function FlowList({
   );
 }
 
-/** One flow: its canvas and its runs. `onUnsavedChange` lets the Shell ask before it navigates away. */
+/** One flow: its canvas and its runs. `onUnsavedChange` lets the Shell ask before it navigates away or reloads. */
 export function FlowEditor({
   flowId,
   onBack,
@@ -269,10 +269,6 @@ export function FlowEditor({
   const dirty = canvas !== undefined && unsaved(canvas, saved);
   useEffect(() => {
     onUnsavedChange?.(dirty);
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
   }, [dirty, onUnsavedChange]);
   useEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 

@@ -186,3 +186,42 @@ test("a history entry the Shell did not number asks too, and staying puts the sh
   assert.equal(guard.popped(history.pops.shift()), false);
   assert.equal(history.url(), "/shell/flows/f1");
 });
+
+test("signing out of an unsaved flow asks before the request, and the reload after it does not ask again", async () => {
+  let answer = false;
+  const asked: string[] = [];
+  const guard = leaveGuard(
+    fakeHistory("/shell/flows/f1"),
+    (message) => {
+      asked.push(message);
+      return answer;
+    },
+    () => "/shell/flows/f1",
+  );
+  guard.mark(true);
+  let requests = 0;
+  const logout = (ok: boolean) => async () => {
+    requests += 1;
+    return ok;
+  };
+
+  assert.equal(await guard.signOut(logout(true)), "stayed");
+  assert.equal(requests, 0, "Cancelar sends no sign-out, so Guardar still works");
+  assert.equal(guard.warnsOnUnload(), true);
+
+  answer = true;
+  assert.equal(await guard.signOut(logout(false)), "failed");
+  assert.equal(guard.warnsOnUnload(), true, "a failed sign-out keeps the guard");
+
+  assert.equal(await guard.signOut(logout(true)), "signed-out");
+  assert.equal(requests, 2);
+  assert.equal(guard.warnsOnUnload(), false, "the redirect does not ask a second time");
+  assert.equal(asked.length, 3);
+  // Control: a saved flow signs out without asking.
+  const saved = leaveGuard(
+    fakeHistory("/shell"),
+    () => assert.fail("asked"),
+    () => "/shell",
+  );
+  assert.equal(await saved.signOut(logout(true)), "signed-out");
+});

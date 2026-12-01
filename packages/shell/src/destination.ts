@@ -127,15 +127,17 @@ const indexOf = (state: unknown) =>
 
 /**
  * The Shell's guard for a flow with unsaved changes. Each entry the Shell pushes carries its index, so Cancelar on
- * Back or Forward returns to the entry it left with `go` and the forward entries stay.
+ * Back or Forward returns to the entry it left with `go` and the forward entries stay. A sign-out asks before its
+ * request; once the session is gone nothing can be saved, so the reload after it does not ask again.
  */
 export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, here: () => string) {
   let shown = indexOf(history.state) ?? 0;
   let shownAt = here();
   if (indexOf(history.state) === undefined) history.replaceState({ index: shown }, "");
   let unsaved = false;
+  let signedOut = false;
   let undoing = false;
-  const mayLeaveNow = () => mayLeave(unsaved, ask);
+  const mayLeaveNow = () => signedOut || mayLeave(unsaved, ask);
   const push = (url: string) => {
     shown += 1;
     shownAt = url;
@@ -168,6 +170,13 @@ export function leaveGuard(history: ShellHistory, ask: (message: string) => bool
         history.go(shown - index);
       }
       return false;
+    },
+    warnsOnUnload: () => unsaved && !signedOut,
+    async signOut(logout: () => Promise<boolean>): Promise<"stayed" | "failed" | "signed-out"> {
+      if (!mayLeaveNow()) return "stayed";
+      if (!(await logout())) return "failed";
+      signedOut = true;
+      return "signed-out";
     },
   };
 }
