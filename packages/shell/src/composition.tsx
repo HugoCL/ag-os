@@ -39,6 +39,10 @@ function Chart({ block, rows }: { block: Extract<AppBlock, { kind: "chart" }>; r
   if (!data.length) return <p className="ag-hint">Sin datos para mostrar.</p>;
   return (
     <>
+      <p className="ag-hint">
+        {fields[block.metric]}
+        {block.metric === "revenue" ? " · USD" : ""}
+      </p>
       <ChartContainer config={{ value: { label: fields[block.metric], color: colors[block.metric] } }}>
         <CartesianChart
           accessibilityLayer

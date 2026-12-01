@@ -10,7 +10,7 @@ export function monthlySeries(rows: SalesSnapshot["rows"], metric: Metric) {
 
 export function chartNumberFormat(metric: Metric, compact = false) {
   return new Intl.NumberFormat("es", {
-    ...(metric === "orders" ? {} : { style: "currency", currency: "USD" }),
+    ...(!compact && metric === "revenue" ? { style: "currency", currency: "USD" } : {}),
     maximumFractionDigits: compact ? 1 : 0,
     ...(compact ? { notation: "compact" } : {}),
   });
