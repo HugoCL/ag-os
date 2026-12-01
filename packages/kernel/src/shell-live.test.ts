@@ -404,6 +404,19 @@ test("an App whose process cannot start pushes no stale to its live view, so the
   stream.close();
 });
 
+test("a process that another caller starts refreshes an open live view, with no write after it", async (t) => {
+  const f = await fixture(t);
+  const one = await tab(f);
+  const running = f.db.prepare("SELECT id FROM process WHERE app_id = ? AND state = 'running'").get(f.appId)?.id;
+  assert.ok(running);
+  await f.kernel.stopProcess(f.ana.user, running);
+  await one.stream.since("stale", 150);
+  // Another caller, as the CLI would, starts the App's process again. Nothing writes after the start.
+  await f.kernel.startApp(f.ana.user, f.appId);
+  assert.equal((await one.stream.next("stale")).data.live, one.live);
+  one.stream.close();
+});
+
 test("a write that commits while the view renders refreshes it once, as soon as the render ends", async (t) => {
   const f = await fixture(t);
   const one = await tab(f);
