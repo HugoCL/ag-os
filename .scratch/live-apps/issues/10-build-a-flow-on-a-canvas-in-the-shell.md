@@ -4,7 +4,7 @@
 
 **Blocked by:** [08](./08-start-a-flow-on-a-schedule-or-a-change.md), [09](./09-branch-wait-and-ask-for-approval-in-a-flow.md)
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/69
 
