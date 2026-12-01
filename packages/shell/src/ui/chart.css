@@ -3,7 +3,7 @@
   min-width: 0;
   font-size: 0.75rem;
 }
-.ag-chart .recharts-cartesian-axis-tick text {
+.ag-chart .recharts-cartesian-axis-tick-value {
   fill: var(--muted-foreground);
 }
 .ag-chart .recharts-cartesian-grid line {
