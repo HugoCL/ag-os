@@ -232,6 +232,8 @@ export class Kernel {
       }
       try {
         await Promise.resolve();
+        // Classify before the call: a grant revoked while it runs must not turn a write of `init` into a read.
+        const setupWrite = live.setup !== undefined && this.#store.isWriteCall(org, process.id, binding, method);
         const result = await this.#store.dispatch(org, process.id, binding, method, args, live.actor, {
           readOnly: live.readOnly,
           access: live.access,
@@ -239,12 +241,7 @@ export class Kernel {
         });
         // A write of `init` that the kernel refused or could not finish did not apply, whatever the App does with it.
         // A failed read is the App's to handle.
-        if (
-          live.setup &&
-          result.status === "error" &&
-          SETUP_BLOCKING.has(result.code) &&
-          this.#store.isWriteCall(org, process.id, binding, method)
-        ) {
+        if (live.setup && setupWrite && result.status === "error" && SETUP_BLOCKING.has(result.code)) {
           live.setup.blocked ??= result.code === "approval_required" ? "approval_required" : "internal";
         }
         return result;

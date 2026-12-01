@@ -123,7 +123,7 @@ function fixture(
   });
   const resource = store.createResource(org, workspace.id, "kv");
   const app = store.createApp(org, "Notas", workspace.id, bundle.id, "container");
-  store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"], approval);
+  const grant = store.createGrant(org, app.id, resource.id, "NOTES", ["get", "put", "delete"], approval);
   const start = async () => {
     const process = await kernel.startApp(org, app.id);
     return { process, guest: guests.at(-1) as Guest };
@@ -138,7 +138,23 @@ function fixture(
   };
   const call = (guest: Guest, invocation: string, method: string, ...args: JsonValue[]): Promise<CallResult> =>
     guest.calls.call(invocation, "NOTES", method, args);
-  return { dir, path, store, org, app, workspace, bundle, resource, kernel, guests, start, invoke, parked, call };
+  return {
+    dir,
+    path,
+    store,
+    org,
+    app,
+    workspace,
+    bundle,
+    resource,
+    grant,
+    kernel,
+    guests,
+    start,
+    invoke,
+    parked,
+    call,
+  };
 }
 
 const person = (userId: string, level: "owner" | "user" | "reader" = "owner"): InvocationActor => ({
@@ -626,6 +642,27 @@ test("a read of init that the kernel refuses is the App's to handle, and init st
   assert.equal(seen[0]?.status, "error", "the read was refused");
   assert.equal(seen[1]?.status, "done");
   assert.equal(store.initPending(org, app.id, app.bundleId), false, "init recorded");
+});
+
+test("an init write whose grant is revoked while it runs keeps init pending", async (t) => {
+  const { store, org, app, grant, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  guest.init = async (invocation) => {
+    await call(guest, invocation, "put", "schema", 1);
+  };
+  const reconcile = store.reconcileAppSqlEffects.bind(store);
+  let calls = 0;
+  // While the write of `init` runs, the owner revokes its grant and the kernel cannot finish the write.
+  store.reconcileAppSqlEffects = (o, a) => {
+    if (++calls !== 2) return reconcile(o, a);
+    store.revokeGrant(o, grant.id);
+    return false;
+  };
+  t.after(() => {
+    store.reconcileAppSqlEffects = reconcile;
+  });
+  await assert.rejects(invoke(process.id, "toggle"), { code: "internal" });
+  assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
 });
 
 test("a driver timeout takes precedence over a manual approval refusal during init", async (t) => {
