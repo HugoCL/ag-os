@@ -238,7 +238,13 @@ export class Kernel {
           reads: live.reads,
         });
         // A write of `init` that the kernel refused or could not finish did not apply, whatever the App does with it.
-        if (live.setup && result.status === "error" && SETUP_BLOCKING.has(result.code)) {
+        // A failed read is the App's to handle.
+        if (
+          live.setup &&
+          result.status === "error" &&
+          SETUP_BLOCKING.has(result.code) &&
+          this.#store.isWriteCall(org, process.id, binding, method)
+        ) {
           live.setup.blocked ??= result.code === "approval_required" ? "approval_required" : "internal";
         }
         return result;

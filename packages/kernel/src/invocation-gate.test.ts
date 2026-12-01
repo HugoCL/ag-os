@@ -607,6 +607,27 @@ test("an init write that the kernel refuses as internal keeps init pending, even
   assert.equal(store.initPending(org, app.id, app.bundleId), false);
 });
 
+test("a read of init that the kernel refuses is the App's to handle, and init still records", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  const seen: CallResult[] = [];
+  guest.init = async (invocation) => {
+    // An optional read that the App handles, then the write that sets the schema.
+    seen.push(await call(guest, invocation, "get", "schema"));
+    seen.push(await call(guest, invocation, "put", "schema", 1));
+  };
+  const reconcile = store.reconcileAppSqlEffects.bind(store);
+  let calls = 0;
+  store.reconcileAppSqlEffects = (o, a) => (++calls === 2 ? false : reconcile(o, a));
+  t.after(() => {
+    store.reconcileAppSqlEffects = reconcile;
+  });
+  await invoke(process.id, "toggle");
+  assert.equal(seen[0]?.status, "error", "the read was refused");
+  assert.equal(seen[1]?.status, "done");
+  assert.equal(store.initPending(org, app.id, app.bundleId), false, "init recorded");
+});
+
 test("a driver timeout takes precedence over a manual approval refusal during init", async (t) => {
   const { store, org, app, start, invoke, call } = fixture(t, undefined, "manual");
   const { process, guest } = await start();

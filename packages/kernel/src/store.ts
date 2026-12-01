@@ -1365,6 +1365,15 @@ export class Store {
     return action;
   }
 
+  /** Whether `method` of the binding is a write for the App of a process. Unknown bindings and methods are not. */
+  isWriteCall(org: OrgId, processId: ProcessId, binding: string, method: string): boolean {
+    const process = this.#callProcess.get(org, processId);
+    const grant = process && this.#callGrant.get(org, process.app_id as string, binding);
+    const type = grant ? resourceType(grant.type as string) : undefined;
+    if (!type || !Object.hasOwn(type.methods, method)) return false;
+    return type.methods[method]?.write === true;
+  }
+
   #resolveCall(
     org: OrgId,
     processId: ProcessId,
