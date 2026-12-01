@@ -931,7 +931,7 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
     {
       role: "system",
       content:
-        "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+        "Responde en español. Si la persona pide una app o describe algo que quiere registrar o seguir, como una lista de tareas, un formulario de registro o un seguimiento de solicitudes, llama a proposeApp para proponer un borrador.",
     },
     { role: "user", content: "Hola" },
   ]);
@@ -1740,7 +1740,7 @@ test("private chat history reconstructs context, deduplicates requests, recovers
     {
       role: "system",
       content:
-        "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+        "Responde en español. Si la persona pide una app o describe algo que quiere registrar o seguir, como una lista de tareas, un formulario de registro o un seguimiento de solicitudes, llama a proposeApp para proponer un borrador.",
     },
     { role: "user", content: "Primer mensaje" },
     { role: "assistant", content: "Hola desde el modelo local." },
@@ -1987,7 +1987,7 @@ test("a chat started from a profile follows its guidance and tools, and a turned
   assert.match(control.text, /"delta":"el modelo local\."/);
   assert.equal(
     control.call?.messages[0]?.content,
-    "Responde en español. Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+    "Responde en español. Si la persona pide una app o describe algo que quiere registrar o seguir, como una lista de tareas, un formulario de registro o un seguimiento de solicitudes, llama a proposeApp para proponer un borrador.",
   );
   assert.deepEqual(tools(control.call), ["displayUi", "proposeApp"]);
 

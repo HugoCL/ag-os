@@ -8,19 +8,36 @@ import {
   jsonSchema,
   streamText,
   type ToolSet,
+  TypeValidationError,
   tool,
   type UIMessageChunk,
 } from "ai";
 import { z } from "zod";
 import type { AgentProfile } from "./agent-profile.ts";
-import { type AppSpec, appSpecSchema, type CompositionSpec, compositionSpecSchema } from "./app-spec.ts";
+import {
+  type AppSpec,
+  appSpecSchema,
+  type CompositionSpec,
+  compositionSpecSchema,
+  localCompositionSpecSchema,
+  usesSales,
+} from "./app-spec.ts";
 import { type FlowApp, type ProposedFlow, proposedFlowSchema } from "./flow-spec.ts";
 import { type UiSurfaceV1, uiSurfaceSchema } from "./ui-surface.ts";
 
-const appToolSchema = jsonSchema<AppSpec>(z.toJSONSchema(compositionSpecSchema, { target: "draft-7" }), {
+class SalesSourceRequiredError extends Error {
+  constructor() {
+    super("Los bloques de ventas requieren una fuente de ventas autorizada.");
+  }
+}
+
+const appToolSchema = jsonSchema<AppSpec>(z.toJSONSchema(localCompositionSpecSchema, { target: "draft-7" }), {
   validate(value) {
     const result = appSpecSchema.safeParse(value);
-    return result.success ? { success: true, value: result.data } : { success: false, error: result.error };
+    if (!result.success) return { success: false, error: result.error };
+    if (result.data.version === 2 && usesSales(result.data))
+      return { success: false, error: new SalesSourceRequiredError() };
+    return { success: true, value: result.data };
   },
 });
 
@@ -233,7 +250,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
       sourcedApp &&
       tool({
         description:
-          "Propón una app componiendo secciones, columnas y bloques. Usa sales para métricas, gráficos y tablas de la fuente que se acaba de leer. No copies datos en la propuesta ni crees la app.",
+          "Propón una app componiendo secciones, columnas y bloques. Usa sales para métricas, gráficos y tablas de la fuente que se acaba de leer. Para explorar por región o mes, usa un bloque filters con binding sales y fields region, month o ambos; la app obtiene los valores de la fuente y filtra todos los bloques de ventas juntos. No copies datos en la propuesta ni crees la app.",
         inputSchema: compositionSpecSchema,
         execute: async (spec) => {
           abortSignal.throwIfAborted();
@@ -247,7 +264,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
     const proposing = [
       ...(draftPort
         ? [
-            "Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+            "Si la persona pide una app o describe algo que quiere registrar o seguir, como una lista de tareas, un formulario de registro o un seguimiento de solicitudes, llama a proposeApp para proponer un borrador.",
           ]
         : []),
       ...(flowPort
@@ -362,6 +379,12 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
           failed = true;
           settle("failed", text);
         }
+        if (
+          InvalidToolInputError.isInstance(error) &&
+          TypeValidationError.isInstance(error.cause) &&
+          error.cause.cause instanceof SalesSourceRequiredError
+        )
+          return error.cause.cause.message;
         return "No se pudo generar la respuesta.";
       },
       onFinish({ isAborted }: { isAborted: boolean }) {

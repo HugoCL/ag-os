@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { CompositionSpec } from "../../agent/src/app-spec.ts";
 import type { AppDraft } from "./apps.tsx";
 import { loadUi } from "./ui/load.testing.ts";
 
 const { AppDraftPanel, AppList } = await loadUi<typeof import("./apps.tsx")>("../apps.tsx");
+const { Composition, salesView } = await loadUi<typeof import("./composition.tsx")>("../composition.tsx");
 
 const draft: AppDraft = {
   id: "d1",
@@ -63,6 +65,54 @@ test("a form draft previews read-only fields and matching table headers", () => 
   assert.match(markup, /<section class="composition-table" tabindex="0" role="region" aria-label="Incidencias">/);
   assert.match(markup, /<th scope="col">Incidencia<\/th><th scope="col">Servicio<\/th><th scope="col">Impacto<\/th>/);
   assert.doesNotMatch(markup, /<input|role="combobox"/);
+});
+
+test("sales filters derive options from the snapshot and share the result between table and stats", () => {
+  const rows = [
+    { month: "2026-01", region: "Norte", revenue: 100, target: 80, orders: 1 },
+    { month: "2026-02", region: "Norte", revenue: 200, target: 160, orders: 2 },
+    { month: "2026-02", region: "Sur", revenue: 300, target: 240, orders: 3 },
+  ];
+  const all = salesView(rows, ["region", "month"], {});
+  assert.deepEqual(all.rows, rows);
+  assert.deepEqual(
+    all.filters.map(({ options }) => options.map(({ label }) => label)),
+    [
+      ["Todas las regiones", "Norte", "Sur"],
+      ["Todos los meses", "2026-01", "2026-02"],
+    ],
+  );
+  assert.deepEqual(salesView(rows, ["region", "month"], { region: "Norte", month: "2026-02" }).rows, [rows[1]]);
+  assert.deepEqual(salesView(rows, ["region", "month"], { region: "Sur", month: "2026-01" }).rows, []);
+  assert.deepEqual(salesView(rows, ["region"], { region: "Ya no está en la fuente" }).rows, rows);
+
+  const spec: CompositionSpec = {
+    version: 2,
+    title: "Ventas",
+    sections: [
+      {
+        columns: [
+          {
+            blocks: [
+              { kind: "filters", binding: "sales", title: "Explorar", fields: ["region", "month"] },
+              { kind: "stat", binding: "sales", title: "Pedidos", metric: "orders" },
+              { kind: "table", binding: "sales", title: "Detalle", columns: ["region"] },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const render = (rows: typeof all.rows) =>
+    renderToStaticMarkup(createElement(Composition, { spec, snapshot: { rows }, act: async () => true }));
+  const markup = render(rows);
+  assert.match(markup, /role="combobox"[^>]*>.*Todas las regiones/);
+  assert.match(markup, /role="combobox"[^>]*>.*Todos los meses/);
+  assert.match(markup, /composition-stat"><span>6<\/span>/);
+  assert.match(markup, /<td>Sur<\/td>/);
+  const filtered = render(salesView(rows, ["region"], { region: "Norte" }).rows);
+  assert.match(filtered, /composition-stat"><span>3<\/span>/);
+  assert.doesNotMatch(filtered, /<td>Sur<\/td>/);
 });
 
 test("a draft is an Artifact: its title, a signal Borrador badge, the trust line and the decision in its footer", () => {

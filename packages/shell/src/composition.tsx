@@ -10,6 +10,9 @@ import { Badge, Button, Card, Field, Input, Select, UiSurface } from "./ui";
 
 export type CompositionView = { spec: CompositionSpec; snapshot?: SalesSnapshot | null; state?: AppState };
 type Action = (action: "add" | "toggle", body: Record<string, unknown>) => Promise<boolean>;
+type FilterField = Extract<AppBlock, { kind: "filters" }>["fields"][number];
+type SalesSelection = Partial<Record<FilterField, string>>;
+type SalesRows = SalesSnapshot["rows"];
 
 function TableScroll({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -24,8 +27,25 @@ const integers = new Intl.NumberFormat("es");
 const money = new Intl.NumberFormat("es", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 const percent = new Intl.NumberFormat("es", { style: "percent", maximumFractionDigits: 1 });
 const fields = { month: "Mes", region: "Región", revenue: "Ingresos", target: "Meta", orders: "Pedidos" };
+const all = { month: "Todos los meses", region: "Todas las regiones" };
 const sum = (rows: SalesSnapshot["rows"], metric: "revenue" | "target" | "orders") =>
   rows.reduce((total, row) => total + row[metric], 0);
+
+export function salesView(rows: SalesRows, filterFields: FilterField[], selection: SalesSelection) {
+  const filters = filterFields.map((field) => {
+    const values = [...new Set(rows.map((row) => row[field]))].sort((a, b) => a.localeCompare(b, "es"));
+    const value = selection[field] ?? "";
+    return {
+      field,
+      options: [{ value: "", label: all[field] }, ...values.map((value) => ({ value, label: value }))],
+      value: values.includes(value) ? value : "",
+    };
+  });
+  return {
+    filters,
+    rows: rows.filter((row) => filters.every(({ field, value }) => !value || row[field] === value)),
+  };
+}
 
 function Chart({ block, rows }: { block: Extract<AppBlock, { kind: "chart" }>; rows: SalesSnapshot["rows"] }) {
   const months = [...new Set(rows.map(({ month }) => month))].sort();
@@ -132,8 +152,13 @@ export function Composition({
   act,
   pending = false,
 }: CompositionView & { act?: Action; pending?: boolean }) {
-  const sales = snapshot?.rows ?? [];
   const blocks = compositionBlocks(spec);
+  const [selection, setSelection] = useState<SalesSelection>({});
+  const { rows: sales, filters } = salesView(
+    snapshot?.rows ?? [],
+    [...new Set(blocks.flatMap((block) => (block.kind === "filters" ? block.fields : [])))],
+    selection,
+  );
   function render(block: AppBlock) {
     if (block.kind === "badge") return <Badge tone="signal">{block.text}</Badge>;
     if (block.kind === "text")
@@ -143,6 +168,25 @@ export function Composition({
         </Card>
       );
     if (block.kind === "form") return <Entry block={block} act={act} pending={pending} />;
+    if (block.kind === "filters")
+      return (
+        <Card title={block.title}>
+          <div className="composition-entry">
+            {filters
+              .filter(({ field }) => block.fields.includes(field))
+              .map(({ field, options, value }) => (
+                <Field key={field} label={fields[field]}>
+                  <Select
+                    options={options}
+                    value={value}
+                    disabled={!act || options.length === 1}
+                    onValueChange={(value) => setSelection((current) => ({ ...current, [field]: value }))}
+                  />
+                </Field>
+              ))}
+          </div>
+        </Card>
+      );
     if (block.kind === "stat") {
       const target = sum(sales, "target");
       const revenue = sum(sales, "revenue");
@@ -178,6 +222,7 @@ export function Composition({
     if (block.kind === "table" && block.binding === "sales")
       return (
         <Card title={block.title}>
+          {snapshot && !sales.length && <p className="ag-muted">No hay ventas con estos filtros.</p>}
           <TableScroll title={block.title}>
             <table aria-label={block.title}>
               <thead>

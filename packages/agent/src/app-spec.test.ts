@@ -44,6 +44,28 @@ test("an AppSpec composes catalog blocks without code or live values", () => {
   assert.equal(appSpecSchema.safeParse({ ...spec, sections: Array(9).fill(spec.sections[0]) }).success, false);
 });
 
+test("sales filters name distinct snapshot fields, not options or values", () => {
+  const filters = { kind: "filters", title: "Filtros", binding: "sales", fields: ["region", "month"] };
+  const parse = (block: unknown) =>
+    specs.compositionSpecSchema.safeParse({
+      version: 2,
+      title: "Ventas",
+      sections: [{ columns: [{ blocks: [block] }] }],
+    });
+  const result = parse(filters);
+  assert.equal(result.success, true);
+  if (result.success) assert.equal(specs.usesSales(result.data), true);
+  for (const invalid of [
+    { ...filters, binding: "state" },
+    { ...filters, fields: [] },
+    { ...filters, fields: ["region", "region"] },
+    { ...filters, fields: ["revenue"] },
+    { ...filters, options: ["Norte"] },
+  ]) {
+    assert.equal(parse(invalid).success, false);
+  }
+});
+
 test("multi-field forms bound labels, options and collection row shape", () => {
   const form = {
     kind: "form",
