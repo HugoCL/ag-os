@@ -124,11 +124,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background-color: var(--muted);
-  background-image: radial-gradient(
-    circle,
-    color-mix(in oklab, var(--muted-foreground) 28%, transparent) 1px,
-    transparent 1px
-  );
+  background-image: radial-gradient(circle, var(--border) 1px, transparent 1px);
   background-size: 16px 16px;
   overscroll-behavior: contain;
 }
