@@ -1207,13 +1207,13 @@ test("a sign-out ends the live views of that App session at once and closes its 
 test("an App session that reaches its deadline ends its live view at that moment, with no sweep", async (t) => {
   const g = await setup(t, {
     live: { sweepMs: NEVER, recheckMs: NEVER },
-    env: { AGOS_APP_SESSION_TTL_SECONDS: "1" },
+    env: { AGOS_APP_SESSION_TTL_SECONDS: "3" },
   });
   g.sync();
   const owner = await g.open(NOTES, OWNER);
   const tab = await liveTab(g, owner);
-  g.advance(1_000);
-  assert.deepEqual((await tab.stream.next("ended", 3_000)).data, { live: tab.live, reason: "session_ended" });
+  g.advance(3_000);
+  assert.deepEqual((await tab.stream.next("ended", 5_000)).data, { live: tab.live, reason: "session_ended" });
   assert.ok(await tab.stream.waitClosed());
 });
 
