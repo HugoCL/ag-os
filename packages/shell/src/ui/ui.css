@@ -1,5 +1,47 @@
 /* The Shell's primitives. Every colour, font, radius and shadow is a token from the preset; re-theme there, not here. */
 
+/* The page's base rules. A cascade layer ranks them below every rule outside it, so any component wins. */
+@layer base {
+  @font-face {
+    font-family: "Instrument Sans";
+    src: url("../../fonts/InstrumentSans-Variable.woff2") format("woff2");
+    font-weight: 400 700;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Geist Mono";
+    src: url("../../fonts/GeistMono-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-display: swap;
+  }
+
+  :root {
+    color-scheme: light dark;
+    background: var(--background);
+    color: var(--foreground);
+    font: var(--text-base) / 1.55 var(--font-sans);
+  }
+  :root[data-mode="light"] {
+    color-scheme: light;
+  }
+  :root[data-mode="dark"] {
+    color-scheme: dark;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+  }
+  :focus-visible {
+    outline: 3px solid var(--ring);
+    outline-offset: 3px;
+  }
+}
+
 [class^="ag-"],
 [class*=" ag-"] {
   box-sizing: border-box;
@@ -597,9 +639,10 @@
   display: inline-flex;
   flex-wrap: wrap;
   justify-self: start;
+  --ag-tablist-inset: calc(var(--space-1) * 0.75);
   gap: 0.125rem;
-  padding: 0.1875rem;
-  border-radius: calc(var(--radius) + 0.1875rem);
+  padding: var(--ag-tablist-inset);
+  border-radius: calc(var(--radius) + var(--ag-tablist-inset));
   background: var(--secondary);
 }
 .ag-tab,
@@ -898,7 +941,6 @@ a.ag-app-link:hover {
   height: 100dvh;
   overflow-y: auto;
 }
-/* Every box property is set here, because the old theme still styles every main element. */
 .ag-shell-panel {
   display: flex;
   flex-direction: column;
@@ -1671,6 +1713,7 @@ a.ag-app-link:hover {
   border-radius: var(--radius-full);
   background: var(--primary);
   color: var(--primary-foreground);
+  font: inherit;
   cursor: pointer;
   transition: opacity 0.15s;
 }
