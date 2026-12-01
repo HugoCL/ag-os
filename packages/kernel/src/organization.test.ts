@@ -27,7 +27,7 @@ import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
-import { flowPrompt, startModelFixture } from "./test-model.ts";
+import { flowPrompt, inputFlowPrompt, startModelFixture } from "./test-model.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
 const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
@@ -1122,6 +1122,24 @@ test("the agent proposes a flow in a chat, only the owner reaches it, and the co
   assert.equal(ran.run.state, "done");
   const view = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
   assert.equal(view.items.at(-1)?.text, "Revisar el correo");
+
+  // A proposed step that reads the run input runs with the input Ejecutar sends, and fails without it.
+  const inputStream = await (
+    await post(`chats/${chat.id}/messages`, { prompt: inputFlowPrompt, requestId: "d" })
+  ).text();
+  const inputId = /"toolCallId":"call_flow","output":\{"proposalId":"([0-9a-f-]{36})"\}/.exec(inputStream)?.[1];
+  assert.ok(inputId, inputStream);
+  const proposed = (await (await get(`flow-proposals/${inputId}`)).json()) as { spec: unknown };
+  const titled = (await (
+    await post(`flow-proposals/${inputId}/confirm`, { name: "Título", spec: proposed.spec })
+  ).json()) as { flow: { id: string } };
+  assert.equal((await post(`flows/${titled.flow.id}/enable`)).status, 200);
+  const given = await post(`flows/${titled.flow.id}/run`, { input: { titulo: "Pagar la luz" } });
+  assert.equal(((await given.json()) as { run: { state: string } }).run.state, "done");
+  const titledView = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
+  assert.equal(titledView.items.at(-1)?.text, "Pagar la luz");
+  const bare = (await (await post(`flows/${titled.flow.id}/run`)).json()) as { run: { state: string } };
+  assert.equal(bare.run.state, "failed", "control: without input the step has nothing to read");
 
   // A chat that read a source still offers proposeFlow on a turn without sources, and its proposal is sourced.
   const owner = await (await app.rpc({ cookie })).whoAmI();

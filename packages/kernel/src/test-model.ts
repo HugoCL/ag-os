@@ -49,6 +49,8 @@ const markdownReply = [
 
 /** The request that the fixture answers with a `proposeFlow` call when the tool is offered. */
 export const flowPrompt = "Crea un flujo que añada una tarea a mi lista";
+/** The same, but the step adds the `titulo` of the run input, so the flow needs input to run. */
+export const inputFlowPrompt = "Crea un flujo que añada a mi lista el título que le dé";
 
 export async function startModelFixture({ first = 40, second = 40, delayed = 10_000 } = {}) {
   const calls: {
@@ -81,7 +83,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     // A flow proposal names the first App that the prompt lists, so it belongs to the chat's workspace.
     const flowAppId = /"id":"([^"]+)"/.exec(body.messages[0]?.content ?? "")?.[1];
     const flow =
-      prompt === flowPrompt &&
+      (prompt === flowPrompt || prompt === inputFlowPrompt) &&
       flowAppId &&
       body.tools?.some((tool: { function: { name: string } }) => tool.function.name === "proposeFlow")
         ? {
@@ -93,7 +95,11 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
                 kind: "app.invoke",
                 appId: flowAppId,
                 method: "add",
-                arguments: [{ constant: "Revisar el correo" }],
+                arguments: [
+                  prompt === inputFlowPrompt
+                    ? { source: "input", pointer: "/titulo" }
+                    : { constant: "Revisar el correo" },
+                ],
               },
             ],
             edges: [{ from: "inicio", to: "agregar" }],
