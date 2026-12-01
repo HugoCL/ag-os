@@ -425,13 +425,19 @@ test("a render that ended after a newer one does not replace its read set", () =
   const newer = hub.beginRender(live, binding(), ORG, APP);
   assert.ok(older && newer);
   newer.finish(readsOf(APP, "r1", "newer"));
+  // A write between the two ends meets the newer read set. The older render holds it, and its end schedules it.
+  hub.written(writeOf({ kind: "kv-key", resourceId: "r1", hash: "newer" }));
   older.finish(readsOf(APP, "r1", "older"));
+  mock.timers.tick(99);
+  assert.deepEqual(ana.stale(), []);
+  mock.timers.tick(1);
+  assert.equal(ana.stale().length, 1);
   hub.written(writeOf({ kind: "kv-key", resourceId: "r1", hash: "older" }));
   mock.timers.tick(1_000);
-  assert.deepEqual(ana.stale(), []);
+  assert.equal(ana.stale().length, 1);
   hub.written(writeOf({ kind: "kv-key", resourceId: "r1", hash: "newer" }));
   mock.timers.tick(100);
-  assert.equal(ana.stale().length, 1);
+  assert.equal(ana.stale().length, 2);
 });
 
 test("a render finishes once", () => {

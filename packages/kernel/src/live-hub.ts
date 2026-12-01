@@ -276,7 +276,11 @@ export class LiveHub {
     return {
       finish: (reads) => {
         if (done || !settle()) return;
-        if (number < view.applied) return;
+        // A render that a newer one overtook settles nothing, but a write that it held must still push.
+        if (number < view.applied) {
+          if (view.marked && view.rendering === 0) this.#schedule(view);
+          return;
+        }
         view.reads = reads;
         view.applied = number;
         // The render saw every write that committed before it started, so the marks it settles are its own.
