@@ -2378,6 +2378,108 @@ test("a busy step retries on its timer while another run is still in flight", { 
   assert.ok(Math.abs(alone - paired) < 1_500, `control: alone ${alone}ms, alongside the slow run ${paired}ms`);
 });
 
+test("a candidate read that fails after a busy retry still arms the next retry while another run is in flight", {
+  timeout: 20_000,
+}, async (t) => {
+  const { store, db, org, workspace, app } = fixture(t, () => Date.now(), { timers: true });
+  const slowApp = app("Lenta");
+  const busyApp = app("Ocupada");
+  const spec = (appId: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "work", kind: "app.invoke", appId, method: "put", arguments: [] as [] },
+    ],
+    edges: [{ from: "start", to: "work" }],
+  });
+  const slowFlow = store.flows.create(org, workspace.id, "Lenta", spec(slowApp.id));
+  const busyFlow = store.flows.create(org, workspace.id, "Ocupada", spec(busyApp.id));
+  await store.flows.enable(org, slowFlow.id);
+  await store.flows.enable(org, busyFlow.id);
+  const plant = (flow: { id: string; version: number }) => {
+    const runId = randomUUID();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+    ).run(org, runId, flow.id, flow.version, workspace.id, now, now);
+    const step = db.prepare(
+      `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+    );
+    step.run(org, randomUUID(), runId, "start", 0);
+    step.run(org, randomUUID(), runId, "work", 1);
+    return runId;
+  };
+  const ioerr = Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+  let refuseNext = false;
+  let refused = 0;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (refuseNext && sql.includes("earlier.state NOT IN ('done', 'skipped')")) {
+      refuseNext = false;
+      refused += 1;
+      throw ioerr;
+    }
+    return prepare.call(this, sql);
+  });
+  t.mock.method(console, "error", () => {});
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let busyCalls = 0;
+  let calls = 0;
+  let slowHeld = false;
+  store.flows.bind(async (_scope, _appId, _method, _args, actor, onInvocation) => {
+    const invocationId = `inv-${calls}`;
+    calls += 1;
+    onInvocation(invocationId);
+    if (actor.kind === "flow" && actor.flowId === slowFlow.id) {
+      slowHeld = true;
+      await gate;
+      slowHeld = false;
+      return done(null, invocationId);
+    }
+    busyCalls += 1;
+    if (busyCalls === 1) return { status: "busy" };
+    if (busyCalls === 2) {
+      // The scan that follows this second `busy` meets one transient read failure.
+      refuseNext = true;
+      return { status: "busy" };
+    }
+    return done(null, invocationId);
+  });
+  const busyRun = plant(busyFlow);
+  const slowRun = plant(slowFlow);
+  store.flows.pumpInBackground();
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const deadline = Date.now() + 8_000;
+  while (busyCalls < 3 && Date.now() < deadline) await pause(20);
+  try {
+    assert.equal(refused, 1, "the scan after the second busy failed once");
+    assert.equal(busyCalls, 3, "the busy step retries again after the failed read");
+    assert.equal(slowHeld, true, "the other run is still in flight");
+    assert.deepEqual(unhandled, []);
+  } finally {
+    release();
+  }
+  for (
+    let turn = 0;
+    turn < 150 && [busyRun, slowRun].some((id) => store.flows.show(org, id).state === "active");
+    turn += 1
+  ) {
+    await pause(20);
+  }
+  assert.equal(store.flows.show(org, busyRun).state, "done");
+  assert.equal(store.flows.show(org, slowRun).state, "done");
+});
+
 test("enabling a flow again resolves after a background run exhausted its save backoff", async (t) => {
   const { store, db, org, workspace, app } = fixture(t);
   const local = app("Notas");

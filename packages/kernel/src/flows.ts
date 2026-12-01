@@ -665,8 +665,10 @@ export class Flows {
             this.#releaseBusy(job.runId);
             try {
               this.#launch();
-            } catch {
-              // A pause the database refused is retried on the save backoff. Waking must still happen.
+            } catch (error) {
+              // A refused pause is already retried on the save backoff. A failed read goes to the pump's retry, so a
+              // run that backed off still gets its timer. Waking must still happen.
+              this.#failPump(error);
             } finally {
               this.#wake(job.runId);
             }
