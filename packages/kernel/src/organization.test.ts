@@ -1117,6 +1117,34 @@ test("the agent proposes a flow in a chat, only the owner reaches it, and the co
   assert.equal(ran.run.state, "done");
   const view = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
   assert.equal(view.items.at(-1)?.text, "Revisar el correo");
+
+  // A chat that read a source still offers proposeFlow on a turn without sources, and its proposal is sourced.
+  const owner = await (await app.rpc({ cookie })).whoAmI();
+  {
+    using db = new DatabaseSync(app.db);
+    const chats = new ChatStore(db, () => assert.fail("The fixture already has a workspace"));
+    const started = chats.beginTurn(owner, chat.id, "source", "Consulta el inventario", ["inventory"]);
+    assert.equal(started.status, "started");
+    assert.ok(
+      chats.recordSource(owner, chat.id, started.turn.id, {
+        sourceId: "inventory",
+        sourceKey: "fixture",
+        credentialRef: "AGOS_MCP_CREDENTIAL_TEST",
+        label: "Inventario",
+        excerpt: "Inventario privado: 18 cajas",
+      }),
+    );
+    assert.ok(chats.finishTurn(owner.orgId, chat.id, started.turn.id, "completed", "Hay 18 cajas."));
+  }
+  const sourcedStream = await (await post(`chats/${chat.id}/messages`, { prompt: flowPrompt, requestId: "c" })).text();
+  const sourcedId = /"toolCallId":"call_flow","output":\{"proposalId":"([0-9a-f-]{36})"\}/.exec(sourcedStream)?.[1];
+  assert.ok(sourcedId, sourcedStream);
+  const sourcedPath = `flow-proposals/${sourcedId}`;
+  assert.equal(((await (await get(sourcedPath)).json()) as { sourced: boolean }).sourced, true);
+  const sourcedFlow = await post(`${sourcedPath}/confirm`, { name: "Inventario", spec });
+  assert.equal(sourcedFlow.status, 201);
+  const carried = (await sourcedFlow.json()) as { flow: { enabled: boolean }; sourced: boolean };
+  assert.deepEqual([carried.flow.enabled, carried.sourced], [false, true]);
 });
 
 test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {

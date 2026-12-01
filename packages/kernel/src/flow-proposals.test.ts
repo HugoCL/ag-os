@@ -179,7 +179,15 @@ test("an App of another workspace is refused, and an App of the chat's workspace
     );
   }
   assert.equal(f.count("flow_proposal"), 0);
-  assert.equal(f.store.flows.propose(f.owner, chatId, flowOf(mine)).state, "proposed", "control");
+  const proposal = f.store.flows.propose(f.owner, chatId, flowOf(mine));
+  assert.equal(proposal.state, "proposed", "control");
+  assert.throws(
+    () => f.store.flows.confirmProposal(f.owner, proposal.id, "Correo", flowOf(elsewhere)),
+    refusal("La app no pertenece a este workspace."),
+    "an edit at confirm is parsed against the proposal's workspace",
+  );
+  assert.equal(f.count("flow"), 0);
+  assert.equal(f.store.flows.confirmProposal(f.owner, proposal.id, "Correo", flowOf(mine)).enabled, false, "control");
 });
 
 test("a non-owner, another org, and a missing id get the same refusal at every entry point, and the owner is the control", async (t) => {
