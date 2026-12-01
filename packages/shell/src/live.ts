@@ -118,8 +118,9 @@ export function createLiveViews(deps: LiveDeps) {
     const controller = new AbortController();
     const expired = Promise.withResolvers<"timeout">();
     const timer = deps.setTimeout(() => {
-      controller.abort();
+      // First, so that the timeout wins the race over the failure that the abort causes.
       expired.resolve("timeout");
+      controller.abort();
     }, openTimeoutMs);
     const exchange = (async () => {
       const response = await deps.fetch(`/shell/api/apps/${appId}/live`, {
@@ -152,7 +153,11 @@ export function createLiveViews(deps: LiveDeps) {
     if (answer === "timeout") {
       // The open may still reach the kernel and replace a newer live view of the App. The stream goes, and the kernel
       // drops its live views with it. The next stream opens every view again.
-      if (on === stream) connection?.abort();
+      if (on === stream) {
+        // At once, so that the opens queued behind this one skip the stream too.
+        stream = null;
+        connection?.abort();
+      }
       return;
     }
     const { status, id } = answer;

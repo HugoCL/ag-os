@@ -49,8 +49,12 @@ function fixture() {
               .then(({ live }) => hub.set(app, live));
           return answer;
         };
-        if (!holdOpens) return arrive();
-        return new Promise((resolve) => held.push(() => resolve(arrive())));
+        const answer = holdOpens ? new Promise<Response>((resolve) => held.push(() => resolve(arrive()))) : arrive();
+        // As a browser's fetch does, an open whose signal aborts fails.
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          Promise.resolve(answer).then(resolve, reject);
+        });
       }
       if (holdCloses) return new Promise<Response>(() => {});
       if (hub.get(app) === closing) hub.delete(app);
@@ -365,6 +369,35 @@ for (const stuck of ["answer", "body"] as const) {
     assert.deepEqual(f.events, ["reload a"]);
   });
 }
+
+test("returning to an App whose first open never answers opens it on the next stream", async () => {
+  const f = fixture();
+  f.holdOpens();
+  const first = f.watch("a");
+  await tick();
+  f.stream("s1");
+  await tick();
+  first.stop();
+  // The open of the return waits behind the stuck one on the same stream.
+  const again = f.watch("a");
+  for (let step = 0; step < 4; step++) await tick();
+  assert.equal(f.requests.filter((request) => request === "POST /shell/api/apps/a/live").length, 1);
+  f.fire(openTimeoutMs);
+  for (let step = 0; step < 4; step++) await tick();
+  assert.equal(
+    f.requests.filter((request) => request === "POST /shell/api/apps/a/live").length,
+    1,
+    "the dying stream gets no open",
+  );
+  f.fire(retryMs.first);
+  await tick();
+  f.stream("s2");
+  for (let step = 0; step < 4; step++) await tick();
+  f.held.pop()?.();
+  for (let step = 0; step < 6; step++) await tick();
+  assert.ok(again.live());
+  assert.equal(again.live(), f.hub.get("a"));
+});
 
 test("an open that answers in time leaves no timer behind", async () => {
   // The control of the test above.
