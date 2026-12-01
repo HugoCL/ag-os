@@ -25,7 +25,15 @@ import type {
   ProcessSpec,
   RuntimeDriver,
 } from "@ag-os/protocol";
-import { bundlePath, encodeFrame, FrameReader, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
+import {
+  bundlePath,
+  DriverInterrupted,
+  encodeFrame,
+  FrameReader,
+  GuestError,
+  GuestMethodNotFound,
+  InvokeTimeout,
+} from "@ag-os/protocol";
 
 const run = promisify(execFile);
 const ROOT = new URL("../../../", import.meta.url);
@@ -237,8 +245,7 @@ export class ContainerProcess implements ProcessHandle {
         const reason =
           this.#reason ?? (code === 137 || signal === "SIGKILL" || (code === 134 && sawHeapOom) ? "oom" : "exited");
         this.#ready?.reject(new GuestError(reason === "exited" ? "start_failed" : reason, "La app no pudo iniciar."));
-        for (const invoke of this.#invokes.values())
-          invoke.reject(new GuestError("process_exited", "El proceso terminó."));
+        for (const invoke of this.#invokes.values()) invoke.reject(new DriverInterrupted());
         this.#invokes.clear();
         resolve(reason);
       });

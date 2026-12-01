@@ -68,3 +68,4 @@ Use these words in code, tickets, and docs. Each word has one meaning.
 | Flow run | One execution of a Flow version, started by a Trigger, with its Steps and their outputs. |
 | Step | One node of a Flow run, with one state from `ready`, `started`, `waiting`, `skipped`, `done`, `failed`, and `unknown`. The kernel never applies a Step twice on its own. |
 | Trigger | The node that starts a Flow run, by hand, on a UTC schedule, or when the Write set of a data write meets named keys or tables. |
+| Approval step | A Step of kind `approval` that waits until the workspace owner approves or denies it. Unlike an Action it needs no Grant and no process, and its decision lives on the Step. Denied fails the Flow run. |

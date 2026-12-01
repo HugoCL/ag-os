@@ -14,7 +14,7 @@ import type {
   ProcessLimits,
   WorkspaceId,
 } from "../../protocol/src/index.ts";
-import { DEFAULT_LIMITS, GuestError } from "../../protocol/src/index.ts";
+import { DEFAULT_LIMITS, DriverInterrupted, GuestError } from "../../protocol/src/index.ts";
 import { createIsolateDriver, isolateContainerArgs, WorkspaceChannel } from "./driver.ts";
 import { decodeSupervisorFrame, SupervisorFrameReader } from "./protocol.ts";
 
@@ -544,7 +544,7 @@ test("the relay forgets the answered ids of an unregistered process, and the can
 
   // An invoke is still running at the supervisor when the process stops. Its result reaches the relay afterwards.
   const running = channel.invoke(processId, "inv-gated", "gated", [], 5000, none);
-  const stopped = assert.rejects(running, (error) => error instanceof GuestError && error.code === "process_stopped");
+  const stopped = assert.rejects(running, (error) => error instanceof DriverInterrupted);
   await sleep(50);
   channel.unregisterProcess(processId);
   await stopped;
@@ -578,7 +578,7 @@ test("the relay forgets the answered ids of an unregistered process, and the can
 test("stopping a process cancels its invoke at the supervisor, and the channel stops waiting for it (control: a live process still completes)", async (t) => {
   const { channel, hung, kernel, processId, otherId } = await relayFixture(t);
   const running = channel.invoke(processId, "inv-hang", "hang", [], 5000, none);
-  const stopped = assert.rejects(running, (error) => error instanceof GuestError && error.code === "process_stopped");
+  const stopped = assert.rejects(running, (error) => error instanceof DriverInterrupted);
   await until(() => hung.started === 1, "the supervisor to start the request");
   channel.unregisterProcess(processId);
   await stopped;
@@ -607,7 +607,7 @@ test("many stops of a process whose invoke never finishes leave nothing behind",
   for (let cycle = 0; cycle < cycles; cycle++) {
     channel.registerProcess(processId, kernel);
     const running = channel.invoke(processId, `inv-hang-${cycle}`, "hang", [], 5000, none);
-    const stopped = assert.rejects(running, (error) => error instanceof GuestError && error.code === "process_stopped");
+    const stopped = assert.rejects(running, (error) => error instanceof DriverInterrupted);
     await until(() => hung.started === cycle + 1, "the supervisor to start the request");
     channel.unregisterProcess(processId);
     await stopped;
@@ -652,7 +652,7 @@ test("a late result for a stopped invoke is ignored, and a restart of the channe
 
   const rejected = assert.rejects(
     channel.invoke(stoppedId, "inv-stopped", "after-500", [], 5000, none),
-    (error) => error instanceof GuestError && error.code === "process_stopped",
+    (error) => error instanceof DriverInterrupted,
   );
   const live = channel.invoke(liveId, "inv-live", "after-800", [], 5000, none);
   await sleep(20);
@@ -666,7 +666,7 @@ test("a late result for a stopped invoke is ignored, and a restart of the channe
   // The relay never answers this one. A restart of the channel ends the wait.
   const silent = assert.rejects(
     channel.invoke(liveId, "inv-silent", "never", [], 5000, none),
-    (error) => error instanceof GuestError && error.code === "process_stopped",
+    (error) => error instanceof DriverInterrupted,
   );
   channel.unregisterProcess(liveId);
   await silent;
@@ -810,13 +810,18 @@ test("a stopped process settles its pending invoke, so its timeout never restart
   const pending = stopped.invoke("inv-stopped", "after-500", [], () => ended.push("stopped"));
   const rejected = assert.rejects(
     pending,
-    (error) => error instanceof GuestError && error.code === "process_stopped",
-    "the pending invoke of a stopped process is rejected",
+    (error) => error instanceof DriverInterrupted,
+    "an invoke that already started is an interruption, not a guest failure",
   );
   const live = sibling.invoke("inv-sibling", "after-900", [], () => ended.push("sibling"));
   await sleep(50);
   await stopped.stop();
   await rejected;
+  await assert.rejects(
+    stopped.invoke("inv-after", "after-0", [], none),
+    (error) => error instanceof GuestError && !(error instanceof DriverInterrupted) && error.code === "process_stopped",
+    "control: a call that never started is not an interruption",
+  );
   assert.deepEqual(ended, ["stopped"], "its admission closed once");
 
   // Past the timeout of the stopped invoke, and past the late result that the relay sends for it.

@@ -60,7 +60,19 @@ export type AuditKind =
   | "blueprint_share.create"
   | "blueprint_share.revoke"
   | "blueprint_share.refused"
-  | "blueprint_share.install";
+  | "blueprint_share.install"
+  | "flow.create"
+  | "flow.update"
+  | "flow.enable"
+  | "flow.disable"
+  | "flow.run"
+  | "flow.step"
+  | "flow.retry"
+  | "flow.schedule.skipped"
+  | "flow.trigger.gap"
+  | "flow.drop"
+  | "flow.approve"
+  | "flow.deny";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;
@@ -94,6 +106,60 @@ export interface StoreApi {
   auditCheckpoint(): AuditCheckpoint | null;
   verifyAudit(checkpoint?: AuditCheckpoint): { verified: number };
   listObservations(page?: ObservationPage): Observation[];
+}
+
+export type FlowInfo = {
+  id: string;
+  name: string;
+  workspaceId: WorkspaceId;
+  enabled: boolean;
+  version: number;
+};
+
+export type FlowStepView = {
+  id: string;
+  nodeId: string;
+  state: string;
+  invocationId: string | null;
+  attempts: string[];
+  output: JsonValue | null;
+  error: string | null;
+  /** When a waiting delay ends. `null` for every other step. */
+  until: string | null;
+  /** What the owner decided on an approval. `null` until then, and for every other step. */
+  decision: "approved" | "denied" | null;
+};
+
+export type FlowRunView = {
+  id: string;
+  flowId: string;
+  version: number;
+  state: string;
+  input: JsonValue;
+  steps: FlowStepView[];
+};
+
+export type FlowRunSummary = {
+  id: string;
+  flowId: string;
+  version: number;
+  state: string;
+  createdAt: string;
+};
+
+/** What the owner does with a flow. These calls wait when a run is going. */
+export interface FlowApi {
+  flowCreate(workspaceId: string, name: string, spec: JsonValue): FlowInfo;
+  flowUpdate(flowId: string, spec: JsonValue): FlowInfo;
+  flowEnable(flowId: string, version?: number): Promise<FlowInfo>;
+  flowDisable(flowId: string): FlowInfo;
+  flowRun(flowId: string, input?: JsonValue): Promise<FlowRunView>;
+  flowRuns(flowId: string): FlowRunSummary[];
+  flowShow(runId: string): FlowRunView;
+  flowRetry(runId: string): Promise<FlowRunView>;
+  flowDrop(runId: string): FlowRunView;
+  flowApprove(runId: string, stepId: string): Promise<FlowRunView>;
+  flowDeny(runId: string, stepId: string): Promise<FlowRunView>;
 }
 
 /** What a person does with apps that run. These calls wait on a runtime driver. */

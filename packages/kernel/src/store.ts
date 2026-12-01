@@ -43,6 +43,7 @@ import { ChatShares } from "./chat-shares.ts";
 import { type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
 import {
+  applyGrowth,
   type Recipient,
   type RequirementGraph,
   recipientOf,
@@ -52,6 +53,7 @@ import {
   SOURCES_DENIED,
   verifyRequirements,
 } from "./data-requirements.ts";
+import { Flows, markFlowEffect } from "./flows.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { AppGates, type GateWait } from "./limits.ts";
 import { migrate, transaction } from "./migrations.ts";
@@ -62,6 +64,20 @@ import { fenceSqlWrites, type SqlMode, type SqlOutcome, SqlPool } from "./sqlite
 
 /** The levels of ADR 0018. The App Gateway and the Shell use `user` and `reader` once a teammate can open an App. */
 export type PersonLevel = "owner" | "user" | "reader";
+
+/**
+ * A write the kernel recorded as unknown. That is `sql_timeout` or `sql_worker`, or the lost record of one.
+ * The guest's own return value is not a record of the call.
+ */
+export function isUnknownOutcome(record: { status?: unknown; code?: unknown }): boolean {
+  return (
+    record.status === "unknown" &&
+    (record.code === undefined ||
+      record.code === "sql_timeout" ||
+      record.code === "sql_worker" ||
+      record.code === "internal")
+  );
+}
 
 /** Who caused an invocation. The kernel binds one to each invocation, and the App cannot read it. */
 export type InvocationActor =
@@ -94,6 +110,8 @@ export type CallContext = {
   readOnly?: boolean;
   access?: (() => AccessDecision) | undefined;
   reads?: ChangeSetBuilder;
+  /** Sees the status the kernel wrote for the call, including `unknown`. */
+  onCall?: ((record: { status: string; code?: string }) => void) | undefined;
 };
 
 /** An invocation is read-only when its actor is a reader, or when the route asks for a read-only one. */
@@ -214,6 +232,7 @@ export class Store {
   readonly appAccess: AppAccess;
   readonly appDrafts: AppDrafts;
   readonly blueprints: Blueprints;
+  readonly flows: Flows;
 
   constructor(path: string, options: StoreOptions = {}) {
     this.#limits = { ...DEFAULT_HOST_LIMITS, ...options.limits };
@@ -248,8 +267,10 @@ export class Store {
         const resource = this.createResource(user, workspaceId, "kv");
         this.createGrant(user, app.id, resource.id, "ITEMS", ["get", "put"]);
         if (seed) {
-          recordRequirements(this.#db, user.orgId, { kind: "app", id: app.id }, seed.requirements);
-          recordRequirements(this.#db, user.orgId, { kind: "resource", id: resource.id }, seed.requirements);
+          applyGrowth(this.#db, user.orgId, { kind: "seed", resourceId: resource.id }, () => {
+            recordRequirements(this.#db, user.orgId, { kind: "app", id: app.id }, seed.requirements);
+            recordRequirements(this.#db, user.orgId, { kind: "resource", id: resource.id }, seed.requirements);
+          });
           kv.methods.put.run(this.#db, { org: user.orgId, id: resource.id }, [
             "items",
             seed.rows.map((text) => ({ text, done: false })),
@@ -283,6 +304,7 @@ export class Store {
       this.#advanceResource = this.#db.prepare(
         "UPDATE resource SET change_sequence = change_sequence + 1 WHERE org_id = ? AND id = ?",
       );
+      this.flows = new Flows(this.#db, this.#audit, this.#changeHashes, options.clock);
     } catch (error) {
       this.#db.close();
       throw error;
@@ -290,6 +312,7 @@ export class Store {
   }
 
   async close(): Promise<void> {
+    this.flows.close();
     await this.#sql.close();
     this.#db.close();
   }
@@ -597,23 +620,36 @@ export class Store {
         methods: [...methods],
         approval,
       };
-      this.#db
-        .prepare(
-          "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, approval) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(org, grant.id, grant.appId, grant.resourceId, binding, JSON.stringify(grant.methods), approval);
-      this.#appendAudit(
+      applyGrowth(
+        this.#db,
         org,
-        "grant.create",
-        grant.id,
         {
+          kind: "grant",
           appId: grant.appId,
           resourceId: grant.resourceId,
-          binding,
-          approval,
-          ...this.#lifecycleChange(org, grant.appId),
+          type: resource.type as string,
+          methods: grant.methods,
         },
-        actor ?? undefined,
+        () => {
+          this.#db
+            .prepare(
+              "INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, approval) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(org, grant.id, grant.appId, grant.resourceId, binding, JSON.stringify(grant.methods), approval);
+          this.#appendAudit(
+            org,
+            "grant.create",
+            grant.id,
+            {
+              appId: grant.appId,
+              resourceId: grant.resourceId,
+              binding,
+              approval,
+              ...this.#lifecycleChange(org, grant.appId),
+            },
+            actor ?? undefined,
+          );
+        },
       );
       return grant;
     });
@@ -1029,7 +1065,9 @@ export class Store {
     try {
       const call = this.#resolveCall(org, processId, binding, method, args);
       if (!("implementation" in call)) {
-        return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, call, { actor }));
+        return transaction(this.#db, () =>
+          this.#recordCall(org, processId, binding, method, call, { actor, onCall: context.onCall }),
+        );
       }
       const { implementation, appId, resourceId, grantId, approval, args: parsed } = call;
       if (!this.reconcileAppSqlEffects(org, appId)) return refuse("internal");
@@ -1037,27 +1075,39 @@ export class Store {
         // Before the approval branch, so that a call of a read-only invocation never proposes an action.
         const refused = this.#refuseWrite(actor, context);
         if (refused) {
-          return transaction(this.#db, () => this.#recordCall(org, processId, binding, method, refused, { actor }));
+          return transaction(this.#db, () =>
+            this.#recordCall(org, processId, binding, method, refused, { actor, onCall: context.onCall }),
+          );
         }
       }
       if (implementation.write && approval === "manual" && actor.kind === "lifecycle") {
         // Nobody is there to approve the write of `init`, and a pending action would let `init` finish with no schema.
         return transaction(this.#db, () =>
-          this.#recordCall(org, processId, binding, method, refuse("approval_required"), { actor }),
+          this.#recordCall(org, processId, binding, method, refuse("approval_required"), {
+            actor,
+            onCall: context.onCall,
+          }),
         );
       }
       if (implementation.write && approval === "manual") {
         return transaction(this.#db, () => {
           if (!parseJsonValue([{ args: parsed }]).ok) {
-            return this.#recordCall(org, processId, binding, method, refuse("invalid_arguments"), { actor });
+            return this.#recordCall(org, processId, binding, method, refuse("invalid_arguments"), {
+              actor,
+              onCall: context.onCall,
+            });
           }
           const count = this.#db
             .prepare("SELECT count(*) AS count FROM action WHERE org_id = ? AND grant_id = ? AND state = 'proposed'")
             .get(org, grantId)?.count;
           if (Number(count) >= MAX_PROPOSED) {
-            return this.#recordCall(org, processId, binding, method, refuse("action_limit"), { actor });
+            return this.#recordCall(org, processId, binding, method, refuse("action_limit"), {
+              actor,
+              onCall: context.onCall,
+            });
           }
           const actionId = randomUUID() as ActionId;
+          this.#markFlow(org, actor);
           this.#moveAction(org, actionId, "proposed", "kernel", "call", {
             grantId,
             processId,
@@ -1065,18 +1115,40 @@ export class Store {
             args: parsed,
             actor,
           });
-          return this.#recordCall(org, processId, binding, method, { status: "pending", actionId }, { actor });
+          return this.#recordCall(
+            org,
+            processId,
+            binding,
+            method,
+            { status: "pending", actionId },
+            {
+              actor,
+              onCall: context.onCall,
+            },
+          );
         });
       }
       const refs = { processId, grantId, resourceId };
       if ("sql" in implementation)
-        return await this.#dispatchSql(org, refs, binding, implementation.sql, appId, parsed, actor, context.reads);
+        return await this.#dispatchSql(
+          org,
+          refs,
+          binding,
+          implementation.sql,
+          appId,
+          parsed,
+          actor,
+          context.reads,
+          context.onCall,
+        );
       return transaction(this.#db, () => {
+        if (implementation.write) this.#markFlow(org, actor);
         const result = this.#runControl(implementation, org, resourceId, parsed);
         const entry = this.#kvChange(org, resourceId, implementation, parsed, result);
         if (entry && implementation.read) context.reads?.add(entry);
         return this.#recordCall(org, processId, binding, method, result, {
           actor,
+          onCall: context.onCall,
           read: implementation.read ? refs : undefined,
           writeSet: entry && implementation.write ? { orgId: org, appId, entries: [entry] } : undefined,
         });
@@ -1125,6 +1197,7 @@ export class Store {
       actionId,
       writeSet,
       unknown,
+      onCall,
     }: {
       actor: InvocationActor;
       writeSet?: ChangeSet | undefined;
@@ -1132,6 +1205,7 @@ export class Store {
       read?: ReadRefs | undefined;
       callId?: string | undefined;
       actionId?: ActionId | undefined;
+      onCall?: CallContext["onCall"];
     },
   ) {
     const detail: Record<string, JsonValue> = { binding, method, status: result.status };
@@ -1153,7 +1227,15 @@ export class Store {
         .prepare("INSERT INTO observation (org_id, sequence, process_id, grant_id, resource_id) VALUES (?, ?, ?, ?, ?)")
         .run(org, sequence, read.processId, read.grantId, read.resourceId);
     }
+    onCall?.({
+      status: String(detail.status),
+      ...(typeof detail.code === "string" ? { code: detail.code } : {}),
+    });
     return result;
+  }
+
+  #markFlow(org: OrgId, actor: InvocationActor) {
+    if (actor.kind === "flow") markFlowEffect(this.#db, org, actor.stepId);
   }
 
   #advanceChanges(writeSet: ChangeSet): JsonValue {
@@ -1203,6 +1285,7 @@ export class Store {
     actionId?: ActionId,
   ): string {
     const callId = randomUUID();
+    this.#markFlow(org, actor);
     const detail = { binding, method: "exec", callId, actor, ...(actionId && { actionId }) };
     this.#appendAudit(org, "capability.effect.start", process, detail, actorId(actor));
     return callId;
@@ -1217,6 +1300,7 @@ export class Store {
     args: JsonValue[],
     actor: InvocationActor,
     reads?: ChangeSetBuilder,
+    onCall?: CallContext["onCall"],
   ) {
     const callId =
       mode === "exec" ? this.#durable(() => this.#startSqlEffect(org, refs.processId, binding, actor)) : undefined;
@@ -1231,11 +1315,20 @@ export class Store {
         writeSet: callId ? this.#sqlWriteSet(org, app, recorded) : undefined,
         unknown: callId !== undefined && recorded.lost === true,
         callId,
+        onCall,
       });
-    return callId ? this.#completeSqlEffect(org, app, outcome, record) : transaction(this.#db, () => record(outcome));
+    return callId
+      ? this.#completeSqlEffect(org, app, outcome, record, () => onCall?.({ status: "unknown", code: "internal" }))
+      : transaction(this.#db, () => record(outcome));
   }
 
-  #completeSqlEffect<T>(org: OrgId, app: AppId, outcome: SqlOutcome, record: (outcome: SqlOutcome) => T): T {
+  #completeSqlEffect<T>(
+    org: OrgId,
+    app: AppId,
+    outcome: SqlOutcome,
+    record: (outcome: SqlOutcome) => T,
+    onUnresolved?: () => void,
+  ): T {
     try {
       return transaction(this.#db, () => record(outcome));
     } catch {
@@ -1252,6 +1345,7 @@ export class Store {
         const pending = this.#pendingSqlOutcomes.get(key) ?? [];
         pending.push(recordUnknown);
         this.#pendingSqlOutcomes.set(key, pending);
+        onUnresolved?.();
         throw error;
       }
     }
