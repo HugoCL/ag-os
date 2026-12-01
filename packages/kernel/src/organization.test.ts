@@ -1081,6 +1081,46 @@ test("only the owner reads an older version of a flow through the Shell", async 
   }
 });
 
+test("a first flow without a workspace lands in the owner's personal workspace", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const workspaces = async (user: string) =>
+    ((await (await call("GET", "workspaces", undefined, user)).json()) as { workspaces: { id: string }[] }).workspaces;
+  const spec = { version: 1, nodes: [{ id: "start", kind: "trigger.manual" }], edges: [] };
+  assert.deepEqual(await workspaces(cookie), []);
+  const created = await call("POST", "flows", { name: "Primero", spec });
+  assert.equal(created.status, 201);
+  const { flow } = (await created.json()) as { flow: { id: string; workspaceId: string } };
+  assert.deepEqual(
+    (await workspaces(cookie)).map(({ id }) => id),
+    [flow.workspaceId],
+  );
+  // The next flow, and the first chat, use the same workspace: the one the chat route provisions.
+  const second = (await (await call("POST", "flows", { name: "Segundo", spec })).json()) as {
+    flow: { workspaceId: string };
+  };
+  assert.equal(second.flow.workspaceId, flow.workspaceId);
+  const { chat } = (await (await call("POST", "chats", {})).json()) as { chat: { workspaceId: string } };
+  assert.equal(chat.workspaceId, flow.workspaceId);
+  // Another person's first flow lands in their own workspace, and they cannot read this one.
+  const theirs = (await (await call("POST", "flows", { name: "Ajeno", spec }, foreign)).json()) as {
+    flow: { workspaceId: string };
+  };
+  assert.notEqual(theirs.flow.workspaceId, flow.workspaceId);
+  assert.equal((await call("GET", `flows/${flow.id}`, undefined, foreign)).status, 404);
+  assert.equal((await call("GET", `flows/${flow.id}`)).status, 200);
+  assert.equal((await call("POST", "flows", { name: "Ajeno", spec, other: 1 }, foreign)).status, 400);
+});
+
 test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);

@@ -237,10 +237,11 @@ export function createShell(
         if (request.method === "POST") {
           const body = await write(maxFlowBytes);
           if (!body) return;
-          if (Object.keys(body).length !== 3 || !("workspaceId" in body) || !("name" in body) || !("spec" in body)) {
-            return response.writeHead(400).end();
-          }
-          const flow = flows.create(user, body.workspaceId, body.name, body.spec);
+          const keys = Object.keys(body).length - ("workspaceId" in body ? 1 : 0);
+          if (keys !== 2 || !("name" in body) || !("spec" in body)) return response.writeHead(400).end();
+          // A first flow, like a first chat, provisions the owner's personal workspace.
+          const target = "workspaceId" in body ? body.workspaceId : chats.ensureWorkspace(user).id;
+          const flow = flows.create(user, target, body.name, body.spec);
           return sendJson(response, 201, flows.read(user, flow.id));
         }
         return response.writeHead(405).end();
