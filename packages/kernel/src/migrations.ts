@@ -728,6 +728,10 @@ export const migrations = [
       FOREIGN KEY (org_id, downstream_app_id) REFERENCES app(org_id, id)
     ) STRICT;
   `,
+  `
+    ALTER TABLE chat_turn ADD COLUMN display_surfaces TEXT NOT NULL DEFAULT '[]'
+      CHECK (json_valid(display_surfaces) AND json_type(display_surfaces) = 'array');
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

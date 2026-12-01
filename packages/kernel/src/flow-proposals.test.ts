@@ -9,7 +9,7 @@ import { StoreInputError } from "@ag-os/protocol";
 import { key, type Source } from "./chat-sources.ts";
 import { effectiveRequirements, mcpSource, requirementsOf } from "./data-requirements.ts";
 import { PROPOSAL_UNAVAILABLE } from "./flows.ts";
-import { migrate, migrations } from "./migrations.ts";
+import { migrate } from "./migrations.ts";
 import { Store } from "./store.ts";
 
 const ref = "AGOS_MCP_CREDENTIAL_NORTH";
@@ -467,7 +467,7 @@ test("upgrading keeps every data requirement in order and admits a flow subject"
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = new DatabaseSync(join(dir, "control.sqlite"));
   t.after(() => db.close());
-  migrate(db, migrations.length - 1);
+  migrate(db, 25);
   assert.throws(
     () =>
       db.prepare("INSERT INTO data_requirement VALUES ('org', 'flow', 'f', 'mcp_source', 's', 'k', 'r', 'l', 1)").run(),
