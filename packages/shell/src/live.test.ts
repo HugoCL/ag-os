@@ -462,3 +462,36 @@ test("a stale during a load that fails waits, and a load the person starts never
   await f.fire();
   assert.equal(f.pending.length, 3);
 });
+
+test("a load the person starts during a wait, and that fails, keeps the change pending and waits again", async () => {
+  const f = loadsFixture();
+  void f.loads.now();
+  await f.settle(false);
+  f.loads.stale();
+  assert.equal(f.timers[0]?.ms, 1_000);
+  // The person's load runs at once instead of the wait, and fails too.
+  void f.loads.now();
+  assert.equal(f.timers.length, 0);
+  await f.settle(false);
+  assert.deepEqual(
+    f.timers.map((timer) => timer.ms),
+    [2_000],
+    "the change that the wait was for still gets its load",
+  );
+  await f.fire();
+  assert.equal(f.pending.length, 3);
+  await f.settle(true);
+  assert.equal(f.timers.length, 0, "a load that works settles it");
+});
+
+test("a load the person starts during a wait, and that works, settles the change", async () => {
+  // The control of the test above.
+  const f = loadsFixture();
+  void f.loads.now();
+  await f.settle(false);
+  f.loads.stale();
+  void f.loads.now();
+  await f.settle(true);
+  assert.equal(f.timers.length, 0);
+  assert.equal(f.pending.length, 2);
+});

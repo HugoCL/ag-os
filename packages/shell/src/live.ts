@@ -248,7 +248,8 @@ export const liveViews = createLiveViews({ fetch: (...args) => fetch(...args), .
 
 /**
  * How long a reload that the live view asks for waits after a failed load: doubling per failed load in a row, from the
- * first to the last. A view whose render keeps failing would otherwise reload for as long as the tab stays open.
+ * first to the last. A view whose render keeps failing would otherwise reload at once for as long as the tab stays
+ * open. It still tries again at the last wait, so that a change is shown once the render works.
  */
 export const staleWaitMs = { first: 1_000, last: 60_000 };
 
@@ -258,11 +259,14 @@ export const staleWaitMs = { first: 1_000, last: 60_000 };
  * The queue stops once `mounted` says the view is gone.
  *
  * `now` is a load that the person started, and it never waits. `stale` is one that the live view asked for. After a
- * failed load it waits, and a load that works ends the wait.
+ * failed load it waits. The change stays pending until a load that starts after it works, so a failed load waits again.
  */
 export function serialLoads(load: () => Promise<boolean>, mounted: () => boolean, timers: LoadTimers = globalTimers) {
   let loading = false;
-  let queued: "now" | "stale" | null = null;
+  /** The person asked for a load during one. */
+  let again = false;
+  /** A change that no load since has shown. */
+  let pending = false;
   let failures = 0;
   let wait: unknown = null;
 
@@ -272,14 +276,17 @@ export function serialLoads(load: () => Promise<boolean>, mounted: () => boolean
     wait = null;
     loading = true;
     do {
-      queued = null;
-      // A load that fails has shown its error. A change that came during it still gets its load.
+      again = false;
+      const covers = pending;
+      pending = false;
+      // A load that fails has shown its error, but not the change it was for.
       const ok = await load().catch(() => false);
       failures = ok ? 0 : failures + 1;
-    } while ((queued === "now" || (queued === "stale" && !failures)) && mounted());
+      if (!ok && covers) pending = true;
+    } while ((again || (pending && !failures)) && mounted());
     loading = false;
-    if (queued === "stale" && mounted()) later();
-    queued = null;
+    again = false;
+    if (pending && mounted()) later();
   }
 
   function later() {
@@ -295,12 +302,13 @@ export function serialLoads(load: () => Promise<boolean>, mounted: () => boolean
 
   return {
     async now() {
-      if (loading) queued = "now";
+      if (loading) again = true;
       else await run();
     },
     stale() {
-      if (loading) queued ??= "stale";
-      else if (failures) later();
+      pending = true;
+      if (loading) return;
+      if (failures) later();
       else void run();
     },
   };
