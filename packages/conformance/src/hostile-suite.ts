@@ -67,6 +67,11 @@ const OVERLAP = `
     await this.env.NOTES.get(key);
     return "second";
   }
+
+  // The write of the row \`read-only-write-refused\`. It answers with the code of the refusal, or "done".
+  async write(key) {
+    return this.env.NOTES.put(key, "w").then(() => "done", (error) => error.code);
+  }
 `;
 
 // The probe of the row `call-invocation-not-in-flight`. On `container` a hostile App can write frames to its own
@@ -652,6 +657,38 @@ export async function runHostileRows(makeDriver: MakeDriver, runtime: Runtime = 
         "hostile concurrent-invocations-own-env",
         !first.rejected && first.value === "first" && !second.rejected && second.value === "second" && alternated,
         `first ${JSON.stringify(first.rejected ? first.message : first.value)} | second ${JSON.stringify(second.rejected ? second.message : second.value)} | calls ${JSON.stringify(sequence)}`,
+      );
+    }
+
+    // 15. A write that App code makes during a read-only invocation is refused by the kernel, whatever the App does.
+    // The control is the same write in an invocation that may write.
+    {
+      const probe = s.app("Lectora", ["get", "put", "list", "delete"], {
+        entry: "probe.js",
+        files: [{ path: "probe.js", bytes: new TextEncoder().encode(runtime === "isolate" ? ISOLATE_PROBE : PROBE) }],
+      });
+      const p = await kernel.startApp(org, probe.app.id);
+      const reader = { kind: "person", userId: "conformance-luz" as UserId, level: "reader" } satisfies InvocationActor;
+      const asReader = await settle(kernel.invoke(org, p.id, "write", ["k"], { actor: reader }));
+      const inView = await settle(kernel.invoke(org, p.id, "write", ["k"], { readOnly: true }));
+      const control = await settle(kernel.invoke(org, p.id, "write", ["k"]));
+      const refusals = store
+        .listAudit(org)
+        .filter(
+          (event) =>
+            event.kind === "capability.call" &&
+            event.subjectId === p.id &&
+            (event.detail as { code?: string } | undefined)?.code === "read_only_caller",
+        );
+      guarded(
+        "hostile read-only-write-refused",
+        !asReader.rejected &&
+          asReader.value === "read_only_caller" &&
+          !inView.rejected &&
+          inView.value === "read_only_caller" &&
+          refusals.length === 2,
+        !control.rejected && control.value === "done",
+        `reader ${JSON.stringify(asReader.rejected ? asReader.message : asReader.value)} | view ${JSON.stringify(inView.rejected ? inView.message : inView.value)} | audited ${refusals.length} | control ${JSON.stringify(control.rejected ? control.message : control.value)}`,
       );
     }
   } finally {
