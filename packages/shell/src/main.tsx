@@ -904,12 +904,13 @@ if (root) {
       defaultPreset,
     );
   }
+  const brand = presets.find(({ id }) => id === document.documentElement.dataset.theme) ?? presets[0];
   createRoot(root).render(
     sharedId ? (
       shareKind === "blueprints" ? (
-        <SharedBlueprint id={sharedId} loginPath={loginPath} />
+        <SharedBlueprint id={sharedId} loginPath={loginPath} brand={brand} />
       ) : (
-        <SharedChat id={sharedId} loginPath={loginPath} />
+        <SharedChat id={sharedId} loginPath={loginPath} brand={brand} />
       )
     ) : (
       <Shell />
