@@ -89,7 +89,10 @@ test("an ineligible chat or app says why in a warning Alert, offers to check aga
   });
   assert.match(markup, /<div class="ag-alert ag-alert-warning" role="alert">/);
   assert.match(markup, /Las apps con datos de fuentes no se pueden compartir\./);
-  assert.match(markup, />Volver a comprobar<\/button>/);
+  assert.match(
+    markup,
+    /<button type="button" class="ag-btn ag-btn-outline ag-btn-sm" id="share-recheck">Volver a comprobar<\/button>/,
+  );
   assert.deepEqual(actions(markup), [["outline", "Cancelar"]]);
   assert.equal(inkButtons(markup), 0);
   assert.doesNotMatch(markup, /share-email/);

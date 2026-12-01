@@ -96,6 +96,16 @@ async function loadShare<T>(
   }
 }
 
+/**
+ * Applies a state change that can unmount the focused control. If it did, focus moves to `next`; focus the person
+ * moved elsewhere while the request was on its way stays put.
+ */
+function replaceFocused(update: () => void, next: () => HTMLElement | null | undefined) {
+  const owner = document.activeElement;
+  flushSync(update);
+  if (owner && owner !== document.body && !owner.isConnected) next()?.focus();
+}
+
 /** Loads when the dialog opens; closing it aborts the request. */
 function useLoad(load: (signal?: AbortSignal) => Promise<void>) {
   useEffect(() => {
@@ -147,18 +157,21 @@ function ShareLink({ kind, id, onClose }: { kind: ShareTarget["kind"]; id: strin
       });
       if (!response.ok) {
         const failure = await failureOf(response, fallback);
-        return setState(
-          response.status === 409
-            ? { step: "unavailable", failure }
-            : { step: "recipient", preview, sending: false, failure },
+        if (response.status !== 409) return setState({ step: "recipient", preview, sending: false, failure });
+        // The preview, the recipient field and Crear enlace privado go away; Volver a comprobar is what is left.
+        return replaceFocused(
+          () => setState({ step: "unavailable", failure }),
+          () => document.getElementById(recheckId),
         );
       }
       const { id: grant } = (await response.json()) as { id: string };
       const sharedPath = blueprint ? "/shell/shared-blueprints" : "/shell/shared-chats";
       const link = new URL(`${sharedPath}/${grant}`, window.location.origin).href;
-      flushSync(() => setState({ step: "issued", preview, link, copied: false }));
-      // The recipient field went away with its form; a person who sent from it lands on the link.
-      if (document.activeElement === document.body) document.getElementById("share-link")?.focus();
+      // The recipient field goes away with its form; a person who sent from it lands on the link.
+      replaceFocused(
+        () => setState({ step: "issued", preview, link, copied: false }),
+        () => document.getElementById("share-link"),
+      );
     } catch {
       setState({ step: "recipient", preview, sending: false, failure: { message: fallback, ineligible: false } });
     }
@@ -214,15 +227,16 @@ function ShareGrants({ kind, onClose }: { kind: ShareTarget["kind"]; onClose: ()
         method: "DELETE",
       });
       if (!response.ok) throw new Error();
-      // Revocar acceso goes away with the grant; focus stays on its row, which now says the access is revoked.
-      flushSync(() =>
-        listed(({ grants }) => ({
-          step: "listed",
-          revoking: false,
-          grants: grants.map((grant) => (grant.id === id ? { ...grant, revokedAt: Date.now() } : grant)),
-        })),
+      // Revocar acceso goes away with the grant; if it still had focus, its row takes it and says the access is revoked.
+      replaceFocused(
+        () =>
+          listed(({ grants }) => ({
+            step: "listed",
+            revoking: false,
+            grants: grants.map((grant) => (grant.id === id ? { ...grant, revokedAt: Date.now() } : grant)),
+          })),
+        () => grantList.current?.querySelector<HTMLElement>(`[data-grant="${id}"]`),
       );
-      grantList.current?.querySelector<HTMLElement>(`[data-grant="${id}"]`)?.focus();
     } catch {
       listed(({ grants }) => ({
         step: "listed",
@@ -246,6 +260,7 @@ function ShareGrants({ kind, onClose }: { kind: ShareTarget["kind"]; onClose: ()
 }
 
 const shareForm = "share-form";
+const recheckId = "share-recheck";
 
 /** The frame both share dialogs use: Cancelar or Cerrar closes natively, then at most one ink button. */
 function ShareFrame({
@@ -339,7 +354,7 @@ export function ShareLinkView({ kind, state, onRecheck, onIssue, onCopy, onClose
         <FailureAlert
           failure={state.failure}
           action={
-            <Button variant="outline" size="sm" onClick={onRecheck}>
+            <Button id={recheckId} variant="outline" size="sm" onClick={onRecheck}>
               Volver a comprobar
             </Button>
           }
