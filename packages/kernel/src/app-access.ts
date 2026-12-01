@@ -36,17 +36,26 @@ export class AppAccess {
   #db: DatabaseSync;
   #audit: Audit;
   #now: () => number;
+  #onPublish: ((org: OrgId, app: AppId) => void) | undefined;
   #providers = new Map<OrgId, ReadonlyMap<AppId, readonly AppProviderChoice[]>>();
 
-  constructor(db: DatabaseSync, audit: Audit, now: () => number = Date.now) {
+  /** `onPublish` runs for each App that a publish made served by an origin, after the publish committed. */
+  constructor(
+    db: DatabaseSync,
+    audit: Audit,
+    now: () => number = Date.now,
+    onPublish?: (org: OrgId, app: AppId) => void,
+  ) {
     this.#db = db;
     this.#audit = audit;
     this.#now = now;
+    this.#onPublish = onPublish;
   }
 
   /** Makes the active publications match the operator's routes. A changed or removed route ends its sessions. */
   publish(org: OrgId, routes: ReadonlyMap<string, AppId>): Publication[] {
-    return transaction(this.#db, () => {
+    const published = new Set<AppId>();
+    const result = transaction(this.#db, () => {
       const active = this.#db
         .prepare("SELECT org_id, id, origin, app_id FROM app_publication WHERE org_id = ? AND active = 1")
         .all(org)
@@ -69,6 +78,7 @@ export class AppAccess {
           .prepare("INSERT INTO app_publication (org_id, id, origin, app_id) VALUES (?, ?, ?, ?)")
           .run(org, randomUUID(), origin, appId);
         this.#audit(org, "app.publish", appId, { origin }, undefined);
+        published.add(appId);
       }
       return this.#db
         .prepare(
@@ -77,6 +87,8 @@ export class AppAccess {
         .all(org)
         .map(publicationOf);
     });
+    for (const app of published) this.#onPublish?.(org, app);
+    return result;
   }
 
   route(origin: string): Publication | undefined {

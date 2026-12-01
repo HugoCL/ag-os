@@ -54,6 +54,7 @@ import {
 } from "./data-requirements.ts";
 import { IdentityStore, type Scope, scopeOf } from "./identity-store.ts";
 import { AppGates, type GateWait } from "./limits.ts";
+import { type ChangeSequences, LiveHub, type LiveHubOptions } from "./live-hub.ts";
 import { migrate, transaction } from "./migrations.ts";
 import { Policy, policyBounds } from "./policy.ts";
 import { RecipientGrants } from "./recipient-grants.ts";
@@ -177,6 +178,8 @@ export type StoreOptions = {
   /** The one source policy reader. Recipient checks read it on every read. */
   sources?: ReturnType<typeof sourcePolicy>;
   agentProfiles?: readonly AgentProfile[];
+  /** Limits and timings of the live views. The defaults are the ones of ADR 0020. */
+  live?: Pick<LiveHubOptions, "limits" | "windowMs" | "recheckMs" | "sweepMs">;
 };
 
 function diskFreeAt(path: string): () => number {
@@ -205,6 +208,8 @@ export class Store {
   #callGrant: StatementSync;
   #advanceApp: StatementSync;
   #advanceResource: StatementSync;
+  #appSequence: StatementSync;
+  #grantedSequences: StatementSync;
   #agentProfiles: readonly AgentProfile[];
   /** Admits the invocations of each App, and the application of its approved actions. */
   readonly gates = new AppGates();
@@ -212,6 +217,8 @@ export class Store {
   readonly chats: ChatStore;
   readonly chatShares: ChatShares;
   readonly appAccess: AppAccess;
+  /** The live views of the kernel. Committed write sets reach it, and the Shell and the App Gateway open streams on it. */
+  readonly live: LiveHub;
   readonly appDrafts: AppDrafts;
   readonly blueprints: Blueprints;
 
@@ -239,7 +246,18 @@ export class Store {
       this.chats,
       new RecipientGrants(this.#db, this.#audit, "chat_share", sources),
     );
-    this.appAccess = new AppAccess(this.#db, (...args) => this.#appendAudit(...args), options.clock);
+    this.live = new LiveHub({
+      ...options.live,
+      audit: (org, kind, subject, detail, actor) => void this.#appendAudit(org, kind, subject, detail, actor),
+      sequences: (org, app) => this.changeSequences(org, app),
+    });
+    // A Shell does not serve a published App, so a publish ends the live views of that App there.
+    this.appAccess = new AppAccess(
+      this.#db,
+      (...args) => this.#appendAudit(...args),
+      options.clock,
+      (org, app) => void this.live.end({ org, app }, "published"),
+    );
     const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) =>
       this.#write(() => {
         const { entry, files } = compileChecklist(spec, seed !== undefined);
@@ -283,6 +301,12 @@ export class Store {
       this.#advanceResource = this.#db.prepare(
         "UPDATE resource SET change_sequence = change_sequence + 1 WHERE org_id = ? AND id = ?",
       );
+      this.#appSequence = this.#db.prepare("SELECT change_sequence FROM app WHERE org_id = ? AND id = ?");
+      this.#grantedSequences = this.#db.prepare(
+        `SELECT r.id, r.change_sequence FROM resource r
+        WHERE r.org_id = ? AND r.id IN (
+          SELECT resource_id FROM capability_grant WHERE org_id = ? AND app_id = ? AND revoked_at IS NULL)`,
+      );
     } catch (error) {
       this.#db.close();
       throw error;
@@ -290,6 +314,7 @@ export class Store {
   }
 
   async close(): Promise<void> {
+    this.live.close();
     await this.#sql.close();
     this.#db.close();
   }
@@ -1164,7 +1189,20 @@ export class Store {
       if ("resourceId" in entry) resources.add(entry.resourceId);
     }
     for (const resource of resources) this.#advanceResource.run(orgId, resource);
+    // The transaction that holds this write set is synchronous, so the microtask runs after it commits or rolls back.
+    // A write that rolled back makes at most one spurious `stale`. A write that committed is never missed.
+    queueMicrotask(() => this.live.written(writeSet));
     return { orgId, appId, entries: [...entries] };
+  }
+
+  /** The change sequences that a render of an App can depend on: its own, and those of each resource it has a grant to. */
+  changeSequences(org: OrgId, app: AppId): ChangeSequences {
+    const row = this.#appSequence.get(org, app);
+    const resources = new Map<string, number>();
+    for (const resource of this.#grantedSequences.all(org, org, app)) {
+      resources.set(resource.id as string, Number(resource.change_sequence));
+    }
+    return { app: Number(row?.change_sequence ?? 0), resources };
   }
 
   #lifecycleChange(org: OrgId, appId: AppId) {

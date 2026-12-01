@@ -43,6 +43,8 @@ export type InvocationContext = {
   readOnly?: boolean | undefined;
   /** The decision of the route. The kernel asks it when a queued invocation starts, and `dispatch` before each write. */
   access?: (() => AccessDecision) | undefined;
+  /** Runs once the invocation holds the gate and is about to start, before the App reads anything. */
+  onStart?: (() => void) | undefined;
   /** Receives the sealed set after the accepted calls settle, including when the App method fails. */
   onReadSet?: ((reads: ChangeSet) => void) | undefined;
 };
@@ -121,6 +123,7 @@ export type RunOptions = {
   expireWhenIdle?: boolean;
   /** Run a view: no write goes through, the owner's included. */
   readOnly?: boolean;
+  onStart?: InvocationContext["onStart"];
   onReadSet?: InvocationContext["onReadSet"];
 };
 
@@ -364,6 +367,7 @@ export class Kernel {
       if (decision?.status === "allowed" && actor.kind === "person") actor = { ...actor, level: decision.level };
       readOnly ||= isReadOnly(actor);
       let result: JsonValue;
+      context.onStart?.();
       try {
         if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
         result = await this.#guest(
@@ -505,6 +509,7 @@ export class Kernel {
       return await this.invoke(identity, id, method, args, {
         readOnly: options.readOnly === true,
         access: options.access,
+        onStart: options.onStart,
         onReadSet: options.onReadSet,
       });
     } catch (error) {

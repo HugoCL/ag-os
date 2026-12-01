@@ -60,7 +60,9 @@ export type AuditKind =
   | "blueprint_share.create"
   | "blueprint_share.revoke"
   | "blueprint_share.refused"
-  | "blueprint_share.install";
+  | "blueprint_share.install"
+  | "live_view.start"
+  | "live_view.end";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;
