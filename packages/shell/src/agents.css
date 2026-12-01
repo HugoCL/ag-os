@@ -8,7 +8,7 @@
   text-wrap: balance;
 }
 .agents > p {
-  margin-block: 0 calc(var(--space) * 2);
+  margin-block: 0 var(--space-6);
   text-wrap: pretty;
 }
 
@@ -18,7 +18,7 @@
   padding: 0;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
-  gap: var(--space);
+  gap: var(--space-3);
 }
 .agent-card {
   position: relative;
@@ -26,7 +26,7 @@
   flex-direction: column;
   gap: 0.5rem;
   min-width: 0;
-  padding: calc(var(--space) * 1.5);
+  padding: calc(var(--space-3) * 1.5);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--card);
@@ -77,7 +77,7 @@
   font-size: 0.8rem;
   font-weight: 600;
   padding: 0.1rem 0.5rem;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: var(--secondary);
   color: var(--foreground);
 }
