@@ -583,6 +583,30 @@ test("an init write on a grant with manual approval proposes no action, and init
   assert.deepEqual(guest.methods, [], "the invocation did not run on a missing schema");
 });
 
+test("an init write that the kernel refuses as internal keeps init pending, even if the audit recovers before the end", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  const seen: CallResult[] = [];
+  guest.init = async (invocation) => {
+    // The App ignores the result, as one that does not check it.
+    seen.push(await call(guest, invocation, "put", "schema", 1));
+  };
+  const reconcile = store.reconcileAppSqlEffects.bind(store);
+  let calls = 0;
+  // The audit is down only for the write of `init`: up when the invocation is admitted, and back before the final check.
+  store.reconcileAppSqlEffects = (o, a) => (++calls === 2 ? false : reconcile(o, a));
+  t.after(() => {
+    store.reconcileAppSqlEffects = reconcile;
+  });
+  await assert.rejects(invoke(process.id, "toggle"), { code: "internal" });
+  assert.equal(seen[0]?.status, "error");
+  assert.equal(store.initPending(org, app.id, app.bundleId), true, "init did not record");
+  assert.deepEqual(guest.methods, [], "the invocation did not run on a missing write of init");
+  // Control: once the audit works, the next invocation runs init and records it.
+  await invoke(process.id, "toggle");
+  assert.equal(store.initPending(org, app.id, app.bundleId), false);
+});
+
 test("a driver timeout takes precedence over a manual approval refusal during init", async (t) => {
   const { store, org, app, start, invoke, call } = fixture(t, undefined, "manual");
   const { process, guest } = await start();

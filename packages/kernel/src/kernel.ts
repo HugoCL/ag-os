@@ -27,6 +27,9 @@ import {
   type Store,
 } from "./store.ts";
 
+/** Codes of a call of `init` that leave its write unapplied: a needed approval, or a kernel failure. */
+const SETUP_BLOCKING = new Set(["approval_required", "internal", "sql_timeout", "sql_worker"]);
+
 export type KernelOptions = {
   limits?: Partial<ProcessLimits>;
   clock?: () => number;
@@ -84,7 +87,7 @@ type Invocation = {
   reads: ChangeSetBuilder;
   onReadSet?: InvocationContext["onReadSet"];
   /** Set on `init`: whether a write of it needed an approval that nobody can give. */
-  setup?: { blocked: boolean };
+  setup?: { blocked: "approval_required" | "internal" | undefined };
 };
 
 type Running = {
@@ -234,7 +237,10 @@ export class Kernel {
           access: live.access,
           reads: live.reads,
         });
-        if (live.setup && result.status === "error" && result.code === "approval_required") live.setup.blocked = true;
+        // A write of `init` that the kernel refused or could not finish did not apply, whatever the App does with it.
+        if (live.setup && result.status === "error" && SETUP_BLOCKING.has(result.code)) {
+          live.setup.blocked ??= result.code === "approval_required" ? "approval_required" : "internal";
+        }
         return result;
       } finally {
         slot.release();
@@ -381,7 +387,7 @@ export class Kernel {
       running.initDone = true;
       return;
     }
-    const setup = { blocked: false };
+    const setup: { blocked: "approval_required" | "internal" | undefined } = { blocked: undefined };
     try {
       await this.#call(running, { actor: { kind: "lifecycle" }, readOnly: false, access: undefined, setup }, INIT, []);
     } catch (error) {
@@ -389,8 +395,8 @@ export class Kernel {
       // An App with no `init` is done at once. A failed `init` stays pending and runs again before the next invocation.
       if (!(error instanceof GuestMethodNotFound) && !setup.blocked) throw failure(error);
     }
-    // A write of `init` that needed an approval did not apply, whatever the App did with its refusal.
-    if (setup.blocked) throw new RefusedError("approval_required", REFUSALS.approval_required);
+    // A write of `init` that needed an approval, or that the kernel could not finish, did not apply.
+    if (setup.blocked) throw new RefusedError(setup.blocked, REFUSALS[setup.blocked]);
     this.#requireSqlReconciled(org, app);
     this.#store.recordInit(org, app, running.bundle);
     running.initDone = true;
