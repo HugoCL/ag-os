@@ -3,6 +3,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import {
   createUIMessageStream,
   createUIMessageStreamResponse,
+  InvalidToolInputError,
   isStepCount,
   streamText,
   tool,
@@ -156,6 +157,8 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
     let text = "";
     let failed = false;
     let settled = false;
+    let rejectedSurface = false;
+    let proposed = false;
     const displaySurfaces: UiSurfaceV1[] = [];
     const settle = (outcome: ReplyOutcome["outcome"], finalText: string) => {
       if (settled) return;
@@ -165,6 +168,12 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
         text: finalText,
         ...(outcome === "completed" && displaySurfaces.length ? { displaySurfaces } : {}),
       });
+    };
+    const finish = (isAborted = false) => {
+      if (isAborted || abortSignal.aborted) settle("cancelled", text);
+      else if (failed || (rejectedSurface && !text.trim() && !displaySurfaces.length && !proposed)) {
+        settle("failed", text);
+      } else settle("completed", text);
     };
     let emitSourcePart: ((part: UIMessageChunk) => void) | undefined;
     let reads: Promise<SourceRead[]> | undefined;
@@ -282,6 +291,12 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
           : {}),
         onChunk({ chunk }) {
           if (chunk.type === "text-delta") text += chunk.text;
+          if (chunk.type === "tool-call" && chunk.toolName === "displayUi" && chunk.invalid) {
+            rejectedSurface = true;
+          }
+          if (chunk.type === "tool-result" && (chunk.toolName === "proposeApp" || chunk.toolName === "proposeFlow")) {
+            proposed = true;
+          }
         },
         onAbort() {
           settle("cancelled", text);
@@ -291,22 +306,21 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
           settle("failed", text);
         },
         onFinish() {
-          if (failed) return;
-          settle(abortSignal.aborted ? "cancelled" : "completed", text);
+          finish();
         },
       });
     const uiOptions = {
       sendReasoning: false,
       sendSources: false,
-      onError: () => {
-        failed = true;
-        settle("failed", text);
+      onError: (error: unknown) => {
+        if (!(InvalidToolInputError.isInstance(error) && error.toolName === "displayUi")) {
+          failed = true;
+          settle("failed", text);
+        }
         return "No se pudo generar la respuesta.";
       },
       onFinish({ isAborted }: { isAborted: boolean }) {
-        if (isAborted || abortSignal.aborted) settle("cancelled", text);
-        else if (failed) settle("failed", text);
-        else settle("completed", text);
+        finish(isAborted);
       },
     };
     const response = readApprovedSources

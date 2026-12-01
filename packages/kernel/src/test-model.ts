@@ -2,6 +2,11 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
 export const surfaceOnlyPrompt = "Organiza una mudanza solo con tarjetas";
+export const draftWithInvalidSurfacePrompt = "Crea una app de lista para la mudanza con una vista no compatible";
+export const draftOnlyWithInvalidSurfacePrompt = "Propón una app de mudanza sin texto y con una vista no compatible";
+export const invalidSurfaceOnlyPrompt = "Muestra solo una vista no compatible";
+
+const draftsWithInvalidSurface = [draftWithInvalidSurfacePrompt, draftOnlyWithInvalidSurfacePrompt];
 
 function surfaceFor(prompt: string | undefined) {
   if (prompt === "Organiza una mudanza en una lista de tareas" || prompt === surfaceOnlyPrompt) {
@@ -17,7 +22,11 @@ function surfaceFor(prompt: string | undefined) {
       ],
     };
   }
-  if (prompt === "Muestra una vista no compatible") {
+  if (
+    prompt === "Muestra una vista no compatible" ||
+    (prompt !== undefined && draftsWithInvalidSurface.includes(prompt)) ||
+    prompt === invalidSurfaceOnlyPrompt
+  ) {
     return { version: 1, blocks: [{ kind: "iframe", title: "Contenido no admitido" }] };
   }
 }
@@ -73,7 +82,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     const guided = body.messages[0]?.content.includes("<indicaciones_de_tarea>");
     const surface = surfaceFor(prompt);
     const spec =
-      prompt === "Crea una app de lista para la mudanza" &&
+      (prompt === "Crea una app de lista para la mudanza" || draftsWithInvalidSurface.includes(prompt)) &&
       body.tools?.some((tool: { function: { name: string } }) => tool.function.name === "proposeApp")
         ? {
             version: 1,
@@ -109,6 +118,12 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
         : undefined;
     const toolName = spec ? "proposeApp" : flow ? "proposeFlow" : "displayUi";
     const payload = spec ?? flow ?? surface;
+    const toolCalls = payload
+      ? [
+          ...(spec && surface ? [{ id: "call_surface", name: "displayUi", payload: surface }] : []),
+          { id: spec ? "call_app" : flow ? "call_flow" : "call_surface", name: toolName, payload },
+        ]
+      : [];
     const sourceCall = body.tools?.some(
       (entry: { function: { name: string } }) => entry.function.name === "readApprovedSources",
     );
@@ -140,17 +155,21 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
               ? "Hay 43 cajas en total: 18 en el norte y 25 en el sur."
               : "No puedo calcular el total porque falta una fuente.",
         });
-      } else if (payload) {
-        if (prompt !== surfaceOnlyPrompt) emit({ content: "Aquí tienes la propuesta." });
+      } else if (toolCalls.length) {
+        if (
+          prompt !== surfaceOnlyPrompt &&
+          prompt !== invalidSurfaceOnlyPrompt &&
+          prompt !== draftOnlyWithInvalidSurfacePrompt
+        ) {
+          emit({ content: "Aquí tienes la propuesta." });
+        }
         emit({
-          tool_calls: [
-            {
-              index: 0,
-              id: spec ? "call_app" : flow ? "call_flow" : "call_surface",
-              type: "function",
-              function: { name: toolName, arguments: "" },
-            },
-          ],
+          tool_calls: toolCalls.map(({ id, name }, index) => ({
+            index,
+            id,
+            type: "function",
+            function: { name, arguments: "" },
+          })),
         });
       } else if (prompt === markdownPrompt) {
         emit({ content: markdownReply[0] });
@@ -163,8 +182,13 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
             emit({}, "tool_calls");
           } else if (sourceResult) {
             emit({}, "stop");
-          } else if (payload) {
-            emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(payload) } }] });
+          } else if (toolCalls.length) {
+            emit({
+              tool_calls: toolCalls.map(({ payload }, index) => ({
+                index,
+                function: { arguments: JSON.stringify(payload) },
+              })),
+            });
             emit({}, "tool_calls");
           } else if (prompt === markdownPrompt) {
             emit({ content: markdownReply[1] });
