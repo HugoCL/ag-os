@@ -904,7 +904,7 @@ test("a chat brief previews privately, cancels terminally, and confirms one pers
   }
 });
 
-test("only the owner reaches the flow routes, and the owner builds, runs, approves, and reads a flow", async (t) => {
+test("only the owner reaches the flow routes, and the owner builds, runs, approves, drops, and reads a flow", async (t) => {
   const issuer = await startIssuer();
   t.after(issuer.close);
   const model = await startModelFixture();
@@ -1001,7 +1001,9 @@ test("only the owner reaches the flow routes, and the owner builds, runs, approv
     post(`${runPath}/retry`, {}, foreign),
     post(`${runPath}/drop`, {}, foreign),
   ]) {
-    assert.equal((await refusal).status, 404);
+    const refused = await refusal;
+    assert.equal(refused.status, 404);
+    assert.deepEqual(await refused.json(), { error: "Ese flujo no está disponible." });
   }
   assert.equal(((await (await get(runPath)).json()) as { run: { state: string } }).run.state, "waiting");
   const approved = (await (await post(`${runPath}/steps/${ask?.id}/approve`)).json()) as {
@@ -1030,6 +1032,19 @@ test("only the owner reaches the flow routes, and the owner builds, runs, approv
     listed.flows.map(({ id, enabled }) => ({ id, enabled })),
     [{ id: flow.id, enabled: true }],
   );
+
+  // The owner reaches retry and drop: a waiting run has no unknown step to retry, and a paused run can be dropped.
+  const second = (await (await post(`${flowPath}/run`)).json()) as { run: { id: string; state: string } };
+  assert.equal(second.run.state, "waiting");
+  const secondPath = `flow-runs/${second.run.id}`;
+  const retried = await post(`${secondPath}/retry`);
+  assert.equal(retried.status, 409);
+  assert.deepEqual(await retried.json(), { error: "El paso no está en un estado desconocido." });
+  assert.equal((await post(`${flowPath}/disable`)).status, 200);
+  assert.equal((await post(`${secondPath}/drop`, {}, foreign)).status, 404);
+  const dropped = await post(`${secondPath}/drop`);
+  assert.equal(dropped.status, 200);
+  assert.equal(((await dropped.json()) as { run: { state: string } }).run.state, "failed");
 });
 
 test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {

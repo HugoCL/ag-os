@@ -524,7 +524,7 @@ function FlowCanvas({
   }, [canvas.positions]);
 
   const add = (kind: FlowNode["kind"]) => {
-    const after = selected ?? canvas.spec.nodes.at(-1)?.id;
+    const after = canvas.spec.nodes.some((node) => node.id === selected) ? selected : canvas.spec.nodes.at(-1)?.id;
     const result = addNode(canvas, kind, after);
     onChange(result.canvas);
     setSelected(result.id);
@@ -698,6 +698,7 @@ function FlowCanvas({
             setEditing((current) => current && { ...current, id });
             setSelected(id);
           }}
+          onRemoved={() => setSelected(undefined)}
           onClose={(focus) => {
             setEditing(undefined);
             if (focus) setFocusId(focus);
@@ -716,6 +717,7 @@ function NodePanel({
   error,
   onChange,
   onRenamed,
+  onRemoved,
   onClose,
 }: {
   canvas: Canvas;
@@ -724,6 +726,7 @@ function NodePanel({
   error: string | undefined;
   onChange: (next: Canvas, touched?: string) => void;
   onRenamed: (id: string) => void;
+  onRemoved: () => void;
   onClose: (focus?: string) => void;
 }) {
   const [name, setName] = useState(node.id);
@@ -758,6 +761,7 @@ function NodePanel({
               onClick={() => {
                 const parent = canvas.spec.edges.find((edge) => edge.to === node.id)?.from;
                 onChange(removeNode(canvas, node.id));
+                onRemoved();
                 onClose(parent);
               }}
             >
@@ -1179,6 +1183,9 @@ function ReferenceEditor({
 function ConstantEditor({ value, onChange }: { value: unknown; onChange: (value: Json) => void }) {
   const [draft, setDraft] = useState(() => constantDraft(value));
   const parsed = constantValue(draft.type, draft.text);
+  // The list above can shift, as when an earlier argument is removed. A valid draft that no longer matches its value
+  // takes the value's form again; an invalid draft is still being typed and stays.
+  if (parsed !== undefined && JSON.stringify(parsed) !== JSON.stringify(value)) setDraft(constantDraft(value));
   const set = (next: typeof draft) => {
     setDraft(next);
     const result = constantValue(next.type, next.text);

@@ -196,8 +196,10 @@ export function moveNode(canvas: Canvas, id: string, by: Point): Canvas {
 }
 
 /** Adds a node. A step added after another node is connected from it and placed below it. */
-export function addNode(canvas: Canvas, kind: NodeKind, after?: string): { canvas: Canvas; id: string } {
+export function addNode(canvas: Canvas, kind: NodeKind, wanted?: string): { canvas: Canvas; id: string } {
   const id = nextId(canvas.spec, kind);
+  // A node that is gone, such as one just deleted, connects nothing.
+  const after = canvas.spec.nodes.some((node) => node.id === wanted) ? wanted : undefined;
   const parent = after === undefined ? undefined : canvas.positions[after];
   const lowest = Math.max(PADDING - NODE_HEIGHT - GAP_Y, ...Object.values(canvas.positions).map((point) => point.y));
   const near = parent
@@ -412,15 +414,21 @@ export function blame(spec: FlowSpec, message: string, apps: ReadonlySet<string>
       return pick(of("app.invoke"), (node) => !node.appId);
     case "El método de un paso no es válido.":
       return pick(of("app.invoke"), (node) => !node.method || node.method.length > MAX_ID);
+    // A reference is checked the same way in an argument and in a branch case, so either can draw these.
     case "Un argumento apunta a un nodo que no existe.":
     case "Un argumento apunta a un nodo que no es predecesor.":
     case "Un argumento tiene un puntero JSON no válido.":
+      return of("app.invoke", "branch")
+        .filter((node) => {
+          const readable = ancestors(spec, node.id);
+          return node.kind === "app.invoke"
+            ? node.arguments.some((item) => !("constant" in item) && badReference(item, readable))
+            : node.cases.some((item) => badReference(item.read, readable));
+        })
+        .map((node) => node.id);
     case "Un argumento constante no es JSON.":
     case "Un argumento del flujo no es válido.":
-      return pick(of("app.invoke"), (node) => {
-        const readable = ancestors(spec, node.id);
-        return node.arguments.some((item) => !("constant" in item) && badReference(item, readable));
-      });
+      return pick(of("app.invoke"), all);
     case "Una bifurcación no es válida.":
       return pick(of("branch"), (node) => {
         const targets = successors(spec, node.id);

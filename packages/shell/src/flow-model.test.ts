@@ -138,6 +138,13 @@ test("the canvas builds a FlowSpec the kernel accepts for each node kind, in its
   assert.equal("default" in node(compared, "bifurcacion"), false, "a branch with no default has no default key");
 });
 
+test("a step added after a node that is gone is added unconnected", () => {
+  const { canvas, id } = addNode(fresh(), "delay", "borrado");
+  assert.equal(id, "espera");
+  assert.deepEqual(canvas.spec.edges, []);
+  assert.ok(canvas.positions.espera);
+});
+
 test("removing an edge or a node drops the branch cases and the default that used it", () => {
   const flow = ticket09();
   const cut = disconnect(flow, "bifurcacion", "app-2");
@@ -223,6 +230,14 @@ test("the kernel's refusal appears next to the node it is about, and a flow-leve
     [
       replaceNode(setTrigger(flow, "trigger.schedule"), { id: "inicio", kind: "trigger.schedule", cron: "cada día" }),
       ["inicio"],
+    ],
+    [
+      replaceNode(flow, {
+        id: "bifurcacion",
+        kind: "branch",
+        cases: [{ read: { source: "node", node: "leer", pointer: "items/2" }, compare: "exists", to: "espera" }],
+      }),
+      ["bifurcacion"],
     ],
   ];
   for (const [canvas, expected] of cases) {
