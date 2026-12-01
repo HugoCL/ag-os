@@ -219,11 +219,31 @@ try {
   }
 
   // 4. Health during capability call flood
+  // The flood runs inside one long invoke: a call that App code makes after its invoke returns never leaves the guest.
   const callProc = await bench.kernel.startApp(bench.org, hostile.app.id);
-  await bench.kernel.invoke(bench.org, callProc.id, "startCallFlood", [1500]);
+  const callsAudited = () =>
+    bench.store
+      .listAudit(bench.org)
+      .filter((event) => event.kind === "capability.call" && event.subjectId === callProc.id).length;
+  const callsBefore = callsAudited();
+  let floodEnded = false;
+  const flooding = bench.kernel
+    .invoke(bench.org, callProc.id, "callFlood", [1_000_000])
+    .catch(() => {})
+    .finally(() => {
+      floodEnded = true;
+    });
   await sleep(20);
   const healthCallFlood = await probeHealth(healthUrl, 40, 15);
+  const floodStillRunning = !floodEnded;
+  const floodedCalls = callsAudited() - callsBefore;
   await bench.kernel.stopProcess(bench.org, callProc.id);
+  await flooding;
+  console.log(
+    `call flood reached the kernel: ${floodedCalls} capability.call audit events, still running ${floodStillRunning}`,
+  );
+  assert.ok(floodStillRunning, "the call flood ended before the health probes did");
+  assert.ok(floodedCalls > 50, `the call flood reached the kernel ${floodedCalls} times`);
 
   const labels: Record<string, string> = {
     dispatch: "kernel dispatch (kv get, in process)",

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -38,13 +39,15 @@ const driver: RuntimeDriver = {
   runtime: "container",
   async spawn(spec, calls) {
     const { promise, resolve } = Promise.withResolvers<"stopped">();
+    // Like the guest shim, the fake guest calls under the invocation that it is running.
+    const current = new AsyncLocalStorage<string>();
     let checklist: Record<string, (...args: JsonValue[]) => Promise<JsonValue>> | undefined;
     if (spec.bundle.entry === "checklist-app.js") {
       const bytes = spec.bundle.files.get(spec.bundle.entry);
       assert.ok(bytes);
       const { default: App } = await import(`data:text/javascript;base64,${Buffer.from(bytes).toString("base64")}`);
       const call = async (method: string, args: JsonValue[]) => {
-        const result = await calls.call("ITEMS", method, args);
+        const result = await calls.call(current.getStore() as string, "ITEMS", method, args);
         if (result.status !== "done") throw new Error("Unexpected guest refusal");
         return result.value;
       };
@@ -54,17 +57,18 @@ const driver: RuntimeDriver = {
     }
     return {
       exited: promise,
-      async invoke(method, args) {
-        if (method === "bindings") return spec.bindings.length;
-        if (checklist) {
-          const invoke = checklist[method];
-          assert.ok(invoke);
-          return invoke.apply(checklist, args);
-        }
-        const result = await calls.call("NOTES", method, args);
-        if (result.status === "error") throw new Error(result.message);
-        return result.status === "pending" ? { pending: result.actionId } : result.value;
-      },
+      invoke: (invocation, method, args) =>
+        current.run(invocation, async () => {
+          if (method === "bindings") return spec.bindings.length;
+          if (checklist) {
+            const invoke = checklist[method];
+            assert.ok(invoke);
+            return invoke.apply(checklist, args);
+          }
+          const result = await calls.call(invocation, "NOTES", method, args);
+          if (result.status === "error") throw new Error(result.message);
+          return result.status === "pending" ? { pending: result.actionId } : result.value;
+        }),
       stop: async () => resolve("stopped"),
     };
   },

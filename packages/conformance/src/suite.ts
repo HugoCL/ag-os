@@ -239,11 +239,20 @@ export async function runSuite(
     const audited = store
       .listAudit(org)
       .filter((event) => event.kind === "capability.call" && event.subjectId === a.id)
-      .map((event) => JSON.stringify(event.detail));
+      .map(
+        (event) =>
+          event.detail as {
+            binding?: string;
+            method?: string;
+            status?: string;
+            actor?: { kind?: string; level?: string };
+          },
+      );
+    const putCall = audited.find((detail) => detail.binding === "NOTES" && detail.method === "put");
     check(
       "cap audit-records-the-call",
-      audited.includes('{"binding":"NOTES","method":"put","status":"done"}'),
-      `${audited.length} calls audited`,
+      putCall?.status === "done" && putCall.actor?.kind === "person" && putCall.actor.level === "owner",
+      `${audited.length} calls audited, put actor ${JSON.stringify(putCall?.actor)}`,
     );
     const fromBeta = await invoke(b.id, "getNote", ["k"]);
     guarded(

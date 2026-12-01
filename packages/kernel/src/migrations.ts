@@ -542,6 +542,18 @@ export const migrations = [
     ALTER TABLE chat ADD COLUMN agent_profile TEXT
       CHECK (agent_profile IS NULL OR (json_valid(agent_profile) AND length(agent_profile) <= 16384));
   `,
+  `
+    -- The actor of the invocation that proposed the action, so an approved write keeps it.
+    ALTER TABLE action ADD COLUMN actor TEXT CHECK (actor IS NULL OR json_valid(actor));
+    -- Every invocation so far came from the owner of the workspace. The local owner has no user row.
+    UPDATE action SET actor = (
+      SELECT json_object('kind', 'person', 'userId', COALESCE(w.owner_id, 'local-owner'), 'level', 'owner')
+      FROM capability_grant g
+      JOIN app ON app.org_id = g.org_id AND app.id = g.app_id
+      JOIN workspace w ON w.org_id = app.org_id AND w.id = app.workspace_id
+      WHERE g.org_id = action.org_id AND g.id = action.grant_id
+    );
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

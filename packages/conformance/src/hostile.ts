@@ -151,17 +151,6 @@ export default class HostileApp {
     return { ok, rateLimited, otherErrors };
   }
 
-  startCallFlood(durationMs) {
-    const end = Date.now() + durationMs;
-    const pump = async () => {
-      while (Date.now() < end) {
-        await Promise.allSettled(Array.from({ length: 8 }, () => this.env.NOTES.get("k")));
-      }
-    };
-    void pump();
-    return true;
-  }
-
   hang() {
     return new Promise((resolve) => setTimeout(resolve, 60_000));
   }

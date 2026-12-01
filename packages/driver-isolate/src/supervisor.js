@@ -14,17 +14,25 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+// An id the kernel never minted. A frame needs 1 to 64 characters, so the supervisor replaces anything else with this.
+// The kernel then judges the call of that process, and a bad id cannot make the host drop the frame of the workspace.
+const UNKNOWN_INVOCATION = "unknown";
+
 export class Capability extends WorkerEntrypoint {
-  async call(method, args) {
+  async call(invocation, method, args) {
     // Identity comes only from this.ctx.props bound by the supervisor, never from arguments the app controls.
+    // The invocation id comes from the app, and the kernel checks that it is in flight for this process.
     const { processId, binding } = this.ctx.props;
+    if (typeof invocation !== "string" || invocation.length === 0 || invocation.length > 64) {
+      invocation = UNKNOWN_INVOCATION;
+    }
     const response = await this.env.KERNEL.fetch("http://kernel/call", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-agos-token": this.env.KERNEL_TOKEN,
       },
-      body: JSON.stringify({ processId, binding, method, args }),
+      body: JSON.stringify({ processId, invocation, binding, method, args }),
     });
     const body = await response.json();
     if (!response.ok) {
@@ -39,18 +47,27 @@ export class Capability extends WorkerEntrypoint {
 function entryModule(entry, bindings) {
   return `
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { AsyncLocalStorage } from "node:async_hooks";
 import App from ${JSON.stringify(`./${entry}`)};
 
 const MAX_MESSAGE = ${MAX_MESSAGE};
 const names = ${JSON.stringify(bindings)};
-let current;
+// Each invocation runs inside a store of its own: the env of its request, its invocation id, and an active flag.
+// Nothing here is module state, so two invocations at once call through their own env and name their own id.
+const invocations = new AsyncLocalStorage();
 let app;
 
 function capability(name) {
   return new Proxy(Object.create(null), {
     get(_target, method) {
       if (typeof method !== "string" || method === "then") return undefined;
-      return (...args) => current[name].call(method, args);
+      return async (...args) => {
+        const store = invocations.getStore();
+        if (!store || !store.active) {
+          throw Object.assign(new Error("La llamada no pertenece a una invocación en curso."), { code: "no_invocation" });
+        }
+        return store.env[name].call(store.invocation, method, args);
+      };
     },
   });
 }
@@ -61,8 +78,7 @@ function callable(target, method) {
   return typeof value === "function" ? value : undefined;
 }
 
-function ensureApp(env) {
-  current = env;
+function ensureApp() {
   if (!app) {
     const frozenEnv = Object.freeze(Object.fromEntries(names.map((name) => [name, capability(name)])));
     app = new App(frozenEnv);
@@ -73,7 +89,7 @@ function ensureApp(env) {
 export default class extends WorkerEntrypoint {
   async __loaded() {
     try {
-      ensureApp(this.env);
+      ensureApp();
       return { status: "done", value: true };
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "start_failed";
@@ -82,17 +98,22 @@ export default class extends WorkerEntrypoint {
     }
   }
 
-  async invoke(method, args) {
+  async invoke(invocation, method, args) {
+    const store = { env: this.env, invocation, active: true };
     try {
-      const target = ensureApp(this.env);
-      const run = callable(target, method);
-      if (!run) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
-      const value = (await run.apply(target, args)) ?? null;
-      return { status: "done", value };
+      return await invocations.run(store, async () => {
+        const target = ensureApp();
+        const run = callable(target, method);
+        if (!run) throw Object.assign(new Error("Método desconocido."), { code: "unknown_method" });
+        const value = (await run.apply(target, args)) ?? null;
+        return { status: "done", value };
+      });
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "app_error";
       const message = error instanceof Error ? error.message.slice(0, MAX_MESSAGE) : "La app falló.";
       return { status: "error", code, message };
+    } finally {
+      store.active = false;
     }
   }
 }
@@ -136,8 +157,8 @@ export default {
       entrypoint = worker.getEntrypoint();
       if (action === "load") return Response.json(await entrypoint.__loaded());
       if (action === "invoke") {
-        const { method, args } = await request.json();
-        return Response.json(await entrypoint.invoke(method, args));
+        const { invocation, method, args } = await request.json();
+        return Response.json(await entrypoint.invoke(invocation, method, args));
       }
       return Response.json({ status: "error", code: "bad_request", message: "Acción desconocida." }, { status: 400 });
     } catch (error) {

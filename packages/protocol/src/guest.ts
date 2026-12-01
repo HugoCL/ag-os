@@ -12,13 +12,17 @@ export type CallResult =
 export type Frame =
   | { type: "hello"; entry: string; bindings: string[] }
   | { type: "ready" }
-  | { type: "invoke"; id: number; method: string; args: JsonValue[] }
-  | { type: "call"; id: number; binding: string; method: string; args: JsonValue[] }
+  | { type: "invoke"; id: number; invocation: string; method: string; args: JsonValue[] }
+  | { type: "call"; id: number; invocation: string; binding: string; method: string; args: JsonValue[] }
   | { type: "result"; id: number; result: CallResult };
 
 export class ProtocolViolation extends Error {}
 
 const isId = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
+export const MAX_INVOCATION_CHARS = 64;
+/** The id that the kernel minted for one invocation. Frame `id` fields only match a `result` to its frame. */
+export const isInvocation = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= MAX_INVOCATION_CHARS;
 const isName = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256;
 const MAX_ENTRY_BYTES = 1024;
 const isEntry = (value: unknown) =>
@@ -68,15 +72,17 @@ export function frameFrom(value: unknown): Frame {
         return hasExactly(frame, ["type"]);
       case "invoke":
         return (
-          hasExactly(frame, ["type", "id", "method", "args"]) &&
+          hasExactly(frame, ["type", "id", "invocation", "method", "args"]) &&
           isId(frame.id) &&
+          isInvocation(frame.invocation) &&
           isName(frame.method) &&
           isArgs(frame.args)
         );
       case "call":
         return (
-          hasExactly(frame, ["type", "id", "binding", "method", "args"]) &&
+          hasExactly(frame, ["type", "id", "invocation", "binding", "method", "args"]) &&
           isId(frame.id) &&
+          isInvocation(frame.invocation) &&
           isName(frame.binding) &&
           isName(frame.method) &&
           isArgs(frame.args)

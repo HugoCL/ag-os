@@ -4,10 +4,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { CallResult, JsonValue, OrgId, ProcessId } from "../../protocol/src/index.ts";
+import type { CallResult, JsonValue, OrgId, ProcessId, UserId } from "../../protocol/src/index.ts";
 import { sha256 } from "../../protocol/src/index.ts";
+import { migrate } from "./migrations.ts";
 import { KV_LIST_PAGE_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES } from "./resources.ts";
-import { Store, type StoreOptions } from "./store.ts";
+import { type InvocationActor, LOCAL_OWNER, Store, type StoreOptions } from "./store.ts";
 
 function fixture(t: { after(fn: () => void): void }, options?: StoreOptions) {
   const dir = mkdtempSync(join(homedir(), ".agos-test-"));
@@ -102,8 +103,14 @@ test("dispatch refuses every call it cannot trace to a live grant on a running p
   assert.deepEqual(await call("get", ["a"], "NOTES", other.id), error("process_stopped"));
   const calls = store.listAudit(org).filter((event) => event.kind === "capability.call");
   assert.equal(calls.length, 14);
-  assert.deepEqual(calls[0]?.detail, { binding: "NOTES", method: "put", status: "done" });
-  assert.deepEqual(calls.at(-1)?.detail, { binding: "NOTES", method: "get", status: "error", code: "process_stopped" });
+  assert.deepEqual(calls[0]?.detail, { binding: "NOTES", method: "put", status: "done", actor: LOCAL_OWNER });
+  assert.deepEqual(calls.at(-1)?.detail, {
+    binding: "NOTES",
+    method: "get",
+    status: "error",
+    code: "process_stopped",
+    actor: LOCAL_OWNER,
+  });
 });
 
 test("a manual grant holds valid writes but not reads", async (t) => {
@@ -273,4 +280,155 @@ test("an audit event without detail keeps the hash it had before the detail colu
   assert.ok(event && !("detail" in event));
   const { orgId, sequence, at, kind, subjectId, previousHash } = event;
   assert.equal(event.hash, sha256(JSON.stringify({ orgId, sequence, at, kind, subjectId, previousHash })));
+});
+
+const person = (userId: string, level: "owner" | "user" | "reader" = "owner"): InvocationActor => ({
+  kind: "person",
+  userId: userId as UserId,
+  level,
+});
+
+test("every capability audit event names the actor of its invocation", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "NOTES", ["get", "put"]);
+  const { process } = store.startProcess(org, notes.id);
+  const ana = person("user-ana");
+  const luz = person("user-luz", "user");
+  await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], ana);
+  await store.dispatch(org, process.id, "NOTES", "get", ["a"], luz);
+  await store.dispatch(org, process.id, "NOTES", "get", ["a"], { kind: "lifecycle" });
+  await store.dispatch(org, process.id, "NOTES", "get", ["a"], {
+    kind: "flow",
+    flowId: "flow-1",
+    version: 3,
+    runId: "run-9",
+    stepId: "step-2",
+  });
+  store.recordCapabilityRefusal(org, process.id, "NOTES", "get", "rate_limited", ana);
+  const calls = store.listAudit(org).filter((event) => event.kind === "capability.call");
+  assert.deepEqual(
+    calls.map((event) => [event.actorId, (event.detail as { actor: unknown }).actor]),
+    [
+      ["user-ana", ana],
+      ["user-luz", luz],
+      ["kernel", { kind: "lifecycle" }],
+      ["flow:flow-1", { kind: "flow", flowId: "flow-1", version: 3, runId: "run-9", stepId: "step-2" }],
+      ["user-ana", ana],
+    ],
+  );
+  assert.equal(store.verifyAudit(org).verified, store.listAudit(org).length, "the hash chain still verifies");
+});
+
+test("a call with no actor argument is attributed to the local owner", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "NOTES", ["get"]);
+  const { process } = store.startProcess(org, notes.id);
+  await store.dispatch(org, process.id, "NOTES", "get", ["a"]);
+  const [call] = store.listAudit(org).filter((event) => event.kind === "capability.call");
+  assert.equal(call?.actorId, "local-owner");
+  assert.ok(call);
+  assert.deepEqual((call.detail as { actor: unknown }).actor, LOCAL_OWNER);
+  assert.deepEqual(LOCAL_OWNER, { kind: "person", userId: "local-owner", level: "owner" });
+});
+
+test("an approved write keeps the actor that proposed it, not the person who approved it", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "NOTES", ["put"], "manual");
+  const { process } = store.startProcess(org, notes.id);
+  const ana = person("user-ana");
+  const luz = person("user-luz", "user");
+  const first = await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], ana);
+  const second = await store.dispatch(org, process.id, "NOTES", "put", ["b", 2], luz);
+  assert.equal(first.status, "pending");
+  assert.equal(second.status, "pending");
+  if (first.status !== "pending" || second.status !== "pending") return;
+  assert.equal((await store.decideAction(org, second.actionId, "approve")).state, "applied");
+  assert.equal((await store.decideAction(org, first.actionId, "approve")).state, "applied");
+  const applied = store
+    .listAudit(org)
+    .filter((event) => event.kind === "capability.call" && (event.detail as { status: string }).status === "done");
+  assert.deepEqual(
+    applied.map((event) => [(event.detail as { actionId: string }).actionId, event.actorId]),
+    [
+      [second.actionId, "user-luz"],
+      [first.actionId, "user-ana"],
+    ],
+  );
+  assert.ok(applied[1]);
+  assert.deepEqual((applied[1].detail as { actor: unknown }).actor, ana);
+  const proposals = store.listAudit(org).filter((event) => event.kind === "capability.call");
+  assert.equal(proposals.filter((event) => (event.detail as { status: string }).status === "pending").length, 2);
+  assert.deepEqual(
+    proposals.filter((event) => (event.detail as { status: string }).status === "pending").map((e) => e.actorId),
+    ["user-ana", "user-luz"],
+    "the proposal call names its actor too",
+  );
+});
+
+test("recovery applies an approved write with the actor of its proposal", async (t) => {
+  const { store, org, workspace, app, path } = fixture(t);
+  const notes = app();
+  const resource = store.createResource(org, workspace.id, "kv");
+  store.createGrant(org, notes.id, resource.id, "NOTES", ["put"], "manual");
+  const { process } = store.startProcess(org, notes.id);
+  const ana = person("user-ana");
+  const pending = await store.dispatch(org, process.id, "NOTES", "put", ["a", 1], ana);
+  assert.equal(pending.status, "pending");
+  if (pending.status !== "pending") return;
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.prepare("UPDATE action SET state = 'approved' WHERE id = ?").run(pending.actionId);
+  await store.recoverActions();
+  const applied = store
+    .listAudit(org)
+    .filter((event) => event.kind === "capability.call" && (event.detail as { status: string }).status === "done");
+  assert.deepEqual(
+    applied.map((event) => event.actorId),
+    ["user-ana"],
+  );
+});
+
+const BEFORE_ACTION_ACTOR = 19;
+
+test("upgrading gives each stored action the owner of its workspace as its actor", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  migrate(db, BEFORE_ACTION_ACTOR);
+  db.exec(`
+    INSERT INTO org (org_id) VALUES ('org');
+    INSERT INTO user (org_id, id, issuer, subject, email, role) VALUES ('org', 'owner', 'iss', 'sub', 'o@example.test', 'member');
+    INSERT INTO workspace (org_id, id, name, owner_id) VALUES ('org', 'ws', 'Taller', 'owner'), ('org', 'local', 'Local', NULL);
+    INSERT INTO bundle (org_id, id, manifest, local_owner) VALUES ('org', 'bundle', '{}', 0);
+    INSERT INTO app (org_id, id, name, workspace_id, bundle_id, runtime) VALUES
+      ('org', 'app', 'App', 'ws', 'bundle', 'container'), ('org', 'app-local', 'Local', 'local', 'bundle', 'container');
+    INSERT INTO resource (org_id, id, workspace_id, type) VALUES ('org', 'res', 'ws', 'kv'), ('org', 'res-local', 'local', 'kv');
+    INSERT INTO capability_grant (org_id, id, app_id, resource_id, binding, methods, revoked_at, approval) VALUES
+      ('org', 'grant', 'app', 'res', 'NOTES', '["put"]', NULL, 'manual'),
+      ('org', 'grant-local', 'app-local', 'res-local', 'NOTES', '["put"]', NULL, 'manual');
+    INSERT INTO process (org_id, id, app_id, state) VALUES ('org', 'proc', 'app', 'stopped'), ('org', 'proc-local', 'app-local', 'stopped');
+    INSERT INTO action (org_id, id, grant_id, process_id, method, args, state) VALUES
+      ('org', 'a1', 'grant', 'proc', 'put', '["k",1]', 'proposed'),
+      ('org', 'a2', 'grant-local', 'proc-local', 'put', '["k",2]', 'proposed');
+  `);
+  assert.ok(
+    !db
+      .prepare("PRAGMA table_info(action)")
+      .all()
+      .some((column) => column.name === "actor"),
+  );
+  migrate(db);
+  const actors = db.prepare("SELECT id, actor FROM action ORDER BY id").all();
+  assert.deepEqual(
+    actors.map(({ id, actor }) => [id, JSON.parse(actor as string)]),
+    [
+      ["a1", { kind: "person", userId: "owner", level: "owner" }],
+      ["a2", LOCAL_OWNER],
+    ],
+  );
 });

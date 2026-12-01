@@ -236,6 +236,8 @@ export class WorkspaceChannel {
   #processes = new Map<ProcessId, GuestCalls>();
   #loads = new Map<number, PendingRequest>();
   #invokes = new Map<number, PendingRequest>();
+  /** Invokes that a stop settled, whose late `invoke_result` the relay may still send. The channel ignores those. */
+  #abandoned = new Set<number>();
   #pings = new Map<number, (ok: boolean) => void>();
   #nextId = 0;
   #alive = true;
@@ -312,6 +314,7 @@ export class WorkspaceChannel {
         }
         this.#loads.clear();
         this.#invokes.clear();
+        this.#abandoned.clear();
         for (const resolvePing of this.#pings.values()) resolvePing(false);
         this.#pings.clear();
         resolve(reason);
@@ -323,14 +326,31 @@ export class WorkspaceChannel {
     return this.#alive;
   }
 
+  /** How many settled invokes the channel still waits to hear of from the relay. A test reads it. */
+  get abandonedCount(): number {
+    return this.#abandoned.size;
+  }
+
   /** Registers a process's bound GuestCalls on this workspace channel. */
   registerProcess(processId: ProcessId, kernel: GuestCalls) {
     this.#processes.set(processId, kernel);
   }
 
-  /** Removes a process from this workspace channel so any future call naming it is refused. */
+  /**
+   * Removes a process from this workspace channel so any future call naming it is refused, and settles its pending
+   * invokes: each is rejected, its timer is cleared, and `ended` runs. Left pending, the timer of an invoke would fire
+   * after the stop and restart the workspace under the sibling processes.
+   */
   unregisterProcess(processId: ProcessId) {
     this.#processes.delete(processId);
+    for (const [id, pending] of [...this.#invokes]) {
+      if (pending.processId !== processId) continue;
+      this.#invokes.delete(id);
+      this.#abandoned.add(id);
+      pending.reject(NOT_RUNNING());
+    }
+    // The relay keeps the invocation ids that it answered for the process. It can drop them now.
+    if (this.#alive) this.#writeRaw({ type: "forget", processId });
   }
 
   /** Process IDs that currently have (or had at close) an in-flight load or invoke on this channel. */
@@ -389,6 +409,12 @@ export class WorkspaceChannel {
       pending?.resolve(frame.result);
       return;
     }
+    if (frame.type === "invoke_result" && this.#abandoned.delete(frame.id)) return;
+    // The relay cancelled the request of a process that stopped. The id may be gone already, as for an invoke that timed out.
+    if (frame.type === "invoke_cancelled" && !this.#invokes.has(frame.id)) {
+      this.#abandoned.delete(frame.id);
+      return;
+    }
     if (frame.type === "invoke_result" && this.#invokes.has(frame.id)) {
       const pending = this.#invokes.get(frame.id);
       this.#invokes.delete(frame.id);
@@ -396,13 +422,27 @@ export class WorkspaceChannel {
       return;
     }
     if (frame.type === "call") {
-      void this.#answerCall(frame.id, frame.processId as ProcessId, frame.binding, frame.method, frame.args);
+      void this.#answerCall(
+        frame.id,
+        frame.processId as ProcessId,
+        frame.invocation,
+        frame.binding,
+        frame.method,
+        frame.args,
+      );
       return;
     }
     void this.kill("protocol_violation");
   }
 
-  async #answerCall(id: number, processId: ProcessId, binding: string, method: string, args: JsonValue[]) {
+  async #answerCall(
+    id: number,
+    processId: ProcessId,
+    invocation: string,
+    binding: string,
+    method: string,
+    args: JsonValue[],
+  ) {
     if (!this.#alive) return;
     // Accept calls ONLY for a process started on this channel. Calls naming another workspace or a container process
     // are not in this.#processes and are refused immediately.
@@ -412,7 +452,7 @@ export class WorkspaceChannel {
       result = { status: "error", code: "unknown_process", message: "Proceso no disponible." };
     } else {
       try {
-        result = await kernel.call(binding, method, args);
+        result = await kernel.call(invocation, binding, method, args);
       } catch {
         result = { status: "error", code: "internal", message: "Error interno del kernel." };
       }
@@ -469,27 +509,39 @@ export class WorkspaceChannel {
     });
   }
 
-  invoke(processId: ProcessId, method: string, args: JsonValue[], invokeMs: number): Promise<CallResult> {
+  invoke(
+    processId: ProcessId,
+    invocation: string,
+    method: string,
+    args: JsonValue[],
+    invokeMs: number,
+    ended: () => void,
+  ): Promise<CallResult> {
     if (!this.#alive) return Promise.reject(NOT_RUNNING());
     return new Promise((resolve, reject) => {
       const id = this.#nextId++;
+      // `#receive` handles every frame of a chunk before a continuation runs, so `ended` runs in the tick of the
+      // `invoke_result` frame and the kernel closes admission before it sees a `call` frame that follows.
       const timer = setTimeout(() => {
         this.#invokes.delete(id);
+        ended();
         reject(new GuestError("timeout", "La app no respondió a tiempo."));
       }, invokeMs);
       this.#invokes.set(id, {
         processId,
         resolve: (result) => {
           clearTimeout(timer);
+          ended();
           resolve(result);
         },
         reject: (error) => {
           clearTimeout(timer);
+          ended();
           reject(error);
         },
       });
       try {
-        this.#writeRaw({ type: "invoke", id, processId, method, args }, true);
+        this.#writeRaw({ type: "invoke", id, processId, invocation, method, args }, true);
       } catch {
         this.#invokes.delete(id);
         clearTimeout(timer);
@@ -640,6 +692,8 @@ class WorkspaceBox {
 
   async ensureLoaded(entry: LiveProcessEntry): Promise<WorkspaceChannel> {
     const channel = await this.ensureChannel(entry.spec.limits);
+    // The process may have stopped while the channel started. Registering it now would revive a retired process.
+    if (!entry.alive) throw NOT_RUNNING();
     if (entry.loadedOn === channel) return channel;
     channel.registerProcess(entry.spec.processId, entry.kernel);
     const result = await channel.load(entry.spec.processId, entry.serialized);
@@ -685,7 +739,7 @@ class WorkspaceBox {
     const box = this;
     return {
       exited,
-      async invoke(method: string, args: JsonValue[]): Promise<JsonValue> {
+      async invoke(invocation: string, method: string, args: JsonValue[], ended: () => void): Promise<JsonValue> {
         if (!entry.alive) throw NOT_RUNNING();
         let channel: WorkspaceChannel;
         try {
@@ -694,11 +748,15 @@ class WorkspaceBox {
           if (!entry.alive) throw NOT_RUNNING();
           throw error;
         }
+        // A stop during the load must not send the invoke: nothing would settle it.
+        if (!entry.alive) throw NOT_RUNNING();
         let result: CallResult;
         try {
-          result = await channel.invoke(spec.processId, method, args, spec.limits.invokeMs);
+          result = await channel.invoke(spec.processId, invocation, method, args, spec.limits.invokeMs, ended);
         } catch (error) {
-          if (error instanceof GuestError && error.code === "timeout") {
+          // A process that stopped meanwhile has no invoke left to time out: its stop settled them and a restart now
+          // would only interrupt the siblings.
+          if (error instanceof GuestError && error.code === "timeout" && entry.alive) {
             // workerd cannot cancel a single dynamic worker; restart the workspace container to end a busy loop.
             // Pass "stopped" so sibling processes with in-flight calls are not terminated by the restart.
             entry.terminate("timeout");
