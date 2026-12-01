@@ -351,7 +351,7 @@ render(<Demo />);`,
 - Open, its input and output hang from a hairline, in mono on \`muted\`. Closed by default, open on error.
 - Pass \`title\` to show a human name instead of the code name.
 - A call that waits for a person is not a \`Tool\`; render \`Confirmation\`.
-- In the Shell it shows only the part's name, state, \`input\`, \`output\` and \`errorText\`; an empty input is left out, and an open line with nothing yet says "Sin detalles todavía.". A call that fails after it is drawn opens then.`,
+- In the Shell it shows the part's name and state, never its \`input\`, \`output\` or \`errorText\` as they are. Only a tool on the Shell's allow-list shows detail: the fields its schema validates, once the call completed (\`proposeApp\`: title and items). A failed call says "La herramienta no pudo terminar." and opens; an open line with no detail says "Sin detalles todavía." or "Sin detalles que mostrar.". In the Shell, \`renderTool\` returning \`undefined\` keeps this line and \`null\` draws nothing.`,
     `render(<>
   <A.Tool part={{type:"tool-readSource",toolCallId:"a",state:"input-available",input:{source:"inventario",rows:20}}} />
   <A.Tool defaultOpen part={{type:"tool-readSource",toolCallId:"b",state:"output-available",input:{source:"inventario",rows:2},output:"2 filas leídas de “Inventario de bodega”."}} />
