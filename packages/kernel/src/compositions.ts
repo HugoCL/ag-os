@@ -21,10 +21,10 @@ const compositionTemplate = readFileSync(new URL(compositionEntry, import.meta.u
 export function compileComposition(spec: CompositionSpec) {
   const blocks = compositionBlocks(spec);
   const fields = {
-    add: blocks.flatMap((block) => (block.kind === "form" && !block.fields ? [block.collection] : [])),
+    add: blocks.flatMap((block) => (block.kind === "form" && "label" in block ? [block.collection] : [])),
     rows: Object.fromEntries(
       blocks.flatMap((block) =>
-        block.kind === "form" && block.fields
+        block.kind === "form" && "fields" in block
           ? [[block.collection, block.fields.map((field) => (field.kind === "select" ? field.options : null))]]
           : [],
       ),

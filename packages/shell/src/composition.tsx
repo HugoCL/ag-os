@@ -69,7 +69,7 @@ function Entry({
   act?: Action | undefined;
   pending: boolean;
 }) {
-  const fields = block.fields ?? [{ kind: "text" as const, label: block.label ?? "" }];
+  const fields = "fields" in block ? block.fields : [{ kind: "text" as const, label: block.label }];
   const [values, setValues] = useState<string[]>([]);
   const ready = fields.every((_, index) => values[index]?.trim());
   if (!act) return <Card title={block.title} description={fields.map(({ label }) => label).join(" · ")} />;
@@ -83,7 +83,7 @@ function Entry({
             ready &&
             (await act("add", {
               collection: block.collection,
-              ...(block.fields ? { values } : { text: values[0] }),
+              ...("fields" in block ? { values } : { text: values[0] }),
             }))
           )
             setValues([]);
@@ -202,7 +202,7 @@ export function Composition({
     const collection = block.collection;
     const seed = blocks.find((item) => item.kind === "checklist" && item.collection === collection);
     const form = blocks.find((item) => item.kind === "form" && item.collection === collection);
-    const columns = form?.kind === "form" ? form.fields : undefined;
+    const columns = form?.kind === "form" && "fields" in form ? form.fields : undefined;
     const rows =
       state?.[collection] ?? (seed?.kind === "checklist" ? seed.items.map((text) => ({ text, done: false })) : []);
     if (block.kind === "checklist")

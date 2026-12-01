@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { z } from "zod";
 import * as specs from "./app-spec.ts";
 
 const { appSpecSchema } = specs;
@@ -72,6 +73,34 @@ test("multi-field forms bound labels, options and collection row shape", () => {
     parse(form, { kind: "checklist", title: "Tareas", binding: "state", collection: "incidents", items: [] }).success,
     false,
   );
+});
+
+test("the model schema requires exactly one form shape", () => {
+  const schema = z.toJSONSchema(specs.compositionSpecSchema, { target: "draft-7" });
+  const variants: unknown[] = [];
+  function visit(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    const node = value as {
+      properties?: { kind?: { const?: string } };
+      required?: string[];
+      additionalProperties?: boolean;
+    };
+    if (node.properties?.kind?.const === "form") {
+      assert.equal(node.additionalProperties, false);
+      const keys = Object.keys(node.properties);
+      const required = node.required ?? [];
+      variants.push({
+        allows: keys.filter((key) => key === "label" || key === "fields"),
+        requires: required.filter((key) => key === "label" || key === "fields"),
+      });
+    }
+    for (const child of Object.values(value)) visit(child);
+  }
+  visit(schema);
+  assert.deepEqual(variants, [
+    { allows: ["label"], requires: ["label"] },
+    { allows: ["fields"], requires: ["fields"] },
+  ]);
 });
 
 test("sales snapshots accept bounded numbers, not numeric strings or duplicate rows", () => {

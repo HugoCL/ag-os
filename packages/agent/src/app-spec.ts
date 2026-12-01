@@ -37,7 +37,15 @@ const formFields = z
   .max(6)
   .refine((fields) => new Set(fields.map((field) => field.label)).size === fields.length);
 
-const appBlockSchema = z.discriminatedUnion("kind", [
+const form = z.strictObject({
+  kind: z.literal("form"),
+  title: text(80),
+  binding: state,
+  collection,
+  action: text(32).optional(),
+});
+
+const appBlockSchema = z.union([
   z.strictObject({ kind: z.literal("text"), title: text(80), text: text(480) }),
   z.strictObject({ kind: z.literal("badge"), text: text(48) }),
   z.strictObject({
@@ -73,17 +81,7 @@ const appBlockSchema = z.discriminatedUnion("kind", [
     collection,
     items: z.array(text(120)).max(20),
   }),
-  z
-    .strictObject({
-      kind: z.literal("form"),
-      title: text(80),
-      binding: state,
-      collection,
-      label: text(60).optional(),
-      fields: formFields.optional(),
-      action: text(32).optional(),
-    })
-    .refine((form) => !!form.label !== !!form.fields),
+  z.union([form.extend({ label: text(60) }), form.extend({ fields: formFields })]),
   z.strictObject({ kind: z.literal("list"), title: text(80), binding: state, collection }),
 ]);
 
@@ -113,7 +111,7 @@ export const compositionSpecSchema = z
       new Set(lists).size === lists.length &&
       forms.every(
         (form) =>
-          !form.fields ||
+          !("fields" in form) ||
           (!lists.includes(form.collection) &&
             forms.filter((other) => other.collection === form.collection).length === 1),
       )

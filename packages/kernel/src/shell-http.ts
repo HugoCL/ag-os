@@ -634,7 +634,7 @@ export function createShell(
                   block.collection === collection,
               );
               if (typeof collection !== "string" || !enabled) return response.writeHead(400).end();
-              if (action === "add" && enabled.kind === "form" && enabled.fields) {
+              if (action === "add" && enabled.kind === "form" && "fields" in enabled) {
                 const values = parseFormValues(enabled.fields, body.values);
                 if (Object.keys(body).length !== 2 || !values) return response.writeHead(400).end();
                 await run(user, opened.id, action, [collection, values], { expireWhenIdle: true, access });
