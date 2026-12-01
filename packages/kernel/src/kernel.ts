@@ -591,6 +591,8 @@ export class Kernel {
     try {
       const value = await this.runApp(scope, appId, method, args, {
         actor,
+        // A process that only flows use goes idle like a Shell one, so finished flows free their slots.
+        expireWhenIdle: true,
         onInvocation: (id) => {
           invocationId = id;
           onInvocation?.(id);

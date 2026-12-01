@@ -1051,3 +1051,40 @@ test("enabling a 50-node chain records every link from one growth snapshot", asy
   assert.deepEqual(effectiveRequirements(db, org, last.id), [source]);
   assert.ok(reads < 100, `flow_link was read ${reads} times`);
 });
+
+test("an App that only a flow started goes idle and frees its workspace process slot", async (t) => {
+  const store = new Store(":memory:", { limits: { workspaceProcesses: 1 } });
+  const driver: RuntimeDriver = {
+    runtime: "container",
+    async spawn() {
+      const { promise, resolve } = Promise.withResolvers<ExitReason>();
+      return {
+        exited: promise,
+        stop: async () => resolve("stopped"),
+        invoke: async (_invocation, method) => {
+          if (method === "init") throw new GuestMethodNotFound();
+          return "ok";
+        },
+      };
+    },
+    async shutdown() {},
+  };
+  const kernel = new Kernel(store, { container: () => driver });
+  t.after(async () => {
+    await kernel.shutdown();
+    await store.close();
+  });
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const first = store.createApp(org, "Primera", workspace.id, bundle.id, "container");
+  const second = store.createApp(org, "Segunda", workspace.id, bundle.id, "container");
+  const actor = { kind: "flow", flowId: "flow-1", version: 1, runId: "run-1", stepId: "step-1" } as const;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal((await kernel.runForFlow(org, first.id, "view", [], actor)).status, "done");
+  // Control: while the flow's App holds the only slot, another App cannot start.
+  await assert.rejects(kernel.runApp(org, second.id, "view", []), /Límite de procesos del workspace/);
+  t.mock.timers.tick(60_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await kernel.runApp(org, second.id, "view", []), "ok", "the idle flow App released its slot");
+});
