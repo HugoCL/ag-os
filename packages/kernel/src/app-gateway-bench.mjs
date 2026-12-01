@@ -78,6 +78,7 @@ try {
     config,
     controlOrigin: "https://agos.localhost",
     run: ({ identity, publication }, method, args) => run(identity, publication.appId, method, args),
+    live: store.live,
   });
   await listen((request, response) => void gateway.handle(request, response), 7081);
   const agent = new Agent({ keepAlive: true, maxSockets: 1, ca });

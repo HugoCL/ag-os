@@ -13,6 +13,8 @@ export type AppRefusal = "invalid" | "not_owner";
 export type AppPolicy = { provider: string | null; version: number };
 export type AppProviderChoice = { id: string; label: string; key: string };
 export type LinkAttempt = { user: string; provider: string; version: number; binding: string };
+/** Why the App sessions or the Shell views of an App ended: a publish, an unpublish, or a change of its sign-in. */
+export type AppAccessEnd = "published" | "unpublished" | "session_ended";
 type VerifiedSubject = { iss: string; sub: string };
 
 type Audit = (
@@ -36,26 +38,42 @@ export class AppAccess {
   #db: DatabaseSync;
   #audit: Audit;
   #now: () => number;
-  #onPublish: ((org: OrgId, app: AppId) => void) | undefined;
+  #onEnd: ((org: OrgId, app: AppId, reason: AppAccessEnd) => void) | undefined;
+  /** The ends of the transaction in flight, told once it commits. */
+  #ends: [OrgId, AppId, AppAccessEnd][] = [];
   #providers = new Map<OrgId, ReadonlyMap<AppId, readonly AppProviderChoice[]>>();
 
-  /** `onPublish` runs for each App that a publish made served by an origin, after the publish committed. */
+  /**
+   * `onEnd` runs after a commit for each App that a publish made served by an origin, whose publication ended, or whose
+   * App sessions ended because its sign-in changed. The live views of that App end with it.
+   */
   constructor(
     db: DatabaseSync,
     audit: Audit,
     now: () => number = Date.now,
-    onPublish?: (org: OrgId, app: AppId) => void,
+    onEnd?: (org: OrgId, app: AppId, reason: AppAccessEnd) => void,
   ) {
     this.#db = db;
     this.#audit = audit;
     this.#now = now;
-    this.#onPublish = onPublish;
+    this.#onEnd = onEnd;
+  }
+
+  /** Runs a transaction and then tells `onEnd` of the ends that it committed. A rollback tells nothing. */
+  #commit<T>(write: () => T): T {
+    this.#ends = [];
+    try {
+      const result = transaction(this.#db, write);
+      for (const [org, app, reason] of this.#ends) this.#onEnd?.(org, app, reason);
+      return result;
+    } finally {
+      this.#ends = [];
+    }
   }
 
   /** Makes the active publications match the operator's routes. A changed or removed route ends its sessions. */
   publish(org: OrgId, routes: ReadonlyMap<string, AppId>): Publication[] {
-    const published = new Set<AppId>();
-    const result = transaction(this.#db, () => {
+    return this.#commit(() => {
       const active = this.#db
         .prepare("SELECT org_id, id, origin, app_id FROM app_publication WHERE org_id = ? AND active = 1")
         .all(org)
@@ -63,7 +81,7 @@ export class AppAccess {
       for (const publication of active) {
         if (routes.get(publication.origin) === publication.appId) continue;
         this.#db.prepare("UPDATE app_publication SET active = 0 WHERE org_id = ? AND id = ?").run(org, publication.id);
-        this.#end(org, publication.id);
+        this.#end(org, publication, "unpublished");
         this.#audit(org, "app.unpublish", publication.appId, { origin: publication.origin }, undefined);
       }
       for (const [origin, appId] of routes) {
@@ -78,7 +96,7 @@ export class AppAccess {
           .prepare("INSERT INTO app_publication (org_id, id, origin, app_id) VALUES (?, ?, ?, ?)")
           .run(org, randomUUID(), origin, appId);
         this.#audit(org, "app.publish", appId, { origin }, undefined);
-        published.add(appId);
+        this.#ends.push([org, appId, "published"]);
       }
       return this.#db
         .prepare(
@@ -87,8 +105,6 @@ export class AppAccess {
         .all(org)
         .map(publicationOf);
     });
-    for (const app of published) this.#onPublish?.(org, app);
-    return result;
   }
 
   route(origin: string): Publication | undefined {
@@ -113,7 +129,7 @@ export class AppAccess {
 
   configureProviders(org: OrgId, providers: ReadonlyMap<AppId, readonly AppProviderChoice[]>) {
     const configured = (app: AppId, key: string) => providers.get(app)?.some((provider) => provider.key === key);
-    transaction(this.#db, () => {
+    this.#commit(() => {
       const policies = this.#db
         .prepare("SELECT app_id, provider FROM app_access_policy WHERE org_id = ? AND provider IS NOT NULL")
         .all(org);
@@ -181,7 +197,7 @@ export class AppAccess {
   }
 
   changePolicy(identity: Identity, app: AppId, id: string | null) {
-    return transaction(this.#db, () => {
+    return this.#commit(() => {
       const publication = this.#owned(identity, app);
       if (!publication) return false;
       const provider = id === null ? null : this.#choices(publication).find((choice) => choice.id === id);
@@ -195,7 +211,7 @@ export class AppAccess {
   }
 
   unlink(identity: Identity, app: AppId, id: string) {
-    return transaction(this.#db, () => {
+    return this.#commit(() => {
       const publication = this.#owned(identity, app);
       const provider = publication && this.#choices(publication).find((choice) => choice.id === id);
       if (!publication || !provider) return false;
@@ -322,7 +338,7 @@ export class AppAccess {
     for (const { id } of this.#db
       .prepare("SELECT id FROM app_publication WHERE org_id = ? AND app_id = ? AND active = 1")
       .all(org, app)) {
-      this.#end(org, id as string);
+      this.#end(org, { id: id as string, appId: app }, "session_ended");
     }
   }
 
@@ -433,6 +449,17 @@ export class AppAccess {
     return publication ? this.#grant(publication, session.user_id as string) : "invalid";
   }
 
+  /** When an App session for this route ends, in milliseconds since the epoch, or nothing for one that is not there. */
+  sessionExpires(origin: string, value: string): number | undefined {
+    if (!API_TOKEN.test(value)) return undefined;
+    const row = this.#db
+      .prepare(`SELECT s.expires FROM app_session s
+      JOIN app_publication p ON p.org_id = s.org_id AND p.id = s.publication_id
+      WHERE s.hash = ? AND p.active = 1 AND p.origin = ?`)
+      .get(sha256(value), origin);
+    return row ? (row.expires as number) : undefined;
+  }
+
   endSession(origin: string, value: string) {
     const publication = this.route(origin);
     if (!publication || !API_TOKEN.test(value)) return;
@@ -481,9 +508,10 @@ export class AppAccess {
     });
   }
 
-  #end(org: OrgId, publicationId: string) {
-    this.#db.prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ?").run(org, publicationId);
-    this.#db.prepare("DELETE FROM app_handoff WHERE org_id = ? AND publication_id = ?").run(org, publicationId);
-    this.#db.prepare("DELETE FROM app_link_attempt WHERE org_id = ? AND publication_id = ?").run(org, publicationId);
+  #end(org: OrgId, { id, appId }: Pick<Publication, "id" | "appId">, reason: AppAccessEnd) {
+    this.#db.prepare("DELETE FROM app_session WHERE org_id = ? AND publication_id = ?").run(org, id);
+    this.#db.prepare("DELETE FROM app_handoff WHERE org_id = ? AND publication_id = ?").run(org, id);
+    this.#db.prepare("DELETE FROM app_link_attempt WHERE org_id = ? AND publication_id = ?").run(org, id);
+    this.#ends.push([org, appId, reason]);
   }
 }

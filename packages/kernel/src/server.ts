@@ -371,8 +371,9 @@ export async function startOrganization(
   );
   const appServer = createServer();
   async function close() {
-    if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));
+    // First the streams of the Shell and the App Gateway, which hold their connections open until they end.
     shell.close();
+    if (appServer.listening) await new Promise((resolve) => appServer.close(resolve));
     await closeControl();
   }
   try {
@@ -393,6 +394,7 @@ export async function startOrganization(
         controlOrigin,
         run: ({ identity, publication }, method, args, options) =>
           run(identity, publication.appId, method, args, options),
+        live: store.live,
       });
     const oidc = await createOidc(options.identity, store.identity, org, shell.signOut, gateway?.handoff);
     store.appAccess.trustIssuer(org, oidc.issuer);
@@ -439,7 +441,7 @@ export async function startOrganization(
         appServer.listen(port, LOCAL_HOST, () => resolve(appServer.address() as AddressInfo));
       });
     }
-    return { address: await listen(), appAddress, close };
+    return { address: await listen(), appAddress, close, store };
   } catch (error) {
     await close();
     throw error;

@@ -8,7 +8,7 @@ import type { ChangeSet } from "./change-sets.ts";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
 import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
-import type { LiveBinding, LiveEvent, LiveRender } from "./live-hub.ts";
+import { LIVE_VIEW_ID, type LiveBinding, type LiveRender, STREAM_ID, serveLiveStream } from "./live-hub.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
@@ -25,33 +25,6 @@ const maxRequestIdLength = 128;
 const maxActive = 16;
 const maxDuration = 60_000;
 const csp = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'";
-const liveKeepaliveMs = 25_000;
-/** A stream whose browser reads slower than this many bytes behind is closed. Its events are a few dozen bytes each. */
-const maxLiveBacklog = 65_536;
-const streamId = /^[A-Za-z0-9_-]{43}$/;
-const liveViewId = /^[0-9a-f-]{36}$/;
-
-/**
- * One server-sent event of `GET /shell/api/live`. The name is the kind of event and the data is one JSON object.
- *
- *     event: stream    data: {"id":"<stream id>"}                    first event, on each connection
- *     event: stale     data: {"live":"<live view id>"}               reload that view through its route
- *     event: ended     data: {"live":"<live view id>","reason":"..."}  the view is gone: show the loss of access
- *
- * A push carries no App data and no sequence. `ended` means the person lost the view: the reason is one of
- * `LiveLossReason`, and the browser shows the same text, "Ya no tienes acceso a esta app.", for every one of them.
- * A line that starts with a colon is a keepalive. After the `ended` events of a session that ended, the server closes
- * the stream. A kernel that stops sends no `ended`: it closes the stream, and the browser reconnects.
- */
-function liveFrame(event: LiveEvent | { type: "stream"; id: string }): string {
-  const data =
-    event.type === "stream"
-      ? { id: event.id }
-      : event.type === "stale"
-        ? { live: event.live }
-        : { live: event.live, reason: event.reason };
-  return `event: ${event.type}\ndata: ${JSON.stringify(data)}\n\n`;
-}
 
 async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown> | 400 | 413 | 415> {
   if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") return 415;
@@ -282,34 +255,14 @@ export function createShell(
       const { session, user } = auth;
 
       if (path === "/shell/api/live") {
-        const opened = live.openStream(user, bindingOf(session), {
-          send(event) {
-            if (response.destroyed || response.writableEnded) throw new Error("La conexión ya no está abierta.");
-            response.write(liveFrame(event));
-            if (response.writableLength > maxLiveBacklog) {
-              response.destroy();
-              throw new Error("El navegador no lee los eventos.");
-            }
-          },
-          close: () => response.end(),
+        const refused = serveLiveStream(live, request, response, user, bindingOf(session), {
           sessionActive: () => oidc.sessionActive(session),
           sessionExpires: store.identity.sessionExpires(user.orgId, session),
         });
-        if (opened === "closed") return response.writeHead(503).end();
-        if (opened === "limit") {
+        if (refused === "closed") return response.writeHead(503).end();
+        if (refused === "limit") {
           return sendJson(response, 429, { code: "live_limit", error: "Hay demasiadas conexiones abiertas." });
         }
-        request.socket.setTimeout(0);
-        response.on("error", () => {});
-        response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "X-Accel-Buffering": "no" });
-        response.write(liveFrame({ type: "stream", id: opened.id }));
-        const keepalive = setInterval(() => {
-          if (!response.destroyed && !response.writableEnded) response.write(": keepalive\n\n");
-        }, liveKeepaliveMs).unref();
-        response.once("close", () => {
-          clearInterval(keepalive);
-          live.closeStream(opened.id);
-        });
         return;
       }
 
@@ -523,7 +476,7 @@ export function createShell(
         const body = await readJsonObject(request);
         if (typeof body === "number") return response.writeHead(body).end();
         if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-        if (Object.keys(body).length !== 1 || typeof body.stream !== "string" || !streamId.test(body.stream)) {
+        if (Object.keys(body).length !== 1 || typeof body.stream !== "string" || !STREAM_ID.test(body.stream)) {
           return response.writeHead(400).end();
         }
         const app = appDrafts.app(user, id);
@@ -588,7 +541,7 @@ export function createShell(
             expireWhenIdle: true,
             readOnly: method === "view",
             access: authorize,
-            ...(liveId !== null && liveViewId.test(liveId)
+            ...(liveId !== null && LIVE_VIEW_ID.test(liveId)
               ? {
                   onStart: () => {
                     seen.render = live.beginRender(liveId, bindingOf(session), user.orgId, app.id);

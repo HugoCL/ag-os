@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppId, Identity, JsonValue, OrgId, UserId } from "@ag-os/protocol";
 import { type ChangeSet, meets } from "./change-sets.ts";
 import type { AccessDecision } from "./store.ts";
@@ -44,8 +45,11 @@ export type LiveSink = {
   sessionExpires?: number | undefined;
 };
 
-/** Who may use a stream: the session that opened it, the surface that serves it, and its origin. */
-export type LiveBinding = { session: string; surface: "shell" | "gateway"; origin: string };
+/**
+ * Who may use a stream: the session that opened it, the surface that serves it, and its origin.
+ * A Gateway stream also names its App, so one that has no view yet still ends with that App.
+ */
+export type LiveBinding = { session: string; surface: "shell" | "gateway"; origin: string; app?: AppId };
 
 /** The change sequences that a render of an App can depend on: its own and those of each resource it holds a grant to. */
 export type ChangeSequences = { app: number; resources: ReadonlyMap<string, number> };
@@ -104,6 +108,79 @@ type View = {
   applied: number;
 };
 
+/** The shape of a stream id and of a live view id, as the routes take them. */
+export const STREAM_ID = /^[A-Za-z0-9_-]{43}$/;
+export const LIVE_VIEW_ID = /^[0-9a-f-]{36}$/;
+const KEEPALIVE_MS = 25_000;
+/** A stream whose browser reads slower than this many bytes behind is closed. Its events are a few dozen bytes each. */
+const MAX_BACKLOG = 65_536;
+
+/**
+ * One server-sent event of a live stream, `GET /shell/api/live` in the Shell and `GET /.agos/live` on an App origin.
+ * The name is the kind of event and the data is one JSON object.
+ *
+ *     event: stream    data: {"id":"<stream id>"}                    first event, on each connection
+ *     event: stale     data: {"live":"<live view id>"}               reload that view through its route
+ *     event: ended     data: {"live":"<live view id>","reason":"..."}  the view is gone: show the loss of access
+ *
+ * A push carries no App data and no sequence. `ended` means the person lost the view: the reason is one of
+ * `LiveLossReason`, and the browser shows the same text, "Ya no tienes acceso a esta app.", for every one of them.
+ * A line that starts with a colon is a keepalive. After the `ended` events of a session that ended, the server closes
+ * the stream. A kernel that stops sends no `ended`: it closes the stream, and the browser reconnects.
+ */
+function liveFrame(event: LiveEvent | { type: "stream"; id: string }): string {
+  const data =
+    event.type === "stream"
+      ? { id: event.id }
+      : event.type === "stale"
+        ? { live: event.live }
+        : { live: event.live, reason: event.reason };
+  return `event: ${event.type}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/**
+ * Opens a stream of the hub for a person and serves it as server-sent events on `response`. It answers what the hub
+ * refused, `closed` or `limit`, for the route to answer in its own words, and nothing once the stream is open.
+ */
+export function serveLiveStream(
+  hub: LiveHub,
+  request: IncomingMessage,
+  response: ServerResponse,
+  user: Identity,
+  binding: LiveBinding,
+  session: Pick<LiveSink, "sessionActive" | "sessionExpires">,
+): "closed" | "limit" | undefined {
+  const opened = hub.openStream(user, binding, {
+    send(event) {
+      if (response.destroyed || response.writableEnded) throw new Error("La conexión ya no está abierta.");
+      response.write(liveFrame(event));
+      if (response.writableLength > MAX_BACKLOG) {
+        response.destroy();
+        throw new Error("El navegador no lee los eventos.");
+      }
+    },
+    close: () => response.end(),
+    sessionActive: session.sessionActive,
+    sessionExpires: session.sessionExpires,
+  });
+  if (typeof opened === "string") return opened;
+  request.socket.setTimeout(0);
+  response.on("error", () => {});
+  response.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "private, no-store",
+    "X-Accel-Buffering": "no",
+  });
+  response.write(liveFrame({ type: "stream", id: opened.id }));
+  const keepalive = setInterval(() => {
+    if (!response.destroyed && !response.writableEnded) response.write(": keepalive\n\n");
+  }, KEEPALIVE_MS).unref();
+  response.once("close", () => {
+    clearInterval(keepalive);
+    hub.closeStream(opened.id);
+  });
+}
+
 /** The longest delay that `setTimeout` takes. A session lasts at most a day. */
 const MAX_DELAY_MS = 2 ** 31 - 1;
 
@@ -112,7 +189,7 @@ const TOLD = { notify: true, close: true };
 const GONE = { notify: false, close: false };
 
 const sameBinding = (a: LiveBinding, b: LiveBinding) =>
-  a.session === b.session && a.surface === b.surface && a.origin === b.origin;
+  a.session === b.session && a.surface === b.surface && a.origin === b.origin && a.app === b.app;
 
 function sameSequences(before: ChangeSequences, after: ChangeSequences) {
   if (before.app !== after.app || before.resources.size !== after.resources.size) return false;
@@ -132,6 +209,15 @@ function reaches(write: ChangeSet, view: View) {
   if (write.appId === view.app) return meets(write, view.reads);
   const granted = write.entries.filter((entry) => "resourceId" in entry && view.granted.has(entry.resourceId));
   return granted.length > 0 && meets({ ...write, entries: granted }, view.reads);
+}
+
+/** A Gateway stream that serves this App for this person. An empty one matches on the App it was opened for. */
+function gatewayOf(stream: Stream, target: { org: OrgId; app: AppId; user?: UserId }) {
+  if (stream.binding.surface !== "gateway" || stream.user.orgId !== target.org) return false;
+  if (target.user !== undefined && stream.user.id !== target.user) return false;
+  if (stream.binding.app === target.app) return true;
+  for (const view of stream.views.values()) if (view.app === target.app) return true;
+  return false;
 }
 
 function reasonOf(decision: Extract<AccessDecision, { status: "denied" }>): LiveLossReason {
@@ -341,8 +427,10 @@ export class LiveHub {
 
   /**
    * Ends live views at once, with no wait for a write: those of an App, those of one person in an App, or those of one
-   * session. A revoke, the end of a share, a level change, a requirement bump, a publish, the end of a session, and a
-   * logout call it. It answers how many live views it ended.
+   * session. A Gateway stream of that App closes too, including one that has no view yet: the browser gets `ended`
+   * for each view, the connection closes, and the person's stream slot is released. A Shell stream stays open for the
+   * person's other Apps. A revoke, the end of a share, a level change, a requirement bump, a publish, the end of a
+   * session, a logout, and a change of workspace owner call it. It answers how many live views it ended.
    */
   end(target: LiveEndTarget, reason: LiveLossReason): number {
     let ended = 0;
@@ -353,6 +441,11 @@ export class LiveHub {
         this.#endStream(stream, reason, TOLD);
       }
       return ended;
+    }
+    for (const stream of [...this.#streams.values()]) {
+      if (!gatewayOf(stream, target)) continue;
+      ended += stream.views.size;
+      this.#endStream(stream, reason, TOLD);
     }
     for (const view of [...this.#views.values()]) {
       if (view.app !== target.app || view.stream.user.orgId !== target.org) continue;
@@ -399,13 +492,24 @@ export class LiveHub {
     view.timer.unref();
   }
 
-  /** Checks the session and the decision, and pushes `stale` or ends the live view. */
+  /**
+   * Checks the session and the decision, and pushes `stale` or ends the live view. A Gateway stream that lost access
+   * sends nothing here: the commit that took the access already ended it, and a session that ended out of band waits
+   * for the expiry timer, the sweep, or the recheck. Sending `ended` from this push would tell the browser that a
+   * write just happened.
+   */
   #push(view: View) {
     this.#unmark(view);
     const stream = view.stream;
-    if (!this.#sessionActive(stream)) return this.#endStream(stream, "session_ended", TOLD);
+    if (!this.#sessionActive(stream)) {
+      if (stream.binding.surface === "gateway") return;
+      return this.#endStream(stream, "session_ended", TOLD);
+    }
     const lapsed = this.#lapse(view);
-    if (lapsed) return this.#endView(view, lapsed, true);
+    if (lapsed) {
+      if (stream.binding.surface === "gateway") return;
+      return this.#endView(view, lapsed, true);
+    }
     this.#send(stream, { type: "stale", live: view.id });
   }
 
@@ -483,9 +587,13 @@ export class LiveHub {
     }, this.#options.sweepMs ?? LIVE_SESSION_SWEEP_MS).unref();
     this.#recheck ??= setInterval(() => {
       for (const view of [...this.#views.values()]) {
+        if (!this.#views.has(view.id)) continue;
         const lapsed = this.#sessionActive(view.stream) ? this.#lapse(view) : "session_ended";
-        if (lapsed === "session_ended") this.#endStream(view.stream, lapsed, TOLD);
-        else if (lapsed) this.#endView(view, lapsed, true);
+        if (!lapsed) continue;
+        // A Gateway stream is one App, so losing it closes the connection. A Shell stream keeps the person's other Apps.
+        if (lapsed === "session_ended" || view.stream.binding.surface === "gateway")
+          this.#endStream(view.stream, lapsed, TOLD);
+        else this.#endView(view, lapsed, true);
       }
     }, this.#options.recheckMs ?? LIVE_RECHECK_MS).unref();
   }

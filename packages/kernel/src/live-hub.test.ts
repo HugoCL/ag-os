@@ -288,6 +288,125 @@ test("the end function ends the live views of an App, or only those of one user"
   assert.equal(hub.end({ org: "other-org" as OrgId, app: "app-2" as AppId }, "published"), 0);
 });
 
+test("ending an App closes its gateway streams, including one with no view, and another session stays open", () => {
+  const { hub } = setup({ limits: { streamsPerUser: 3 } });
+  const ana = person("ana");
+  const open = (session: string, app: AppId, withView: boolean) => {
+    const events: LiveEvent[] = [];
+    const sink = { closed: false };
+    const bound = { session, surface: "gateway" as const, origin: "https://notes.apps.example", app };
+    const stream = hub.openStream(ana, bound, {
+      send: (event) => events.push(event),
+      close: () => {
+        sink.closed = true;
+      },
+      sessionActive: () => true,
+    });
+    assert.equal(typeof stream, "object");
+    const id = (stream as { id: string }).id;
+    let live: string | undefined;
+    if (withView) {
+      const view = hub.openView(id, ana, bound, app, () => allowed);
+      assert.equal(typeof view, "object");
+      live = (view as { id: string }).id;
+    }
+    return { events, sink, live };
+  };
+  const notes = open("session-a", APP, true);
+  const empty = open("session-b", APP, false);
+  const kept = open("session-c", "app-2" as AppId, true);
+  const spare = { send() {}, close() {}, sessionActive: () => true };
+  const bound = { session: "more", surface: "gateway" as const, origin: "https://notes.apps.example", app: APP };
+  assert.equal(hub.openStream(ana, bound, spare), "limit");
+  assert.equal(hub.end({ org: ORG, app: APP }, "unpublished"), 1);
+  assert.equal(notes.sink.closed, true);
+  assert.deepEqual(notes.events, [{ type: "ended", live: notes.live, reason: "unpublished" }]);
+  assert.equal(empty.sink.closed, true);
+  assert.deepEqual(empty.events, []);
+  assert.equal(kept.sink.closed, false);
+  assert.deepEqual(kept.events, []);
+  assert.equal(typeof hub.openStream(ana, { ...bound, session: "freed" }, spare), "object");
+  assert.equal(typeof hub.openStream(ana, { ...bound, session: "freed-too" }, spare), "object");
+  assert.equal(hub.openStream(ana, { ...bound, session: "over" }, spare), "limit");
+});
+
+test("a write tells a gateway stream nothing after access was lost, and the recheck closes it", () => {
+  const { hub } = setup({ recheckMs: 1_000 });
+  const open = (name: string) => {
+    const user = person(name);
+    const events: LiveEvent[] = [];
+    const sink = { closed: false };
+    let decision: AccessDecision = allowed;
+    const bound = { session: name, surface: "gateway" as const, origin: "https://notes.apps.example", app: APP };
+    const stream = hub.openStream(user, bound, {
+      send: (event) => events.push(event),
+      close: () => {
+        sink.closed = true;
+      },
+      sessionActive: () => true,
+    });
+    assert.equal(typeof stream, "object");
+    const view = hub.openView((stream as { id: string }).id, user, bound, APP, () => decision);
+    assert.equal(typeof view, "object");
+    return {
+      events,
+      sink,
+      live: (view as { id: string }).id,
+      decide: (next: AccessDecision) => {
+        decision = next;
+      },
+    };
+  };
+  const lost = open("ana");
+  const kept = open("ben");
+  lost.decide(denied("not_owner"));
+  hub.written(writeOf({ kind: "app" }));
+  mock.timers.tick(100);
+  assert.deepEqual(lost.events, [], "the write is not how the former owner learns they lost the App");
+  assert.equal(lost.sink.closed, false);
+  assert.deepEqual(kept.events, [{ type: "stale", live: kept.live }]);
+  assert.equal(kept.sink.closed, false);
+  mock.timers.tick(900);
+  assert.deepEqual(lost.events, [{ type: "ended", live: lost.live, reason: "access_lost" }]);
+  assert.equal(lost.sink.closed, true);
+  assert.equal(kept.sink.closed, false);
+});
+
+test("a write tells a gateway stream nothing when its session ended out of band, and the sweep closes it", () => {
+  const { hub } = setup({ sweepMs: 1_000, recheckMs: 60_000 });
+  const open = (name: string) => {
+    const user = person(name);
+    const events: LiveEvent[] = [];
+    const sink = { active: true, closed: false };
+    const bound = { session: name, surface: "gateway" as const, origin: "https://notes.apps.example", app: APP };
+    const stream = hub.openStream(user, bound, {
+      send: (event) => events.push(event),
+      close: () => {
+        sink.closed = true;
+      },
+      sessionActive: () => sink.active,
+    });
+    assert.equal(typeof stream, "object");
+    const view = hub.openView((stream as { id: string }).id, user, bound, APP, () => allowed);
+    assert.equal(typeof view, "object");
+    return { events, sink, live: (view as { id: string }).id };
+  };
+  const lost = open("ana");
+  const kept = open("ben");
+  lost.sink.active = false;
+  hub.written(writeOf({ kind: "app" }));
+  mock.timers.tick(100);
+  assert.deepEqual(lost.events, [], "a write sends nothing when the session is already gone");
+  assert.equal(lost.sink.closed, false);
+  assert.deepEqual(kept.events, [{ type: "stale", live: kept.live }], "control: a valid session still gets stale");
+  assert.equal(kept.sink.closed, false);
+  mock.timers.tick(900);
+  assert.deepEqual(lost.events, [{ type: "ended", live: lost.live, reason: "session_ended" }]);
+  assert.equal(lost.sink.closed, true);
+  assert.deepEqual(kept.events, [{ type: "stale", live: kept.live }]);
+  assert.equal(kept.sink.closed, false);
+});
+
 test("a revoke ends the live view of that person", { todo: "waits for read-through sharing 04" }, () => {
   assert.fail("revoke is not on main");
 });

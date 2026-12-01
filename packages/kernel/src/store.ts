@@ -270,12 +270,13 @@ export class Store {
       audit: (org, kind, subject, detail, actor) => void this.#appendAudit(org, kind, subject, detail, actor),
       sequences: (org, app) => this.changeSequences(org, app),
     });
-    // A Shell does not serve a published App, so a publish ends the live views of that App there.
+    // A Shell does not serve a published App, so a publish ends the live views of that App there. An unpublish or a
+    // change of its sign-in ends its App sessions, and with them its live views on the App Gateway.
     this.appAccess = new AppAccess(
       this.#db,
       (...args) => this.#appendAudit(...args),
       options.clock,
-      (org, app) => void this.live.end({ org, app }, "published"),
+      (org, app, reason) => void this.live.end({ org, app }, reason),
     );
     const provisionChecklist: ProvisionChecklist = (user, workspaceId, spec, seed) =>
       this.#write(() => {
@@ -416,6 +417,33 @@ export class Store {
       this.#appendAudit(org, "admin.retention", org, detail, actor ?? undefined);
       return detail;
     });
+  }
+
+  /**
+   * Gives a workspace to another member of the org. After the commit, the former owner's Gateway streams of each App
+   * in the workspace end, so a write that follows tells them nothing. An out-of-band change waits for the recheck.
+   */
+  giveWorkspace(org: OrgId, workspaceId: WorkspaceId, nextOwner: UserId): void {
+    const previous = this.#write(() => {
+      const row = this.#db
+        .prepare("SELECT owner_id AS ownerId FROM workspace WHERE org_id = ? AND id = ?")
+        .get(org, workspaceId) as { ownerId: string | null } | undefined;
+      if (!row?.ownerId) throw new StoreInputError("Workspace no disponible.");
+      if (row.ownerId === nextOwner) return;
+      if (!this.#db.prepare("SELECT 1 FROM user WHERE org_id = ? AND id = ?").get(org, nextOwner)) {
+        throw new StoreInputError("Usuario no disponible.");
+      }
+      this.#db
+        .prepare("UPDATE workspace SET owner_id = ? WHERE org_id = ? AND id = ?")
+        .run(nextOwner, org, workspaceId);
+      return row.ownerId as UserId;
+    });
+    if (!previous) return;
+    for (const row of this.#db
+      .prepare("SELECT id FROM app WHERE org_id = ? AND workspace_id = ?")
+      .all(org, workspaceId)) {
+      this.live.end({ org, app: row.id as AppId, user: previous }, "access_lost");
+    }
   }
 
   createWorkspace(scope: Scope, rawName: unknown): Workspace {
