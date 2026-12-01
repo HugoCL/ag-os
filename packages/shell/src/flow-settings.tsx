@@ -675,6 +675,8 @@ function BranchFields({
                               : 0
                             : (item.value ?? ""),
                       },
+                  // "existe" has no value, so the value's draft goes with the field.
+                  typed === "exists" ? null : undefined,
                 );
               }}
             />

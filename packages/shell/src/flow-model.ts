@@ -271,17 +271,31 @@ function pruneBranches(spec: FlowSpec): FlowSpec {
   return { ...spec, nodes };
 }
 
+/** The canvas with `spec` pruned, and the drafts of each dropped case dropped too, so later drafts keep their case. */
+function pruned(canvas: Canvas, spec: FlowSpec): Canvas {
+  let next: Canvas = { ...canvas, spec: pruneBranches(spec) };
+  for (const node of spec.nodes) {
+    if (node.kind !== "branch") continue;
+    const targets = successors(spec, node.id);
+    const dropped = node.cases.flatMap((item, index) => (targets.includes(item.to) ? [] : [index]));
+    for (const index of dropped.reverse()) next = shiftDrafts(next, node.id, "cases", index);
+  }
+  return next;
+}
+
 export function removeNode(canvas: Canvas, id: string): Canvas {
-  const spec = pruneBranches({
-    ...canvas.spec,
-    nodes: canvas.spec.nodes.filter((node) => node.id !== id),
-    edges: canvas.spec.edges.filter((edge) => edge.from !== id && edge.to !== id),
-  });
   const positions = new Map(canvas.positions);
   positions.delete(id);
   const drafts = new Map(canvas.drafts);
   drafts.delete(id);
-  return { spec, positions, drafts };
+  return pruned(
+    { ...canvas, positions, drafts },
+    {
+      ...canvas.spec,
+      nodes: canvas.spec.nodes.filter((node) => node.id !== id),
+      edges: canvas.spec.edges.filter((edge) => edge.from !== id && edge.to !== id),
+    },
+  );
 }
 
 /** Connects two nodes, or says in Spanish why not. The kernel still checks the graph on save. */
@@ -295,11 +309,10 @@ export function connect(canvas: Canvas, from: string, to: string): Canvas | stri
 }
 
 export function disconnect(canvas: Canvas, from: string, to: string): Canvas {
-  const spec = pruneBranches({
+  return pruned(canvas, {
     ...canvas.spec,
     edges: canvas.spec.edges.filter((edge) => edge.from !== from || edge.to !== to),
   });
-  return { ...canvas, spec };
 }
 
 /** Why a new node id is refused, in Spanish, or `undefined` when it is free and valid. */

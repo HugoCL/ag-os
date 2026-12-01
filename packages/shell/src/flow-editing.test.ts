@@ -18,6 +18,7 @@ import {
   addNode,
   type Canvas,
   discardDrafts,
+  disconnect,
   draftOf,
   emptySpec,
   type FlowNode,
@@ -210,4 +211,27 @@ test("switching what a change trigger watches gives its list field a new identit
   assert.deepEqual(third, { key: "kv", label: "Claves", text: "items" });
   assert.notEqual(first.key, second.key, "kv to sqlite remounts the field");
   assert.notEqual(second.key, third.key, "sqlite to kv remounts the field");
+});
+
+test("a case's draft follows its case when a cut edge or a removed step drops an earlier case", () => {
+  let canvas = addNode(fresh(), "branch", "inicio").canvas;
+  canvas = addNode(canvas, "delay", "bifurcacion").canvas;
+  canvas = addNode(canvas, "approval", "bifurcacion").canvas;
+  const read = { source: "input", pointer: "" } as const;
+  canvas = replaceNode(canvas, {
+    id: "bifurcacion",
+    kind: "branch",
+    cases: [
+      { read, compare: "equals", value: 1, to: "espera" },
+      { read, compare: "equals", value: 2, to: "aprobacion" },
+    ],
+  });
+  canvas = setDraft(canvas, "bifurcacion", "cases.1.value", broken);
+  for (const next of [disconnect(canvas, "bifurcacion", "espera"), removeNode(canvas, "espera")]) {
+    assert.deepEqual(draftOf(next, "bifurcacion", "cases.0.value"), broken);
+    assert.equal(draftOf(next, "bifurcacion", "cases.1.value"), undefined);
+  }
+  // Cutting the edge of the case that has the draft drops the draft with the case.
+  const cut = disconnect(canvas, "bifurcacion", "aprobacion");
+  assert.equal(invalidDrafts(cut).size, 0);
 });
