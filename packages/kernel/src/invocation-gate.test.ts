@@ -529,6 +529,29 @@ test("a failed init stays pending, fails the invocation, and runs again before t
   assert.equal(guest.inits, 3);
 });
 
+test("init cannot be invoked by name, and the lifecycle run still happens before the first write", async (t) => {
+  const { store, org, app, start, invoke, call } = fixture(t);
+  const { process, guest } = await start();
+  guest.init = async (invocation) => {
+    assert.equal((await call(guest, invocation, "put", "schema", 1)).status, "done");
+  };
+  // The owner, a flow, and a view all get the same refusal, and the App sees no call of `init`.
+  const flow: InvocationActor = { kind: "flow", flowId: "f", version: 1, runId: "r", stepId: "s" };
+  for (const context of [undefined, { actor: flow }, { readOnly: true }]) {
+    await assert.rejects(invoke(process.id, "init", context), {
+      message: "El método init está reservado para el kernel.",
+    });
+  }
+  assert.equal(guest.inits, 0, "nothing ran init");
+  assert.equal(store.initPending(org, app.id, app.bundleId), true);
+  // Control: the lifecycle run happens once, before the first write-capable invocation.
+  assert.equal(await invoke(process.id, "toggle"), "toggle");
+  assert.equal(guest.inits, 1);
+  assert.equal(store.initPending(org, app.id, app.bundleId), false);
+  await assert.rejects(invoke(process.id, "init"), { message: "El método init está reservado para el kernel." });
+  assert.equal(guest.inits, 1, "a second call by name does not run it again either");
+});
+
 const SETUP_NEEDS_AUTO = "La configuración de la app necesita una grant sin aprobación manual.";
 
 test("an init write on a grant with manual approval proposes no action, and init stays pending", async (t) => {

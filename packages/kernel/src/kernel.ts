@@ -68,6 +68,9 @@ export class InvokeTimeoutError extends StoreInputError {}
 // C0 and C1 controls, so a message from an app cannot drive the terminal that prints it.
 const CONTROL_CHARS = /\p{Cc}/gu;
 
+/** The method that the kernel runs once for each Bundle. No caller invokes it by name. */
+const INIT = "init";
+
 /** The error of a guest that has no method of that name. `shim.ts` and `supervisor.js` raise it. */
 const NO_METHOD = { code: "unknown_method", message: "Método desconocido." } as const;
 
@@ -308,6 +311,8 @@ export class Kernel {
     if (typeof method !== "string" || !parsed.ok || !Array.isArray(parsed.value)) {
       throw new StoreInputError("Argumentos no válidos.");
     }
+    // `init` belongs to the lifecycle. Called by name it would run again, under a caller and with arguments.
+    if (method === INIT) throw new RefusedError("reserved_method", "El método init está reservado para el kernel.");
     const { org } = scopeOf(scope);
     const actor = context.actor ?? actorOf(running.scope);
     let readOnly = isReadOnly(actor, context.readOnly);
@@ -340,12 +345,7 @@ export class Kernel {
     }
     const setup = { blocked: false };
     try {
-      await this.#call(
-        running,
-        { actor: { kind: "lifecycle" }, readOnly: false, access: undefined, setup },
-        "init",
-        [],
-      );
+      await this.#call(running, { actor: { kind: "lifecycle" }, readOnly: false, access: undefined, setup }, INIT, []);
     } catch (error) {
       // An App with no `init` is done at once. A failed `init` stays pending and runs again before the next invocation.
       const missing =
