@@ -56,3 +56,108 @@ export class CallLimiter {
     };
   }
 }
+
+/** The invocation did not start: too many wait for the App, or this one waited as long as an invoke may run. */
+export class GateBusy extends Error {}
+
+export type GateMode = "read" | "write";
+/** Ends a hold of the gate. Calling it again does nothing. */
+export type GateRelease = () => void;
+/** How an invocation may wait. The actor is the user id of a person, or the flow id of a flow. */
+export type GateWait = { actor: string; queue: number; perActor: number; startMs: number };
+
+type Waiter = {
+  mode: GateMode;
+  actor: string | undefined;
+  timer: NodeJS.Timeout | undefined;
+  start(release: GateRelease): void;
+  fail(error: GateBusy): void;
+};
+
+type Gate = { readers: number; writing: boolean; queue: Waiter[] };
+
+/**
+ * One gate for each key, which is an org and an App. Readers run together. A writer runs alone: it starts when nothing
+ * else is in flight, and nothing starts until it ends. Waiters start in arrival order, so a reader that arrives behind
+ * a waiting writer waits behind it and a stream of readers cannot starve a writer.
+ */
+export class AppGates {
+  #gates = new Map<string, Gate>();
+
+  /**
+   * Resolves when the caller may run. With `wait`, the caller is an invocation: it fails with `GateBusy` when
+   * `queue` invocations already wait for the App, when `perActor` of them are of its actor, or when it has not
+   * started after `startMs`. Without `wait` it queues for as long as it takes, outside every bound.
+   */
+  acquire(key: string, mode: GateMode, wait?: GateWait): Promise<GateRelease> {
+    const held = this.#gates.get(key) ?? { readers: 0, writing: false, queue: [] };
+    this.#gates.set(key, held);
+    if (held.queue.length === 0 && this.#canStart(held, mode)) return Promise.resolve(this.#enter(key, held, mode));
+    if (wait) {
+      const waiting = held.queue.filter((waiter) => waiter.actor !== undefined);
+      if (
+        waiting.length >= wait.queue ||
+        waiting.filter((waiter) => waiter.actor === wait.actor).length >= wait.perActor
+      ) {
+        this.#retire(key, held);
+        return Promise.reject(new GateBusy());
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        mode,
+        actor: wait?.actor,
+        timer: undefined,
+        start: resolve,
+        fail: reject,
+      };
+      if (wait) {
+        waiter.timer = setTimeout(() => {
+          held.queue.splice(held.queue.indexOf(waiter), 1);
+          waiter.fail(new GateBusy());
+          // A writer that gave up may have been the only thing that held back the readers behind it.
+          this.#admit(key, held);
+        }, wait.startMs);
+      }
+      held.queue.push(waiter);
+    });
+  }
+
+  /** The holders of a key and the callers that wait for it. */
+  state(key: string): { running: number; waiting: number } {
+    const gate = this.#gates.get(key);
+    return { running: gate ? gate.readers + Number(gate.writing) : 0, waiting: gate?.queue.length ?? 0 };
+  }
+
+  #canStart(gate: Gate, mode: GateMode): boolean {
+    return mode === "read" ? !gate.writing : !gate.writing && gate.readers === 0;
+  }
+
+  #enter(key: string, gate: Gate, mode: GateMode): GateRelease {
+    if (mode === "read") gate.readers++;
+    else gate.writing = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (mode === "read") gate.readers--;
+      else gate.writing = false;
+      this.#admit(key, gate);
+    };
+  }
+
+  #admit(key: string, gate: Gate): void {
+    for (let head = gate.queue[0]; head && this.#canStart(gate, head.mode); head = gate.queue[0]) {
+      gate.queue.shift();
+      clearTimeout(head.timer);
+      head.start(this.#enter(key, gate, head.mode));
+    }
+    this.#retire(key, gate);
+  }
+
+  #retire(key: string, gate: Gate): void {
+    if (gate.readers === 0 && !gate.writing && gate.queue.length === 0 && this.#gates.get(key) === gate) {
+      this.#gates.delete(key);
+    }
+  }
+}
