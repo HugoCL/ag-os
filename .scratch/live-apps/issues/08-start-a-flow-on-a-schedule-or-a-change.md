@@ -4,7 +4,7 @@
 
 **Blocked by:** [03](./03-record-what-each-call-read-and-changed.md), [07](./07-run-a-flow-by-hand.md)
 
-**Status:** open
+**Status:** in-progress
 
 **Tracker:** https://github.com/HugoCL/ag-os/issues/67
 
