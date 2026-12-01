@@ -4,7 +4,8 @@
  * every App on that stream again and reloads it, so a reconnect and a first open are the same path.
  *
  * A view that has no live view still works: it just does not refresh. That is the case while the stream reconnects,
- * over a limit (429), and when an open fails. The view route decides whether the person can still see the App.
+ * over a limit (429), and when an open fails. The view route decides whether the person can still see the App. An open
+ * that gets no answer in time drops the stream, and the next one opens every view again.
  */
 
 export type LiveHandlers = {
@@ -34,6 +35,8 @@ type Event = { type: string; data: string };
 export const lingerMs = 10_000;
 /** Retry delays after the stream ends: doubling from the first to the last, and fixed over the limit of streams. */
 export const retryMs = { first: 1_000, last: 30_000, limit: 60_000 };
+/** How long an open waits for its answer and its body before the stream is dropped. */
+export const openTimeoutMs = 10_000;
 
 /** The events of a server-sent stream. A line that starts with a colon is a keepalive. */
 export async function* serverEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<Event> {
@@ -75,17 +78,17 @@ export function createLiveViews(deps: LiveDeps) {
   let failures = 0;
   let retry: unknown = null;
   let linger: unknown = null;
-  /** The opens and closes of each App on each stream, one after another. */
+  /** The opens of each App on each stream, one after another. */
   const queues = new Map<string, Promise<void>>();
 
   /**
-   * Runs the step after the earlier opens and closes of the same App on the same stream. The kernel holds one live view
-   * per App on a stream and an open replaces it, so an older open that reached it last would take the place of the
-   * newer one. Another stream holds its own live views, so an open stuck on an old stream holds nothing back.
+   * Runs an open after the earlier opens of the same App on the same stream. The kernel holds one live view per App on
+   * a stream and an open replaces it, so an older open that reached it last would take the place of the newer one.
+   * Another stream holds its own live views, so an open stuck on an old stream holds nothing back. A close names its
+   * live view, so it needs no place in the queue.
    */
   function serial(on: string | null, appId: string, step: () => Promise<void>) {
     const key = `${on} ${appId}`;
-    // With nothing before it, the step starts at once, so a close as the page goes still sends its request.
     const before = queues.get(key);
     const run = (before ? before.then(step) : step()).catch(() => {});
     queues.set(key, run);
@@ -95,17 +98,14 @@ export function createLiveViews(deps: LiveDeps) {
   }
 
   function remove(appId: string, live: string) {
-    return deps.fetch(`/shell/api/apps/${appId}/live/${live}`, { method: "DELETE", keepalive: true }).then(
-      () => {},
-      () => {},
-    );
+    void deps.fetch(`/shell/api/apps/${appId}/live/${live}`, { method: "DELETE", keepalive: true }).catch(() => {});
   }
 
   function close(view: View) {
     const live = view.live;
     if (!live) return;
     view.live = null;
-    serial(stream, view.appId, () => remove(view.appId, live));
+    remove(view.appId, live);
   }
 
   function open(view: View) {
@@ -113,30 +113,59 @@ export function createLiveViews(deps: LiveDeps) {
     serial(on, view.appId, () => opening(view, on));
   }
 
-  async function opening(view: View, on: string | null) {
-    // A newer stream opens the view again, and a view that the person left needs none.
-    if (on !== stream || view.stopped) return;
-    let response: Response;
-    try {
-      response = await deps.fetch(`/shell/api/apps/${view.appId}/live`, {
+  /** Sends an open and reads its answer, or answers `timeout` once `openTimeoutMs` passes without its answer or body. */
+  async function request(appId: string, on: string | null) {
+    const controller = new AbortController();
+    const expired = Promise.withResolvers<"timeout">();
+    const timer = deps.setTimeout(() => {
+      controller.abort();
+      expired.resolve("timeout");
+    }, openTimeoutMs);
+    const exchange = (async () => {
+      const response = await deps.fetch(`/shell/api/apps/${appId}/live`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ stream: on }),
+        signal: controller.signal,
       });
+      const id = response.ok ? field(await response.text().catch(() => ""), "live") : undefined;
+      return { status: response.status, id };
+    })();
+    // An exchange that loses the race may still fail later.
+    exchange.catch(() => {});
+    try {
+      return await Promise.race([exchange, expired.promise]);
+    } finally {
+      deps.clearTimeout(timer);
+    }
+  }
+
+  async function opening(view: View, on: string | null) {
+    // A newer stream opens the view again, and a view that the person left needs none.
+    if (on !== stream || view.stopped) return;
+    let answer: Awaited<ReturnType<typeof request>>;
+    try {
+      answer = await request(view.appId, on);
     } catch {
       return;
     }
-    const id = response.ok ? field(await response.text().catch(() => ""), "live") : undefined;
+    if (answer === "timeout") {
+      // The open may still reach the kernel and replace a newer live view of the App. The stream goes, and the kernel
+      // drops its live views with it. The next stream opens every view again.
+      if (on === stream) connection?.abort();
+      return;
+    }
+    const { status, id } = answer;
     // An open that a newer stream or the person's leaving overtook is dropped. A closed stream took its views along.
     if (on !== stream) return;
     if (view.stopped) {
-      if (id) await remove(view.appId, id);
+      if (id) remove(view.appId, id);
       return;
     }
     if (id) {
       view.live = id;
       view.reload();
-    } else if (response.status !== 429) {
+    } else if (status !== 429) {
       // Over the limit the view keeps working without refresh. Otherwise the view route tells whether access remains.
       view.reload();
     }

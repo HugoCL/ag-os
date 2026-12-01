@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createLiveViews, lingerMs, retryMs, serialLoads, serverEvents } from "./live.ts";
+import { createLiveViews, lingerMs, openTimeoutMs, retryMs, serialLoads, serverEvents } from "./live.ts";
 
 const encoder = new TextEncoder();
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -8,13 +8,15 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 /**
  * A kernel of fakes: each `GET /shell/api/live` is one stream the test writes to, and each open answers `opens`. `hub`
  * holds the live view of each App as the kernel does: an open replaces it, and a close removes only the id it names.
- * With `holdOpens`, each open waits in `held` until the test lets it reach the kernel.
+ * With `holdOpens`, each open waits in `held` until the test lets it reach the kernel. With `holdCloses`, a close
+ * never answers.
  */
 function fixture() {
   const requests: string[] = [];
   const hub = new Map<string, string>();
   const held: (() => void)[] = [];
   let holdOpens = false;
+  let holdCloses = false;
   const streams: { send: (text: string) => void; end: () => void }[] = [];
   const timers: { run: () => void; ms: number }[] = [];
   const opens: (() => Response | Promise<Response>)[] = [];
@@ -50,6 +52,7 @@ function fixture() {
         if (!holdOpens) return arrive();
         return new Promise((resolve) => held.push(() => resolve(arrive())));
       }
+      if (holdCloses) return new Promise<Response>(() => {});
       if (hub.get(app) === closing) hub.delete(app);
       return new Response(null, { status: 204 });
     },
@@ -75,6 +78,9 @@ function fixture() {
     holdOpens: () => {
       holdOpens = true;
     },
+    holdCloses: () => {
+      holdCloses = true;
+    },
     streams,
     timers,
     opens,
@@ -85,7 +91,12 @@ function fixture() {
     refuseStreams: (status: number) => {
       streamStatus = status;
     },
-    fire: () => timers.shift()?.run(),
+    /** Runs the first timer, or the first one of `ms`. */
+    fire: (ms?: number) => {
+      const index = ms === undefined ? 0 : timers.findIndex((timer) => timer.ms === ms);
+      assert.notEqual(index, -1, `no timer of ${ms} ms`);
+      timers.splice(index, 1)[0]?.run();
+    },
   };
 }
 
@@ -295,7 +306,7 @@ test("an open stuck on a stream that ended does not hold the open on the next st
   await tick();
   f.streams[0]?.end();
   await tick();
-  f.fire();
+  f.fire(retryMs.first);
   await tick();
   f.stream("s2");
   await tick();
@@ -306,6 +317,65 @@ test("an open stuck on a stream that ended does not hold the open on the next st
   for (let step = 0; step < 6; step++) await tick();
   assert.equal(a.live(), f.hub.get("a"));
   assert.ok(a.live());
+});
+
+for (const late of [false, true]) {
+  test(`a close that never answers does not hold the next open of the App${late ? ", when it closes a late open" : ""}`, async () => {
+    const f = fixture();
+    let answer!: (response: Response) => void;
+    if (late) f.opens.push(() => new Promise((resolve) => (answer = resolve)));
+    const first = f.watch("a");
+    await tick();
+    f.stream("s1");
+    await tick();
+    await tick();
+    f.holdCloses();
+    first.stop();
+    const again = f.watch("a");
+    if (late) answer(Response.json({ live: "late" }));
+    for (let step = 0; step < 6; step++) await tick();
+    assert.ok(f.requests.includes(`DELETE /shell/api/apps/a/live/${late ? "late" : "live-1"}`));
+    assert.ok(again.live(), "the App opened again");
+    assert.equal(again.live(), f.hub.get("a"));
+  });
+}
+
+for (const stuck of ["answer", "body"] as const) {
+  test(`an open whose ${stuck} never arrives times out, and the view opens again on a new stream`, async () => {
+    const f = fixture();
+    f.opens.push(() =>
+      stuck === "answer" ? new Promise<Response>(() => {}) : new Response(new ReadableStream(), { status: 200 }),
+    );
+    const a = f.watch("a");
+    await tick();
+    f.stream("s1");
+    for (let step = 0; step < 4; step++) await tick();
+    assert.equal(a.live(), null);
+    // The open may still reach the kernel and replace a newer live view, so the stream and its live views go.
+    f.fire(openTimeoutMs);
+    for (let step = 0; step < 4; step++) await tick();
+    f.fire(retryMs.first);
+    await tick();
+    assert.equal(f.requests.filter((request) => request === "GET /shell/api/live").length, 2);
+    f.events.length = 0;
+    f.stream("s2");
+    for (let step = 0; step < 4; step++) await tick();
+    assert.equal(a.live(), "live-1");
+    assert.equal(a.live(), f.hub.get("a"));
+    assert.deepEqual(f.events, ["reload a"]);
+  });
+}
+
+test("an open that answers in time leaves no timer behind", async () => {
+  // The control of the test above.
+  const f = fixture();
+  const a = f.watch("a");
+  await tick();
+  f.stream("s1");
+  for (let step = 0; step < 4; step++) await tick();
+  assert.equal(a.live(), "live-1");
+  assert.deepEqual(f.timers, []);
+  assert.equal(f.requests.filter((request) => request === "GET /shell/api/live").length, 1);
 });
 
 test("serverEvents reads events split across chunks and skips keepalives", async () => {
