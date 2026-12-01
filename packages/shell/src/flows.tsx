@@ -680,16 +680,25 @@ export function FlowProposalEditor({
         </Alert>
       ) : null}
       {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
-      <Field label="Nombre del flujo" error={nameError} className="flow-proposal-name">
-        <Input
-          value={name}
-          maxLength={256}
-          onChange={(event) => {
-            setName(event.target.value);
-            setNameError(undefined);
-          }}
-        />
-      </Field>
+      <form
+        className="flow-proposal-name"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!busy) void confirm();
+        }}
+      >
+        <Field label="Nombre del flujo" error={nameError}>
+          <Input
+            value={name}
+            maxLength={256}
+            autoComplete="off"
+            onChange={(event) => {
+              setName(event.target.value);
+              setNameError(undefined);
+            }}
+          />
+        </Field>
+      </form>
       <FlowCanvas canvas={canvas} apps={apps} errors={errors} onChange={change} />
     </section>
   );
