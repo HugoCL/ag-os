@@ -62,7 +62,15 @@ export type AuditKind =
   | "blueprint_share.refused"
   | "blueprint_share.install"
   | "live_view.start"
-  | "live_view.end";
+  | "live_view.end"
+  | "flow.create"
+  | "flow.update"
+  | "flow.enable"
+  | "flow.disable"
+  | "flow.run"
+  | "flow.step"
+  | "flow.retry"
+  | "flow.drop";
 export type AuditEvent = {
   orgId: OrgId;
   sequence: number;
@@ -96,6 +104,54 @@ export interface StoreApi {
   auditCheckpoint(): AuditCheckpoint | null;
   verifyAudit(checkpoint?: AuditCheckpoint): { verified: number };
   listObservations(page?: ObservationPage): Observation[];
+}
+
+export type FlowInfo = {
+  id: string;
+  name: string;
+  workspaceId: WorkspaceId;
+  enabled: boolean;
+  version: number;
+};
+
+export type FlowStepView = {
+  id: string;
+  nodeId: string;
+  state: string;
+  invocationId: string | null;
+  attempts: string[];
+  output: JsonValue | null;
+  error: string | null;
+};
+
+export type FlowRunView = {
+  id: string;
+  flowId: string;
+  version: number;
+  state: string;
+  input: JsonValue;
+  steps: FlowStepView[];
+};
+
+export type FlowRunSummary = {
+  id: string;
+  flowId: string;
+  version: number;
+  state: string;
+  createdAt: string;
+};
+
+/** What the owner does with a flow. These calls wait when a run is going. */
+export interface FlowApi {
+  flowCreate(workspaceId: string, name: string, spec: JsonValue): FlowInfo;
+  flowUpdate(flowId: string, spec: JsonValue): FlowInfo;
+  flowEnable(flowId: string, version?: number): Promise<FlowInfo>;
+  flowDisable(flowId: string): FlowInfo;
+  flowRun(flowId: string, input?: JsonValue): Promise<FlowRunView>;
+  flowRuns(flowId: string): FlowRunSummary[];
+  flowShow(runId: string): FlowRunView;
+  flowRetry(runId: string): Promise<FlowRunView>;
+  flowDrop(runId: string): FlowRunView;
 }
 
 /** What a person does with apps that run. These calls wait on a runtime driver. */

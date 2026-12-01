@@ -567,6 +567,78 @@ export const migrations = [
     );
     INSERT INTO change_hash_key VALUES (1, randomblob(32));
   `,
+  `
+    ALTER TABLE app ADD COLUMN requirement_version INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE flow (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+      enabled_version INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id)
+    ) STRICT;
+    CREATE TABLE flow_version (
+      org_id TEXT NOT NULL,
+      flow_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      spec TEXT NOT NULL CHECK (json_valid(spec)),
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, flow_id, version),
+      FOREIGN KEY (org_id, flow_id) REFERENCES flow(org_id, id)
+    ) STRICT;
+    CREATE TABLE flow_run (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      flow_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      workspace_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'blocked', 'done', 'failed')),
+      input TEXT NOT NULL CHECK (json_valid(input)),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, id),
+      FOREIGN KEY (org_id, flow_id, version) REFERENCES flow_version(org_id, flow_id, version),
+      FOREIGN KEY (org_id, workspace_id) REFERENCES workspace(org_id, id)
+    ) STRICT;
+    CREATE INDEX flow_run_by_workspace ON flow_run (org_id, workspace_id, state);
+    CREATE TABLE flow_step (
+      org_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('ready', 'started', 'waiting', 'skipped', 'done', 'failed', 'unknown')),
+      invocation_id TEXT,
+      attempts TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(attempts) AND json_type(attempts) = 'array'),
+      effect_marker INTEGER NOT NULL DEFAULT 0 CHECK (effect_marker IN (0, 1)),
+      restart_retried INTEGER NOT NULL DEFAULT 0 CHECK (restart_retried IN (0, 1)),
+      busy_waits INTEGER NOT NULL DEFAULT 0,
+      not_before INTEGER NOT NULL DEFAULT 0,
+      output TEXT CHECK (output IS NULL OR json_valid(output)),
+      error TEXT,
+      PRIMARY KEY (org_id, id),
+      UNIQUE (org_id, run_id, node_id),
+      FOREIGN KEY (org_id, run_id) REFERENCES flow_run(org_id, id)
+    ) STRICT;
+    CREATE INDEX flow_step_by_run ON flow_step (org_id, run_id, position);
+    CREATE INDEX flow_step_started ON flow_step (state) WHERE state = 'started';
+    CREATE TABLE flow_link (
+      org_id TEXT NOT NULL,
+      upstream_app_id TEXT NOT NULL,
+      downstream_app_id TEXT NOT NULL,
+      flow_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      PRIMARY KEY (org_id, upstream_app_id, downstream_app_id, flow_id),
+      FOREIGN KEY (org_id, upstream_app_id) REFERENCES app(org_id, id),
+      FOREIGN KEY (org_id, downstream_app_id) REFERENCES app(org_id, id),
+      FOREIGN KEY (org_id, flow_id) REFERENCES flow(org_id, id)
+    ) STRICT;
+  `,
 ];
 
 export function transaction<T>(db: DatabaseSync, write: () => T): T {

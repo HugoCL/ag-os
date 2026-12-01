@@ -61,13 +61,18 @@ The kernel keeps one SQLite database for control data. Every table has an `org_i
 | `session`, `api_token` | Browser sessions and tokens for the CLI. | Only a hash of each token is stored. |
 | `workspace` | A group of apps with an owner. | |
 | `bundle`, `bundle_file`, `blob` | Immutable app code. | The bundle id is the SHA-256 of its manifest, in the form below. |
-| `app` | An app instance. | Names its runtime, `isolate` or `container`, and its current bundle. |
+| `app` | An app instance. | Names its runtime, `isolate` or `container`, and its current bundle. `requirement_version` grows when the App's effective requirements grow. |
 | `process` | One run of an app. | States are `starting`, `running`, `stopping`, `stopped`, and `failed`. |
 | `resource` | A thing that a grant points at. | Belongs to one workspace. Has a type, such as `kv` or `sqlite`, and a config. |
 | `grant` | Authority. An app, a binding name, a resource, a method list, and whether writes need approval. | The app and the resource are in the same workspace. Revoking sets `revoked_at`. A binding name is unique per app among live grants. |
 | `action` | A write that waits for approval or was decided. | One reducer owns the states and transitions below. |
 | `observation` | A record of what a process read. | Written with the audit event of the call. Guest reads only. Sharing checks read data requirements, not observations (ADR 0017). |
 | `audit_event` | The append-only log. | Each row stores the hash of the previous row. |
+| `flow` | A workspace-owned flow. | `enabled` selects the one version that runs. Only the workspace owner creates, edits, enables, disables, runs, and reads it. |
+| `flow_version` | One immutable FlowSpec. | Enabling a version records its directed links before the version can run. A link is never removed. |
+| `flow_link` | A directed link from an earlier invoked App to a later `app.invoke`. | The downstream App's effective requirements include the upstream App's. Rows are only added. |
+| `flow_run` | One execution of a flow version. | States are `active`, `paused`, `blocked`, `done`, and `failed`. A paused or blocked run is waiting, not in flight. |
+| `flow_step` | One node of a run. | States are `ready`, `started`, `waiting`, `skipped`, `done`, `failed`, and `unknown`. The row stores each attempt's invocation id and the effect marker. Recovery reads the marker and never the audit log. |
 
 Git history for app code comes later. Migrations for `.scratch/chat-shell/` add chat, draft, sharing, and App Gateway tables. A Blueprint stores a versioned app specification, not a Bundle ID.
 
@@ -236,6 +241,11 @@ The kernel sets these for every process, and a guest cannot raise them. They are
 | Time of one SQL statement, and size of one result | 5 seconds and 1 MiB |
 | Actions in `proposed` for one grant | 100 |
 | One `kv` resource | 1 MiB for one value, and 10,000 keys |
+| Nodes in one flow | 50 |
+| Runs in flight in one workspace | 10 |
+| Waiting runs in one workspace, paused runs included | 100 |
+| Size of one flow step output | 1 MiB |
+| Flow run history | 30 days |
 | SQL worker processes | 4, each with a 256 MiB data limit |
 | Live views of one person, of one app, and of the kernel | 10, 100, and 2,000 |
 | Live view streams of one person | 4, below the 6 connections that HTTP/1.1 allows to one origin |
