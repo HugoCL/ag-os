@@ -47,18 +47,18 @@
   font-size: 0.55em;
   white-space: nowrap;
 }
-.composition-chart {
-  display: block;
-  width: 100%;
-  color: var(--foreground);
+.composition-chart-data {
+  margin-top: var(--space-3);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
 }
-.composition-chart text {
-  fill: currentColor;
-  font-size: 12px;
+.composition-chart-data summary {
+  width: fit-content;
+  cursor: pointer;
 }
-.composition-gridline {
-  fill: none;
-  stroke: var(--border);
+.composition-chart-data summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 .composition-table {
   min-width: 0;
