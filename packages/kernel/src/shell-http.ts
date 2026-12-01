@@ -6,13 +6,15 @@ import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply
 import { type AppId, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
-import { AppBusyError, RefusedError } from "./kernel.ts";
+import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
 import type { createOidc } from "./oidc.ts";
 import { sharedPagePath } from "./recipient-grants.ts";
 import type { appRunner } from "./server.ts";
 import { parseSourceSelection } from "./source-rows.ts";
-import type { Store } from "./store.ts";
+import type { AccessDecision, Store } from "./store.ts";
 
+const APP_UNAVAILABLE = "App no disponible.";
+const SESSION_ENDED = "La sesión ya no es válida.";
 const builtShell = new URL("../../shell/dist/", import.meta.url);
 const media = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2" };
 const maxBytes = 16_384;
@@ -415,14 +417,14 @@ export function createShell(
         const method = appMatch[2] ?? "view";
         if (request.method !== (method === "view" ? "GET" : "POST")) return response.writeHead(405).end();
         const app = appDrafts.app(user, appMatch[1]);
-        if (!app) return sendJson(response, 404, { error: "App no disponible." });
+        if (!app) return sendJson(response, 404, { error: APP_UNAVAILABLE });
         if (appAccess.published(user.orgId, app.id)) return response.writeHead(403).end();
         let args: (string | number | boolean)[] = [];
         if (method !== "view") {
           const body = await readJsonObject(request);
           if (typeof body === "number") return response.writeHead(body).end();
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
-          if (!appDrafts.app(user, app.id)) return sendJson(response, 404, { error: "App no disponible." });
+          if (!appDrafts.app(user, app.id)) return sendJson(response, 404, { error: APP_UNAVAILABLE });
           if (
             method === "toggle" &&
             Object.keys(body).length === 2 &&
@@ -447,10 +449,29 @@ export function createShell(
         }
         try {
           // Rendering is read-only for every actor, the owner included. Writes go only through the POST routes.
-          const result = await run(user, app.id, method, args, { expireWhenIdle: true, readOnly: method === "view" });
+          const result = await run(user, app.id, method, args, {
+            expireWhenIdle: true,
+            readOnly: method === "view",
+            // The session may end, or the App may be published, while the request waits for the App or runs. The
+            // kernel asks again before it starts and before each write, and the denial is the one this route gives.
+            access: (): AccessDecision => {
+              if (!oidc.sessionActive(session)) return { status: "denied", code: "session", message: SESSION_ENDED };
+              if (!appDrafts.app(user, app.id))
+                return { status: "denied", code: "unavailable", message: APP_UNAVAILABLE };
+              if (appAccess.published(user.orgId, app.id)) {
+                return { status: "denied", code: "published", message: "La app está publicada." };
+              }
+              return { status: "allowed", level: "owner" };
+            },
+          });
           if (!oidc.sessionActive(session)) return response.writeHead(401).end();
           return sendJson(response, 200, app.private ? { ...(result as object), private: true } : result);
         } catch (error) {
+          if (error instanceof AccessDeniedError) {
+            if (error.code === "session") return response.writeHead(401).end();
+            if (error.code === "published") return response.writeHead(403).end();
+            return sendJson(response, 404, { error: APP_UNAVAILABLE });
+          }
           if (error instanceof AppBusyError) {
             return sendJson(response, 503, { code: "busy", error: error.message });
           }

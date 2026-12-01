@@ -4,8 +4,9 @@ import type { AppId, JsonValue } from "@ag-os/protocol";
 import { sha256 } from "@ag-os/protocol";
 import type { AppAccess, AppGrant, LinkAttempt, Publication } from "./app-access.ts";
 import { appProviderConfig } from "./app-providers.ts";
-import { AppBusyError, RefusedError, type RunOptions } from "./kernel.ts";
+import { AccessDeniedError, AppBusyError, RefusedError, type RunOptions } from "./kernel.ts";
 import { ATTEMPT_TTL, finishOidc, oidcAttempts, oidcClient, readCookie, startOidc } from "./oidc.ts";
+import type { AccessDecision } from "./store.ts";
 
 const HANDOFF_TTL_MS = 60_000;
 const LOGIN_TTL = 300;
@@ -368,8 +369,18 @@ export function createAppGateway(options: {
       result = await run(current, url.pathname.slice("/.agos/api/".length), args, {
         expireWhenIdle: checklist,
         readOnly: operation.readOnly === true,
+        // The session may end while the request waits for the App or runs. The kernel asks again before it starts and
+        // before each write, and the denial is the one that this route gives.
+        access: (): AccessDecision => {
+          const now = access.authorize(origin, value);
+          if (now === "invalid") return { status: "denied", code: "session", message: "La sesión ya no es válida." };
+          if (now === "not_owner")
+            return { status: "denied", code: "not_owner", message: "No tienes acceso a esta app." };
+          return { status: "allowed", level: "owner" };
+        },
       });
     } catch (error) {
+      if (error instanceof AccessDeniedError) return refuse(error.code === "not_owner" ? 403 : 401, error.code);
       if (error instanceof AppBusyError) {
         return response
           .writeHead(503, { "content-type": "application/json" })

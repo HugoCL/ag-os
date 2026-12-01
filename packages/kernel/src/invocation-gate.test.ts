@@ -652,7 +652,46 @@ test("a person revoked between two writes of one invocation is denied the second
   });
   assert.deepEqual(await call(guest, live.invocation, "get", "a"), { status: "done", value: 1 }, "reads are not asked");
   live.release();
-  await running;
+  // The route's own denial is the answer, even if the App swallowed the refusal of the write.
+  await assert.rejects(running, (error: unknown) => {
+    assert.ok(error instanceof AccessDeniedError);
+    assert.equal(error.code, "access_revoked");
+    return true;
+  });
+});
+
+test("an invocation that is queued as a reader stays one when the decision later says owner", async (t) => {
+  const { start, invoke, parked, call } = fixture(t);
+  const { process, guest } = await start();
+  const holding = invoke(process.id, "hold", { actor: person("user-ana", "user") });
+  const writer = await parked(guest, 1);
+  const queued = invoke(process.id, "hold", {
+    actor: person("user-luz", "reader"),
+    access: () => ({ status: "allowed", level: "owner" }),
+  });
+  writer.release();
+  await holding;
+  const reader = await parked(guest, 2);
+  assert.equal((await call(guest, reader.invocation, "put", "a", 1)).status, "error", "still read-only");
+  reader.release();
+  assert.equal(await queued, "hold");
+  assert.equal(guest.inits, 0, "init did not run for it");
+});
+
+test("a person whose level dropped to user while queued does not run init, and one who is still owner does", async (t) => {
+  const { start, invoke, parked } = fixture(t);
+  const { process, guest } = await start();
+  const holding = invoke(process.id, "hold", { actor: person("user-ana", "user") });
+  const writer = await parked(guest, 1);
+  // The actor was the owner when it queued, and the decision of the route says `user` when it starts.
+  const queued = invoke(process.id, "toggle", { access: () => ({ status: "allowed", level: "user" }) });
+  writer.release();
+  await holding;
+  assert.equal(await queued, "toggle");
+  assert.equal(guest.inits, 0, "the refreshed level does not run init");
+  // Control: the same invoke with a decision of owner runs it.
+  assert.equal(await invoke(process.id, "toggle", { access: () => ({ status: "allowed", level: "owner" }) }), "toggle");
+  assert.equal(guest.inits, 1);
 });
 
 test("the actor of an invoke with no context is the person who holds the scope", async (t) => {

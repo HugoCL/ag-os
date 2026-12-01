@@ -29,7 +29,7 @@ import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
 import { createShell } from "./shell-http.ts";
-import { Store, type StoreOptions } from "./store.ts";
+import { type AccessDecision, Store, type StoreOptions } from "./store.ts";
 
 const MAX_CHALLENGES = 256;
 const CHALLENGE_TTL_MS = 10_000;
@@ -143,7 +143,18 @@ class ControlApi extends RpcTarget implements StoreApi, ProcessApi, IdentityApi 
     return this.#kernel.startApp(this.#scope(), appId);
   }
   invoke(processId: unknown, method: unknown, args: unknown) {
-    return this.#kernel.invoke(this.#scope(), processId, method, args);
+    // The credential may end while the invoke waits for the App. The kernel asks again before it starts and before each
+    // write of the App, and the denial is the message of the credential check.
+    const access = (): AccessDecision => {
+      try {
+        this.#scope();
+        return { status: "allowed", level: "owner" };
+      } catch (error) {
+        const message = error instanceof StoreInputError ? error.message : "La sesión o el token ya no es válido.";
+        return { status: "denied", code: "session", message };
+      }
+    };
+    return this.#kernel.invoke(this.#scope(), processId, method, args, { access });
   }
   stopProcess(processId: unknown) {
     return this.#kernel.stopProcess(this.#scope(), processId);

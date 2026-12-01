@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import type { AppId, IdentityApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import { GuestError } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
@@ -718,4 +718,86 @@ test("a read_only_caller refusal that the App lets propagate reaches the Shell w
   runs.propagateRefusal = false;
   runs.tryWriteWhenReading = false;
   assert.equal((await view()).status, 200, "control: the same view answers when the App writes nothing");
+});
+
+/** Holds an `add` in flight, so that the next write of the App waits in the gate. */
+function holdWrites(t: TestContext) {
+  const release = Promise.withResolvers<void>();
+  runs.hold = release.promise;
+  runs.holding = 0;
+  t.after(() => {
+    runs.hold = undefined;
+    release.resolve();
+  });
+  return release.resolve;
+}
+
+test("the App Gateway asks again for the session when a POST that waited in the gate starts", async (t) => {
+  const g = await setup(t);
+  const first = await g.open(NOTES, OWNER);
+  const second = await g.open(NOTES, OWNER, first.control);
+  const release = holdWrites(t);
+  const post = (cookie: string, text: string) =>
+    g.app(NOTES, "/.agos/api/add", cookie, { method: "POST", origin: NOTES, body: { text } });
+  const writing = post(first.cookie, "lenta");
+  while (runs.holding < 1) await setImmediate();
+  const queued = post(second.cookie, "tarde");
+  await sleep(100);
+  // The session of the queued POST ends while it waits.
+  assert.equal((await g.app(NOTES, "/.agos/logout", second.cookie, { method: "POST", origin: NOTES })).status, 200);
+  release();
+  assert.equal((await queued).status, 401, "the denial of the route, not a write");
+  // Control: a valid session's POST writes.
+  assert.equal((await writing).status, 200);
+  assert.deepEqual(JSON.parse((await g.app(NOTES, "/.agos/api/list", first.cookie)).body), ["lenta"]);
+});
+
+test("the Shell asks again for the session when a POST that waited in the gate starts", async (t) => {
+  const g = await setup(t, { checklist: true, shellApp: true });
+  runs.binding = "ITEMS";
+  t.after(() => {
+    runs.binding = "NOTES";
+  });
+  const first = await g.signIn(OWNER);
+  const second = await g.signIn(OWNER);
+  const path = `/shell/api/apps/${g.shellAppId}`;
+  const post = (cookie: string, text: string) =>
+    g.send(
+      new URL(`${path}/add`, g.control),
+      { cookie, origin: g.control, "content-type": "application/json" },
+      "POST",
+      JSON.stringify({ text }),
+    );
+  const release = holdWrites(t);
+  const writing = post(first, "lenta");
+  while (runs.holding < 1) await setImmediate();
+  const queued = post(second, "tarde");
+  await sleep(100);
+  const out = await g.send(new URL("/auth/logout", g.control), { cookie: second, origin: g.control }, "POST");
+  assert.equal(out.status, 204);
+  release();
+  assert.equal((await queued).status, 401, "the denial of the route, not a write");
+  assert.equal((await writing).status, 200, "control: a valid session's POST writes");
+  // The next write sees the notes: the one of the lapsed session never landed.
+  assert.deepEqual(JSON.parse((await post(first, "fin")).body), ["lenta", "fin"]);
+});
+
+test("RPC asks again for the token when an invoke that waited in the gate starts", async (t) => {
+  const g = await setup(t);
+  const session = await g.open(NOTES, OWNER);
+  const api = (await g.rpc({ cookie: session.control, origin: g.control })) as unknown as Api;
+  const [kept, revoked] = [await api.createApiToken("kept", 600), await api.createApiToken("revoked", 600)];
+  const first = (await g.rpc({ authorization: `Bearer ${kept.token}` })) as unknown as Api;
+  const second = (await g.rpc({ authorization: `Bearer ${revoked.token}` })) as unknown as Api;
+  const { id } = await first.startApp(g.appId as AppId);
+  const release = holdWrites(t);
+  const writing = Promise.resolve(first.invoke(id, "add", ["lenta"]));
+  while (runs.holding < 1) await setImmediate();
+  const queued = Promise.resolve(second.invoke(id, "add", ["tarde"]));
+  await sleep(100);
+  await api.revokeApiToken(revoked.id);
+  release();
+  await assert.rejects(queued, { message: "La sesión o el token ya no es válido." });
+  assert.deepEqual(await writing, ["lenta"], "control: a valid token's invoke writes");
+  assert.deepEqual(await first.invoke(id, "list", []), ["lenta"]);
 });

@@ -110,6 +110,8 @@ type AppProcess = {
 };
 
 export type RunOptions = {
+  /** The decision of the route. See `InvocationContext.access`. */
+  access?: (() => AccessDecision) | undefined;
   /** Stop the process after a minute with no invocation, as the Shell and the App Gateway do. */
   expireWhenIdle?: boolean;
   /** Run a view: no write goes through, the owner's included. */
@@ -314,8 +316,17 @@ export class Kernel {
     // `init` belongs to the lifecycle. Called by name it would run again, under a caller and with arguments.
     if (method === INIT) throw new RefusedError("reserved_method", "El método init está reservado para el kernel.");
     const { org } = scopeOf(scope);
-    const actor = context.actor ?? actorOf(running.scope);
+    let actor = context.actor ?? actorOf(running.scope);
     let readOnly = isReadOnly(actor, context.readOnly);
+    // The first denial of the route, at the start or before a write. It outlasts the App, which may swallow a refusal.
+    let lapsed: AccessDeniedError | undefined;
+    const access =
+      context.access &&
+      (() => {
+        const decision = (context.access as () => AccessDecision)();
+        if (decision.status === "denied") lapsed ??= new AccessDeniedError(decision.code, decision.message);
+        return decision;
+      });
     const wait = this.#store.gateWait(org, waiterOf(actor), running.limits.invokeMs);
     let release: GateRelease;
     try {
@@ -326,11 +337,21 @@ export class Kernel {
     try {
       // The process may have ended while the invocation waited.
       if (this.#running.get(running.info.id) !== running) throw new StoreInputError("Proceso no disponible.");
-      const decision = context.access?.();
-      if (decision?.status === "denied") throw new AccessDeniedError(decision.code, decision.message);
-      readOnly ||= decision?.level === "reader";
-      if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
-      return await this.#guest(running, { actor, readOnly, access: context.access }, method, parsed.value);
+      const decision = access?.();
+      if (lapsed) throw lapsed;
+      // The level of now decides, but only toward less: an invocation that took the gate as a reader stays one.
+      if (decision?.status === "allowed" && actor.kind === "person") actor = { ...actor, level: decision.level };
+      readOnly ||= isReadOnly(actor);
+      let result: JsonValue;
+      try {
+        if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
+        result = await this.#guest(running, { actor, readOnly, access }, method, parsed.value);
+      } catch (error) {
+        // A timeout is the driver's and ends the process whatever the person's access.
+        throw error instanceof InvokeTimeoutError ? error : (lapsed ?? error);
+      }
+      if (lapsed) throw lapsed;
+      return result;
     } finally {
       release();
     }
@@ -444,7 +465,10 @@ export class Kernel {
     let id: ProcessId | undefined;
     try {
       id = await running.id;
-      return await this.invoke(identity, id, method, args, { readOnly: options.readOnly === true });
+      return await this.invoke(identity, id, method, args, {
+        readOnly: options.readOnly === true,
+        access: options.access,
+      });
     } catch (error) {
       // A start that failed, or a process that ended, is forgotten so that the next call starts another.
       if (id === undefined || !this.#running.has(id)) forget(running);
