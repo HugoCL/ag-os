@@ -1,18 +1,22 @@
 import { useState } from "react";
+import { constantField, constantInput, delayDraft, delayField, switchWatch, watchListField } from "./flow-editing.ts";
 import {
   ancestors,
   type Canvas,
+  type ConstantType,
   comparisons,
   connect,
-  constantDraft,
   constantTypes,
-  constantValue,
+  discardDrafts,
   disconnect,
+  draftOf,
+  type FieldDraft,
   type FlowApp,
   type FlowArgument,
   type FlowNode,
   type FlowReference,
   idProblem,
+  invalidDrafts,
   isTriggerKind,
   type Json,
   kinds,
@@ -21,13 +25,19 @@ import {
   removeNode,
   renameNode,
   replaceNode,
+  setDraft,
   setTrigger,
+  shiftDrafts,
   successors,
   triggerKinds,
 } from "./flow-model.ts";
 import { Alert, Button, Dialog, Field, Icon, Input, Select } from "./ui";
 
 const OTHER_METHOD = "\u0000otro";
+
+/** Changes a node, and with `drafts` the drafts of its fields, in one canvas change. */
+type Edit = (node: FlowNode, drafts?: (canvas: Canvas) => Canvas) => void;
+type ConstantText = { type: ConstantType; text: string };
 
 /** A node's settings, in a sheet over the canvas. */
 export function NodePanel({
@@ -53,7 +63,7 @@ export function NodePanel({
   const [linkTo, setLinkTo] = useState<string>();
   const [linkError, setLinkError] = useState<string>();
   const problem = idProblem(canvas.spec, node.id, name);
-  const update = (next: FlowNode) => onChange(replaceNode(canvas, next), node.id);
+  const update: Edit = (next, drafts = (same) => same) => onChange(drafts(replaceNode(canvas, next)), node.id);
   const readable = [...ancestors(canvas.spec, node.id)];
   const next = successors(canvas.spec, node.id);
   const candidates = canvas.spec.nodes.filter(
@@ -105,6 +115,19 @@ export function NodePanel({
           />
         </Field>
         <NodeFields node={node} apps={apps} canvas={canvas} readable={readable} onChange={update} />
+        {invalidDrafts(canvas).has(node.id) ? (
+          <Alert
+            tone="warning"
+            action={
+              <Button size="sm" variant="outline" onClick={() => onChange(discardDrafts(canvas, node.id))}>
+                Descartar
+              </Button>
+            }
+          >
+            Un valor no es válido. El flujo guarda el último valor válido cuando lo corriges, o puedes descartar lo que
+            escribiste.
+          </Alert>
+        ) : null}
         <fieldset className="flow-group">
           <legend className="ag-label">Pasos siguientes</legend>
           {next.length ? (
@@ -178,7 +201,7 @@ function NodeFields({
   apps: FlowApp[];
   canvas: Canvas;
   readable: string[];
-  onChange: (node: FlowNode) => void;
+  onChange: Edit;
 }) {
   const triggerSelect = (
     <Field label="Tipo de disparador">
@@ -220,6 +243,8 @@ function NodeFields({
       );
     case "trigger.change": {
       const { watch } = node;
+      // Keyed by the kind it watches, so a switch does not leave the other kind's text in a reused input.
+      const listField = watchListField(watch);
       const list = (value: string) =>
         value
           .split(",")
@@ -235,15 +260,7 @@ function NodeFields({
                 { value: "kv", label: "Claves de un recurso kv" },
                 { value: "sqlite", label: "Tablas de una app" },
               ]}
-              onValueChange={(kind) =>
-                onChange({
-                  ...node,
-                  watch:
-                    kind === "kv"
-                      ? { kind: "kv", resourceId: "", keys: ["items"] }
-                      : { kind: "sqlite", appId: apps[0]?.id ?? "", tables: ["items"] },
-                })
-              }
+              onValueChange={(kind) => onChange(switchWatch(node, kind, apps))}
             />
           </Field>
           {watch.kind === "kv" ? (
@@ -260,9 +277,10 @@ function NodeFields({
                   }
                 />
               </Field>
-              <Field label="Claves" hint="Separadas por comas.">
+              <Field label={listField.label} hint="Separadas por comas.">
                 <Input
-                  defaultValue={watch.keys.join(", ")}
+                  key={listField.key}
+                  defaultValue={listField.text}
                   onChange={(event) => onChange({ ...node, watch: { ...watch, keys: list(event.target.value) } })}
                 />
               </Field>
@@ -274,9 +292,10 @@ function NodeFields({
                 value={watch.appId}
                 onChange={(appId) => onChange({ ...node, watch: { ...watch, appId } })}
               />
-              <Field label="Tablas" hint="Separadas por comas.">
+              <Field label={listField.label} hint="Separadas por comas.">
                 <Input
-                  defaultValue={watch.tables.join(", ")}
+                  key={listField.key}
+                  defaultValue={listField.text}
                   onChange={(event) => onChange({ ...node, watch: { ...watch, tables: list(event.target.value) } })}
                 />
               </Field>
@@ -286,11 +305,11 @@ function NodeFields({
       );
     }
     case "app.invoke":
-      return <InvokeFields node={node} apps={apps} readable={readable} onChange={onChange} />;
+      return <InvokeFields node={node} apps={apps} canvas={canvas} readable={readable} onChange={onChange} />;
     case "branch":
       return <BranchFields node={node} canvas={canvas} readable={readable} onChange={onChange} />;
     case "delay":
-      return <DelayField node={node} onChange={onChange} />;
+      return <DelayField node={node} draft={draftOf(canvas, node.id, "minutes")} onChange={onChange} />;
     case "approval":
       return (
         <p className="ag-hint">
@@ -303,30 +322,29 @@ function NodeFields({
 
 function DelayField({
   node,
+  draft,
   onChange,
 }: {
   node: Extract<FlowNode, { kind: "delay" }>;
-  onChange: (node: FlowNode) => void;
+  draft: FieldDraft | undefined;
+  onChange: Edit;
 }) {
-  const [text, setText] = useState(String(node.minutes));
-  const minutes = Number(text);
-  const invalid = !Number.isInteger(minutes) || minutes < MIN_DELAY || minutes > MAX_DELAY;
+  const [typed, setTyped] = useState<string>();
   return (
-    <Field
-      label="Minutos de espera"
-      hint="De 1 minuto a 30 días (43 200 minutos)."
-      error={invalid ? "Escribe un número entero de 1 a 43 200." : undefined}
-    >
+    <Field label="Minutos de espera" hint="De 1 minuto a 30 días (43 200 minutos)." error={draft?.error}>
       <Input
         type="number"
         inputMode="numeric"
         min={MIN_DELAY}
         max={MAX_DELAY}
-        value={text}
+        value={delayField(draft, typed, node.minutes)}
         onChange={(event) => {
-          setText(event.target.value);
-          const value = Number(event.target.value);
-          if (event.target.value.trim() && Number.isFinite(value)) onChange({ ...node, minutes: value });
+          const text = event.target.value;
+          setTyped(text);
+          const result = delayDraft(text);
+          onChange("minutes" in result ? { ...node, minutes: result.minutes } : node, (canvas) =>
+            setDraft(canvas, node.id, "minutes", "error" in result ? { text, error: result.error } : undefined),
+          );
         }}
       />
     </Field>
@@ -363,20 +381,24 @@ function AppPicker({ apps, value, onChange }: { apps: FlowApp[]; value: string; 
 function InvokeFields({
   node,
   apps,
+  canvas,
   readable,
   onChange,
 }: {
   node: Extract<FlowNode, { kind: "app.invoke" }>;
   apps: FlowApp[];
+  canvas: Canvas;
   readable: string[];
-  onChange: (node: FlowNode) => void;
+  onChange: Edit;
 }) {
   const methods = apps.find((app) => app.id === node.appId)?.methods;
   const known = methods?.find((method) => method.name === node.method);
   const [typing, setTyping] = useState(Boolean(node.method) && !known);
   const params = known?.params ?? [];
-  const setArgument = (index: number, value: FlowArgument) =>
-    onChange({ ...node, arguments: node.arguments.map((item, at) => (at === index ? value : item)) });
+  const setArgument = (index: number, value: FlowArgument, draft?: FieldDraft) =>
+    onChange({ ...node, arguments: node.arguments.map((item, at) => (at === index ? value : item)) }, (next) =>
+      setDraft(next, node.id, `arguments.${index}`, draft),
+    );
 
   return (
     <>
@@ -435,12 +457,21 @@ function InvokeFields({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => onChange({ ...node, arguments: node.arguments.filter((_, at) => at !== index) })}
+                onClick={() =>
+                  onChange({ ...node, arguments: node.arguments.filter((_, at) => at !== index) }, (next) =>
+                    shiftDrafts(next, node.id, "arguments", index),
+                  )
+                }
               >
                 Quitar
               </Button>
             </div>
-            <ArgumentEditor value={item} readable={readable} onChange={(value) => setArgument(index, value)} />
+            <ArgumentEditor
+              value={item}
+              draft={draftOf(canvas, node.id, `arguments.${index}`)}
+              readable={readable}
+              onChange={(value, draft) => setArgument(index, value, draft)}
+            />
           </div>
         ))}
         <Button
@@ -500,51 +531,50 @@ function ReferenceEditor({
   );
 }
 
-function ConstantEditor({ value, onChange }: { value: unknown; onChange: (value: Json) => void }) {
-  const [draft, setDraft] = useState(() => constantDraft(value));
-  const parsed = constantValue(draft.type, draft.text);
-  // The list above can shift, as when an earlier argument is removed. A valid draft that no longer matches its value
-  // takes the value's form again; an invalid draft is still being typed and stays.
-  if (parsed !== undefined && JSON.stringify(parsed) !== JSON.stringify(value)) setDraft(constantDraft(value));
-  const set = (next: typeof draft) => {
-    setDraft(next);
-    const result = constantValue(next.type, next.text);
-    if (result !== undefined) onChange(result);
+function ConstantEditor({
+  value,
+  draft,
+  onInput,
+}: {
+  value: unknown;
+  draft: FieldDraft | undefined;
+  onInput: (input: { value: Json } | { draft: FieldDraft }) => void;
+}) {
+  const [typed, setTyped] = useState<ConstantText>();
+  const shown = constantField(draft, typed, value);
+  const set = (next: ConstantText) => {
+    setTyped(next);
+    onInput(constantInput(next));
   };
   return (
     <div className="flow-constant">
       <Field label="Tipo">
         <Select
-          value={draft.type}
+          value={shown.type}
           options={constantTypes}
           onValueChange={(type) =>
-            set({ type: type as typeof draft.type, text: type === "boolean" ? "true" : type === "number" ? "0" : "" })
+            set({ type: type as ConstantType, text: type === "boolean" ? "true" : type === "number" ? "0" : "" })
           }
         />
       </Field>
-      {draft.type === "boolean" ? (
+      {shown.type === "boolean" ? (
         <Field label="Valor">
           <Select
-            value={draft.text}
+            value={shown.text}
             options={[
               { value: "true", label: "Sí" },
               { value: "false", label: "No" },
             ]}
-            onValueChange={(text) => set({ ...draft, text })}
+            onValueChange={(text) => set({ ...shown, text })}
           />
         </Field>
       ) : (
-        <Field
-          label="Valor"
-          error={
-            parsed === undefined ? (draft.type === "number" ? "Escribe un número." : "Escribe JSON válido.") : undefined
-          }
-        >
+        <Field label="Valor" error={draft?.error}>
           <Input
-            value={draft.text}
-            className={draft.type === "json" ? "flow-mono" : undefined}
-            inputMode={draft.type === "number" ? "decimal" : undefined}
-            onChange={(event) => set({ ...draft, text: event.target.value })}
+            value={shown.text}
+            className={shown.type === "json" ? "flow-mono" : undefined}
+            inputMode={shown.type === "number" ? "decimal" : undefined}
+            onChange={(event) => set({ type: shown.type, text: event.target.value })}
           />
         </Field>
       )}
@@ -554,12 +584,14 @@ function ConstantEditor({ value, onChange }: { value: unknown; onChange: (value:
 
 function ArgumentEditor({
   value,
+  draft,
   readable,
   onChange,
 }: {
   value: FlowArgument;
+  draft: FieldDraft | undefined;
   readable: string[];
-  onChange: (value: FlowArgument) => void;
+  onChange: (value: FlowArgument, draft?: FieldDraft) => void;
 }) {
   const constant = "constant" in value;
   return (
@@ -575,7 +607,13 @@ function ArgumentEditor({
         />
       </Field>
       {constant ? (
-        <ConstantEditor value={value.constant} onChange={(next) => onChange({ constant: next })} />
+        <ConstantEditor
+          value={value.constant}
+          draft={draft}
+          onInput={(input) =>
+            onChange("value" in input ? { constant: input.value } : value, "draft" in input ? input.draft : undefined)
+          }
+        />
       ) : (
         <ReferenceEditor value={value} readable={readable} onChange={onChange} />
       )}
@@ -592,12 +630,15 @@ function BranchFields({
   node: Extract<FlowNode, { kind: "branch" }>;
   canvas: Canvas;
   readable: string[];
-  onChange: (node: FlowNode) => void;
+  onChange: Edit;
 }) {
   const targets = successors(canvas.spec, node.id);
   const targetOptions = targets.map((id) => ({ value: id, label: id }));
-  const setCase = (index: number, item: (typeof node.cases)[number]) =>
-    onChange({ ...node, cases: node.cases.map((current, at) => (at === index ? item : current)) });
+  /** `draft` sets the draft of the case's value, `null` clears it, and `undefined` leaves it as it is. */
+  const setCase = (index: number, item: (typeof node.cases)[number], draft?: FieldDraft | null) =>
+    onChange({ ...node, cases: node.cases.map((current, at) => (at === index ? item : current)) }, (next) =>
+      draft === undefined ? next : setDraft(next, node.id, `cases.${index}.value`, draft ?? undefined),
+    );
   const { default: fallback, ...rest } = node;
   return (
     <>
@@ -642,7 +683,12 @@ function BranchFields({
             <ConstantEditor
               key={item.compare}
               value={item.value}
-              onChange={(value) => setCase(index, { ...item, value })}
+              draft={draftOf(canvas, node.id, `cases.${index}.value`)}
+              onInput={(input) =>
+                "value" in input
+                  ? setCase(index, { ...item, value: input.value }, null)
+                  : setCase(index, item, input.draft)
+              }
             />
           )}
           <Field label="Ir a">
@@ -656,7 +702,11 @@ function BranchFields({
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => onChange({ ...node, cases: node.cases.filter((_, at) => at !== index) })}
+            onClick={() =>
+              onChange({ ...node, cases: node.cases.filter((_, at) => at !== index) }, (next) =>
+                shiftDrafts(next, node.id, "cases", index),
+              )
+            }
           >
             Quitar el caso {index + 1}
           </Button>

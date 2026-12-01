@@ -20,8 +20,15 @@ export type Point = { x: number; y: number };
  * A flow on the canvas: the spec the kernel saves, and where each node sits for this viewer. Every dictionary keyed by
  * a node id is a Map, because an id such as `__proto__` is valid in the kernel and breaks a plain object.
  */
-export type Canvas = { spec: FlowSpec; positions: ReadonlyMap<string, Point> };
+export type Canvas = { spec: FlowSpec; positions: ReadonlyMap<string, Point>; drafts?: Drafts };
 type Positions = Canvas["positions"];
+/**
+ * What the owner typed in a field that does not hold a valid value yet, by node id and then by field: `minutes`,
+ * `arguments.0`, `cases.1.value`. The spec keeps the last valid value, so a draft blocks saving until it is fixed or
+ * discarded.
+ */
+export type FieldDraft = { text: string; type?: ConstantType; error: string };
+export type Drafts = ReadonlyMap<string, ReadonlyMap<string, FieldDraft>>;
 export type FlowApp = { id: string; name: string; methods?: { name: string; params: string[] }[] };
 
 export const NODE_WIDTH = 216;
@@ -235,7 +242,7 @@ export function addNode(canvas: Canvas, kind: NodeKind, wanted?: string): { canv
     edges: after === undefined ? canvas.spec.edges : [...canvas.spec.edges, { from: after, to: id }],
   };
   const positions = new Map(canvas.positions).set(id, freeSpot(canvas.positions, near));
-  return { canvas: { spec, positions }, id };
+  return { canvas: { ...canvas, spec, positions }, id };
 }
 
 /** Swaps the kind of the flow's trigger and keeps its id and its edges. */
@@ -272,7 +279,9 @@ export function removeNode(canvas: Canvas, id: string): Canvas {
   });
   const positions = new Map(canvas.positions);
   positions.delete(id);
-  return { spec, positions };
+  const drafts = new Map(canvas.drafts);
+  drafts.delete(id);
+  return { spec, positions, drafts };
 }
 
 /** Connects two nodes, or says in Spanish why not. The kernel still checks the graph on save. */
@@ -332,7 +341,9 @@ export function renameNode(canvas: Canvas, from: string, to: string): Canvas {
     }
   });
   const positions = new Map([...canvas.positions].map(([id, point]) => [swap(id), point]));
+  const drafts = new Map([...(canvas.drafts ?? [])].map(([id, fields]) => [swap(id), fields]));
   return {
+    drafts,
     spec: {
       ...canvas.spec,
       nodes,
@@ -590,3 +601,57 @@ export const triggerLabels: Record<string, string> = {
   "trigger.schedule": "Horario",
   "trigger.change": "Cambio de datos",
 };
+
+/** The draft of one field, or `undefined` when the field holds a valid value. */
+export const draftOf = (canvas: Canvas, nodeId: string, field: string) => canvas.drafts?.get(nodeId)?.get(field);
+
+/** Sets or clears the draft of one field. */
+export function setDraft(canvas: Canvas, nodeId: string, field: string, draft: FieldDraft | undefined): Canvas {
+  const fields = new Map(canvas.drafts?.get(nodeId));
+  if (draft) fields.set(field, draft);
+  else fields.delete(field);
+  const drafts = new Map(canvas.drafts);
+  if (fields.size) drafts.set(nodeId, fields);
+  else drafts.delete(nodeId);
+  return { ...canvas, drafts };
+}
+
+/**
+ * After the item at `removed` of a positional list (`arguments`, `cases`) is removed, its drafts go and the drafts of
+ * the items after it move up one place.
+ */
+export function shiftDrafts(canvas: Canvas, nodeId: string, list: string, removed: number): Canvas {
+  const current = canvas.drafts?.get(nodeId);
+  if (!current) return canvas;
+  const pattern = new RegExp(`^${list}\\.(\\d+)(.*)$`, "u");
+  const fields = new Map<string, FieldDraft>();
+  for (const [field, draft] of current) {
+    const match = field.match(pattern);
+    const index = match ? Number(match[1]) : undefined;
+    if (index === undefined) fields.set(field, draft);
+    else if (index > removed) fields.set(`${list}.${index - 1}${match?.[2] ?? ""}`, draft);
+    else if (index < removed) fields.set(field, draft);
+  }
+  const drafts = new Map(canvas.drafts);
+  if (fields.size) drafts.set(nodeId, fields);
+  else drafts.delete(nodeId);
+  return { ...canvas, drafts };
+}
+
+/** The nodes with a draft, each with the message its node shows. */
+export function invalidDrafts(canvas: Canvas): Map<string, string> {
+  const nodes = new Set(canvas.spec.nodes.map((node) => node.id));
+  return new Map(
+    [...(canvas.drafts ?? [])]
+      .filter(([id, fields]) => fields.size && nodes.has(id))
+      .map(([id]) => [id, "Corrige o descarta el valor no válido de este paso."]),
+  );
+}
+
+/** Drops the drafts of one node, or of every node, so each field shows the value the spec keeps. */
+export function discardDrafts(canvas: Canvas, nodeId?: string): Canvas {
+  if (nodeId === undefined) return { ...canvas, drafts: new Map() };
+  const drafts = new Map(canvas.drafts);
+  drafts.delete(nodeId);
+  return { ...canvas, drafts };
+}

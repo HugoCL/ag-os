@@ -1,15 +1,18 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import { type Detail, type RunDetail, request } from "./flow-api.ts";
+import { afterSave, exclusive, parseRunInput, runTarget, unsaved } from "./flow-editing.ts";
 import {
   addNode,
   blame,
   type Canvas,
+  discardDrafts,
   edgeLabel,
   emptySpec,
   type FlowApp,
   type FlowNode,
-  isTriggerKind,
+  type FlowSpec,
+  invalidDrafts,
   keyMove,
   kinds,
   moveNode,
@@ -45,18 +48,29 @@ function saveLayout(flowId: string, positions: Canvas["positions"]) {
     localStorage.setItem(layoutKey(flowId), serializeLayout(positions));
   } catch {}
 }
+
 const enabledInfo = (enabled: boolean): StateInfo =>
   enabled
     ? { label: "Activo", icon: "circle-check", tone: "success" }
     : { label: "Inactivo", icon: "circle-dot", tone: "neutral" };
 
-/** The flows of one workspace and the way to start a new one. */
-export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; onOpen: (flowId: string) => void }) {
+/**
+ * The flows of one workspace and the way to start a new one. With no workspace yet, a new flow provisions the
+ * personal one, as a first chat does, and `onOpen` names it so the Shell selects it.
+ */
+export function FlowList({
+  workspaceId,
+  onOpen,
+}: {
+  workspaceId: string | null;
+  onOpen: (flowId: string, workspaceId: string) => void;
+}) {
   const [flows, setFlows] = useState<FlowInfo[] | "failed">();
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [nameError, setNameError] = useState<string>();
   const [pending, setPending] = useState(false);
+  const creation = useRef(false);
   const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
 
   useEffect(() => {
@@ -69,22 +83,23 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
     };
   }, [query]);
 
-  async function create() {
-    if (!name.trim()) {
-      setNameError("Escribe un nombre para el flujo.");
-      return;
-    }
-    if (!workspaceId) return;
-    setPending(true);
-    const result = await request<Detail>("/shell/api/flows", "POST", {
-      workspaceId,
-      name: name.trim(),
-      spec: emptySpec(),
+  // The button and Enter in the form both create, so one guard covers both.
+  const create = () =>
+    exclusive(creation, async () => {
+      if (!name.trim()) {
+        setNameError("Escribe un nombre para el flujo.");
+        return;
+      }
+      setPending(true);
+      const result = await request<Detail>("/shell/api/flows", "POST", {
+        ...(workspaceId ? { workspaceId } : {}),
+        name: name.trim(),
+        spec: emptySpec(),
+      });
+      setPending(false);
+      if (result.ok) onOpen(result.data.flow.id, result.data.flow.workspaceId);
+      else setNameError(result.error ?? "No se pudo crear el flujo.");
     });
-    setPending(false);
-    if (result.ok) onOpen(result.data.flow.id);
-    else setNameError(result.error ?? "No se pudo crear el flujo.");
-  }
 
   return (
     <section className="flows" aria-labelledby="flows-heading">
@@ -96,7 +111,7 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
             aprobación.
           </p>
         </div>
-        <Button icon="plus" onClick={() => setCreating(true)} disabled={!workspaceId}>
+        <Button icon="plus" onClick={() => setCreating(true)}>
           Nuevo flujo
         </Button>
       </header>
@@ -118,7 +133,7 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
                 onClick={(event) => {
                   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                   event.preventDefault();
-                  onOpen(flow.id);
+                  onOpen(flow.id, flow.workspaceId);
                 }}
               >
                 <span className="flow-row-name">{flow.name}</span>
@@ -142,7 +157,7 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
             <Button variant="ghost" onClick={() => setCreating(false)}>
               Cancelar
             </Button>
-            <Button loading={pending} onClick={() => void create()}>
+            <Button loading={pending} disabled={pending} onClick={() => void create()}>
               Crear flujo
             </Button>
           </>
@@ -170,8 +185,16 @@ export function FlowList({ workspaceId, onOpen }: { workspaceId: string | null; 
   );
 }
 
-/** One flow: its canvas and its runs. */
-export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => void }) {
+/** One flow: its canvas and its runs. `onUnsavedChange` lets the Shell ask before it navigates away. */
+export function FlowEditor({
+  flowId,
+  onBack,
+  onUnsavedChange,
+}: {
+  flowId: string;
+  onBack: () => void;
+  onUnsavedChange?: (unsaved: boolean) => void;
+}) {
   const [detail, setDetail] = useState<Detail | "failed" | "missing">();
   const [apps, setApps] = useState<FlowApp[]>([]);
   const [canvas, setCanvas] = useState<Canvas>();
@@ -183,6 +206,12 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   const [tab, setTab] = useState("canvas");
   const [openRun, setOpenRun] = useState<string>();
   const [runsVersion, setRunsVersion] = useState(0);
+  // The spec of the enabled version when it is older than the latest saved one.
+  const [enabledSpec, setEnabledSpec] = useState<{ version: number; spec: FlowSpec }>();
+  const [asking, setAsking] = useState(false);
+  const [input, setInput] = useState("");
+  const [inputError, setInputError] = useState<string>();
+  const running = useRef(false);
 
   const adopt = useCallback(
     (next: Detail) => {
@@ -215,17 +244,34 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
     };
   }, [flowId, adopt]);
 
+  const older =
+    detail && typeof detail === "object" && detail.flow.enabled && detail.flow.version !== detail.latest
+      ? detail.flow.version
+      : undefined;
+  useEffect(() => {
+    if (older === undefined) return;
+    let cancelled = false;
+    void request<Detail>(`/shell/api/flows/${flowId}?version=${older}`).then((result) => {
+      if (!cancelled && result.ok) setEnabledSpec({ version: result.data.version, spec: result.data.spec });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [flowId, older]);
+
   useEffect(() => {
     if (canvas) saveLayout(flowId, canvas.positions);
   }, [flowId, canvas]);
 
-  const unsaved = canvas !== undefined && JSON.stringify(canvas.spec) !== saved;
+  const dirty = canvas !== undefined && unsaved(canvas, saved);
   useEffect(() => {
-    if (!unsaved) return;
+    onUnsavedChange?.(dirty);
+    if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [unsaved]);
+  }, [dirty, onUnsavedChange]);
+  useEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 
   if (detail === "missing" || detail === "failed") {
     return (
@@ -245,8 +291,8 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   }
 
   const { flow } = detail;
-  const dirty = unsaved;
-  const trigger = canvas.spec.nodes.find((node) => isTriggerKind(node.kind));
+  const invalid = invalidDrafts(canvas);
+  const target = runTarget(detail, enabledSpec?.version === flow.version ? enabledSpec.spec : undefined);
   const staleVersion = flow.enabled && detail.latest > flow.version;
 
   function change(next: Canvas, touched?: string) {
@@ -260,19 +306,25 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   }
 
   async function save() {
-    if (!canvas) return;
+    if (!canvas || invalidDrafts(canvas).size) return;
+    const sent = canvas.spec;
+    const sentText = JSON.stringify(sent);
     setBusy("save");
     setFlowError(undefined);
-    const result = await request<Detail>(`/shell/api/flows/${flowId}`, "PATCH", { spec: canvas.spec });
+    const result = await request<Detail>(`/shell/api/flows/${flowId}`, "PATCH", { spec: sent });
     setBusy(undefined);
     if (result.ok) {
-      adopt(result.data);
+      const next = result.data;
+      setDetail(next);
+      setSaved(JSON.stringify(next.spec));
+      // Edits made while the save was pending stay, and keep the flow unsaved.
+      setCanvas((current) => current && afterSave(sentText, current, next.spec));
       setErrors(new Map());
-      setNotice(`Guardado como versión ${result.data.latest}.`);
+      setNotice(`Guardado como versión ${next.latest}.`);
       return;
     }
     const message = result.error ?? "No se pudo guardar el flujo.";
-    const nodes = blame(canvas.spec, message, new Set(apps.map(({ id }) => id)));
+    const nodes = blame(sent, message, new Set(apps.map(({ id }) => id)));
     setErrors(new Map(nodes.map((id) => [id, message])));
     setFlowError(nodes.length ? "El flujo no se guardó. Revisa los pasos marcados." : message);
   }
@@ -288,19 +340,26 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
     } else setFlowError(result.error ?? "No se pudo cambiar el flujo.");
   }
 
-  async function run() {
-    setBusy("run");
-    setFlowError(undefined);
-    const result = await request<RunDetail>(`/shell/api/flows/${flowId}/run`, "POST");
-    setBusy(undefined);
-    if (!result.ok) {
-      setFlowError(result.error ?? "No se pudo ejecutar el flujo.");
-      return;
-    }
-    setOpenRun(result.data.run.id);
-    setRunsVersion((value) => value + 1);
-    setTab("runs");
-  }
+  const run = () =>
+    exclusive(running, async () => {
+      const parsed = parseRunInput(input);
+      if (!parsed.ok) {
+        setInputError(parsed.error);
+        return;
+      }
+      setBusy("run");
+      setFlowError(undefined);
+      const result = await request<RunDetail>(`/shell/api/flows/${flowId}/run`, "POST", { input: parsed.value });
+      setBusy(undefined);
+      setAsking(false);
+      if (!result.ok) {
+        setFlowError(result.error ?? "No se pudo ejecutar el flujo.");
+        return;
+      }
+      setOpenRun(result.data.run.id);
+      setRunsVersion((value) => value + 1);
+      setTab("runs");
+    });
 
   return (
     <section className="flows flow-editor" aria-labelledby="flow-heading">
@@ -331,7 +390,8 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           <Button
             variant={dirty ? "default" : "outline"}
             loading={busy === "save"}
-            disabled={!dirty}
+            disabled={!dirty || invalid.size > 0 || busy === "save"}
+            title={invalid.size ? "Corrige o descarta los valores no válidos para guardar." : undefined}
             onClick={() => void save()}
           >
             Guardar
@@ -345,21 +405,52 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
               Activar
             </Button>
           )}
-          {trigger?.kind === "trigger.manual" ? (
+          {target?.manual ? (
             <Button
               variant="outline"
               icon="play"
               loading={busy === "run"}
-              aria-disabled={!flow.enabled || undefined}
-              title={flow.enabled ? undefined : "Activa el flujo para ejecutarlo."}
-              onClick={() => void run()}
+              disabled={busy === "run"}
+              aria-disabled={!target.enabled || undefined}
+              aria-describedby="flow-run-version"
+              title={target.enabled ? undefined : "Activa el flujo para ejecutarlo."}
+              onClick={() => {
+                if (!target.enabled) {
+                  setFlowError("Activa el flujo para ejecutarlo.");
+                  return;
+                }
+                setInputError(undefined);
+                setAsking(true);
+              }}
             >
               Ejecutar
             </Button>
           ) : null}
         </div>
       </header>
+      {target?.manual ? (
+        <p className="ag-hint flow-run-version" id="flow-run-version">
+          {target.enabled
+            ? `Ejecuta la versión ${target.version}.`
+            : `Activa el flujo para ejecutarlo. Ejecutará la versión ${target.version}.`}
+          {dirty && target.enabled ? " Los cambios sin guardar no se ejecutan." : ""}
+        </p>
+      ) : null}
       {flowError ? <Alert tone="destructive">{flowError}</Alert> : null}
+      {invalid.size ? (
+        <Alert
+          tone="warning"
+          action={
+            <Button size="sm" variant="outline" onClick={() => change(discardDrafts(canvas))}>
+              Descartar los valores no válidos
+            </Button>
+          }
+        >
+          {invalid.size === 1
+            ? "Un paso tiene un valor no válido. Corrígelo o descártalo para guardar."
+            : `${invalid.size} pasos tienen valores no válidos. Corrígelos o descártalos para guardar.`}
+        </Alert>
+      ) : null}
       {notice ? (
         <p className="ag-hint flow-notice" role="status">
           {notice}
@@ -378,9 +469,47 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
           cuando la actives.
         </Alert>
       ) : null}
-      {!flow.enabled && trigger?.kind === "trigger.manual" ? (
-        <p className="ag-hint">Activa el flujo para ejecutarlo.</p>
-      ) : null}
+      <Dialog
+        open={asking}
+        onOpenChange={(open) => {
+          if (!open && busy !== "run") setAsking(false);
+        }}
+        title={`Ejecutar la versión ${target?.version ?? flow.version}`}
+        description="Los pasos pueden leer esta entrada con «Entrada del flujo». Déjala vacía para no enviar nada."
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" disabled={busy === "run"} onClick={() => setAsking(false)}>
+              Cancelar
+            </Button>
+            <Button icon="play" loading={busy === "run"} disabled={busy === "run"} onClick={() => void run()}>
+              Ejecutar
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void run();
+          }}
+        >
+          <Field label="Entrada (JSON, opcional)" error={inputError}>
+            <Input
+              value={input}
+              className="flow-mono"
+              spellCheck={false}
+              autoComplete="off"
+              translate="no"
+              placeholder='{"nombre": "Mudanza"}'
+              onChange={(event) => {
+                setInput(event.target.value);
+                setInputError(undefined);
+              }}
+            />
+          </Field>
+        </form>
+      </Dialog>
       <Tabs
         label="Vista del flujo"
         value={tab}
@@ -450,6 +579,9 @@ export function FlowCanvas({
     nodes.current.get(focusId)?.focus();
     setFocusId(undefined);
   }, [focusId]);
+
+  // A kernel refusal and a field that holds an invalid draft both flag the node; the refusal is the newer news.
+  const flags = new Map([...invalidDrafts(canvas), ...errors]);
 
   const bounds = useMemo(() => {
     const points = [...canvas.positions.values()];
@@ -564,7 +696,7 @@ export function FlowCanvas({
             const at = canvas.positions.get(node.id);
             if (!at) return null;
             const info = kinds[node.kind];
-            const error = errors.get(node.id);
+            const error = flags.get(node.id);
             const errorId = `${hintId}-${node.id}-error`;
             return (
               // biome-ignore lint/a11y/useSemanticElements: an SVG node cannot be a <button>; the role, the tab stop, and the keys make it one.
