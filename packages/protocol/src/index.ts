@@ -57,7 +57,14 @@ export type {
   ProcessSpec,
   RuntimeDriver,
 } from "./runtime.ts";
-export { DEFAULT_HOST_LIMITS, DEFAULT_LIMITS, GuestError, GuestMethodNotFound, InvokeTimeout } from "./runtime.ts";
+export {
+  DEFAULT_HOST_LIMITS,
+  DEFAULT_LIMITS,
+  DriverInterrupted,
+  GuestError,
+  GuestMethodNotFound,
+  InvokeTimeout,
+} from "./runtime.ts";
 export type {
   Action,
   ActionDecision,
@@ -70,6 +77,11 @@ export type {
   AuditKind,
   Bundle,
   BundleFile,
+  FlowApi,
+  FlowInfo,
+  FlowRunSummary,
+  FlowRunView,
+  FlowStepView,
   Grant,
   Observation,
   ObservationPage,

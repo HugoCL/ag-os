@@ -27,7 +27,7 @@ import type {
   RuntimeDriver,
   WorkspaceId,
 } from "@ag-os/protocol";
-import { bundlePath, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
+import { bundlePath, DriverInterrupted, GuestError, GuestMethodNotFound, InvokeTimeout } from "@ag-os/protocol";
 import { type SupervisorFrame, SupervisorFrameReader } from "./protocol.ts";
 
 const run = promisify(execFile);
@@ -310,7 +310,7 @@ export class WorkspaceChannel {
           this.#reason ?? (code === 137 || signal === "SIGKILL" || (code === 134 && sawHeapOom) ? "oom" : "exited");
         this.#ready?.reject(new GuestError(reason === "exited" ? "start_failed" : reason, "La app no pudo iniciar."));
         for (const pending of [...this.#loads.values(), ...this.#invokes.values()]) {
-          pending.reject(new GuestError("process_exited", "El proceso terminó."));
+          pending.reject(new DriverInterrupted());
         }
         this.#loads.clear();
         this.#invokes.clear();
@@ -339,7 +339,8 @@ export class WorkspaceChannel {
   /**
    * Removes a process from this workspace channel so any future call naming it is refused, and settles its pending
    * invokes: each is rejected, its timer is cleared, and `ended` runs. Left pending, the timer of an invoke would fire
-   * after the stop and restart the workspace under the sibling processes.
+   * after the stop and restart the workspace under the sibling processes. An invoke that already started may have
+   * committed, so the rejection is the driver's interruption, not a guest error the kernel can treat as a failure.
    */
   unregisterProcess(processId: ProcessId) {
     this.#processes.delete(processId);
@@ -347,7 +348,7 @@ export class WorkspaceChannel {
       if (pending.processId !== processId) continue;
       this.#invokes.delete(id);
       this.#abandoned.add(id);
-      pending.reject(NOT_RUNNING());
+      pending.reject(new DriverInterrupted());
     }
     // The relay keeps the invocation ids that it answered for the process. It can drop them now.
     if (this.#alive) this.#writeRaw({ type: "forget", processId });
