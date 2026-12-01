@@ -233,7 +233,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
       sourcedApp &&
       tool({
         description:
-          "Propón una app componiendo secciones, columnas y bloques. Usa sales para métricas, gráficos y tablas de la fuente que se acaba de leer. No copies datos en la propuesta ni crees la app.",
+          "Propón una app componiendo secciones, columnas y bloques. Usa sales para métricas, gráficos y tablas de la fuente que se acaba de leer. Para explorar por región o mes, usa un bloque filters con binding sales y fields region, month o ambos; la app obtiene los valores de la fuente y filtra todos los bloques de ventas juntos. No copies datos en la propuesta ni crees la app.",
         inputSchema: compositionSpecSchema,
         execute: async (spec) => {
           abortSignal.throwIfAborted();
@@ -247,7 +247,7 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
     const proposing = [
       ...(draftPort
         ? [
-            "Si la persona describe una lista de tareas o pide una app de lista, llama a proposeApp para proponer un borrador.",
+            "Si la persona pide una app o describe algo que quiere registrar o seguir, como una lista de tareas, un formulario de registro o un seguimiento de solicitudes, llama a proposeApp para proponer un borrador.",
           ]
         : []),
       ...(flowPort

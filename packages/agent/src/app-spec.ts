@@ -49,6 +49,16 @@ const appBlockSchema = z.union([
   z.strictObject({ kind: z.literal("text"), title: text(80), text: text(480) }),
   z.strictObject({ kind: z.literal("badge"), text: text(48) }),
   z.strictObject({
+    kind: z.literal("filters"),
+    title: text(80),
+    binding: sales,
+    fields: z
+      .array(z.enum(["region", "month"]))
+      .min(1)
+      .max(2)
+      .refine((fields) => new Set(fields).size === fields.length),
+  }),
+  z.strictObject({
     kind: z.literal("stat"),
     title: text(80),
     binding: sales,
