@@ -4,6 +4,7 @@ import { DefaultChatTransport, type UIMessage } from "ai";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import type { UiSurfaceV1 } from "../../agent/src/ui-surface";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
@@ -75,6 +76,7 @@ type ChatTurn = {
   state: TurnState;
   userMessage: string;
   assistantMessage: string | null;
+  displaySurfaces: UiSurfaceV1[];
   sourceIds: string[];
   references?: SourceLabel[];
 };
@@ -164,12 +166,24 @@ function turnsToMessages(turns: ChatTurn[]): { messages: ShellMessage[]; states:
       parts: [{ type: "text", text: turn.userMessage }],
     });
     const assistantId = `${turn.id}-assistant`;
-    if (turn.assistantMessage !== null || turn.state !== "completed" || turn.references?.length) {
+    if (
+      turn.assistantMessage !== null ||
+      turn.displaySurfaces.length ||
+      turn.state !== "completed" ||
+      turn.references?.length
+    ) {
       messages.push({
         id: assistantId,
         role: "assistant",
         parts: [
           { type: "text", text: turn.assistantMessage ?? "" },
+          ...turn.displaySurfaces.map((surface, index) => ({
+            type: "tool-displayUi" as const,
+            state: "output-available" as const,
+            toolCallId: `${assistantId}-display-${index}`,
+            input: surface,
+            output: surface,
+          })),
           ...(turn.references?.length
             ? [{ type: "data-sources" as const, data: { references: turn.references, failures: [] } }]
             : []),

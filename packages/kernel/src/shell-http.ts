@@ -2,7 +2,13 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply } from "@ag-os/agent";
+import {
+  type AgentProfile,
+  type createReply,
+  defaultAgentProfileId,
+  replayReply,
+  type UiSurfaceV1,
+} from "@ag-os/agent";
 import {
   type AppId,
   type FlowRunView,
@@ -937,7 +943,7 @@ export function createShell(
           const references = records
             .filter((record) => record.turnId === started.turn.id && authorize(record))
             .map(({ id, label }) => ({ id, label }));
-          const replayed = replayReply(started.turn.assistantMessage ?? "", references);
+          const replayed = replayReply(started.turn.assistantMessage ?? "", references, started.turn.displaySurfaces);
           for (const [name, value] of replayed.headers) {
             if (name.toLowerCase() !== "cache-control") response.setHeader(name, value);
           }
@@ -962,7 +968,11 @@ export function createShell(
       const timeout = setTimeout(() => abort("cancelled"), maxDuration).unref();
 
       let committed = false;
-      const commit = (outcome: "completed" | "cancelled" | "failed" | "interrupted", text: string) => {
+      const commit = (
+        outcome: "completed" | "cancelled" | "failed" | "interrupted",
+        text: string,
+        displaySurfaces?: UiSurfaceV1[],
+      ) => {
         if (committed) return;
         const state =
           controller.signal.reason === "interrupted"
@@ -970,7 +980,14 @@ export function createShell(
             : outcome === "completed" && !oidc.sessionActive(session)
               ? "cancelled"
               : outcome;
-        chats.finishTurn(user.orgId, chatId, turnId, state, text.length > 0 ? text : null);
+        chats.finishTurn(
+          user.orgId,
+          chatId,
+          turnId,
+          state,
+          text.length > 0 ? text : null,
+          state === "completed" ? displaySurfaces : undefined,
+        );
         committed = true;
       };
 
@@ -988,7 +1005,7 @@ export function createShell(
         const stream = reply(
           started.history,
           controller.signal,
-          ({ outcome, text }) => commit(outcome, text),
+          ({ outcome, text, displaySurfaces }) => commit(outcome, text, displaySurfaces),
           parsed.sourceIds.length
             ? () =>
                 sources.readTurn(user, started.chat, turnId, parsed.sourceIds, parsed.prompt, controller.signal, () =>

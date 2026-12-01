@@ -28,7 +28,7 @@ import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
-import { flowPrompt, inputFlowPrompt, startModelFixture } from "./test-model.ts";
+import { flowPrompt, inputFlowPrompt, startModelFixture, surfaceOnlyPrompt } from "./test-model.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
 const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
@@ -805,6 +805,61 @@ test("Shell shares the OIDC session and starts only authorized, bounded and canc
   assert.match(refused, /"type":"tool-(input|output)-error"/);
   assert.doesNotMatch(refused, /"type":"tool-output-available"/);
   assert.match(refused, /"delta":"Aquí tienes la propuesta\."/);
+});
+
+test("reopening or replaying a completed chat preserves Display UI, even without assistant text", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const owner = await app.signIn("owner@example.test");
+  const post = (path: string, body: object) =>
+    app.request(path, {
+      method: "POST",
+      headers: { cookie: owner, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const created = await post("/shell/api/chats", {});
+  assert.equal(created.status, 201);
+  const { chat } = (await created.json()) as { chat: { id: string } };
+  const path = `/shell/api/chats/${chat.id}`;
+  const prompts = ["Organiza una mudanza en una lista de tareas", surfaceOnlyPrompt];
+  const bodies = prompts.map((prompt, index) => ({ requestId: `cards-${index}`, prompt }));
+  const surfaces = [];
+  for (const body of bodies) {
+    const response = await post(`${path}/messages`, body);
+    assert.equal(response.status, 200);
+    const output = (await response.text())
+      .split("\n")
+      .find((line) => line.startsWith('data: {"type":"tool-output-available"'));
+    assert.ok(output, "Display UI arrived in the live stream");
+    const { output: surface } = JSON.parse(output.slice(6));
+    assert.equal(surface.blocks[1].title, "Antes de la mudanza");
+    surfaces.push(surface);
+  }
+
+  await app.restart(model.endpoint);
+  const reopened = await app.request(path, { headers: { cookie: owner } });
+  assert.equal(reopened.status, 200);
+  const { turns } = (await reopened.json()) as {
+    turns: { assistantMessage: string | null; state: string; displaySurfaces?: unknown[] }[];
+  };
+  assert.deepEqual(
+    turns.map(({ state, assistantMessage, displaySurfaces }) => ({ state, assistantMessage, displaySurfaces })),
+    surfaces.map((surface, index) => ({
+      state: "completed",
+      assistantMessage: index === 0 ? "Aquí tienes la propuesta." : null,
+      displaySurfaces: [surface],
+    })),
+    "the history response retains the same validated cards as the live stream",
+  );
+  const replayed = await post(`${path}/messages`, bodies[1]!);
+  assert.equal(replayed.status, 200);
+  const events = await replayed.text();
+  assert.match(events, /"type":"tool-input-available".*"toolName":"displayUi"/);
+  assert.match(events, /"type":"tool-output-available".*"title":"Antes de la mudanza"/);
+  assert.equal(model.calls.length, 2, "idempotent replay does not ask the model again");
 });
 
 test("a chat brief previews privately, cancels terminally, and confirms one persistent checklist", async (t) => {

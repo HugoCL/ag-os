@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { type AgentProfile, agentProfileSchema, type SourceReference } from "@ag-os/agent";
+import { type AgentProfile, agentProfileSchema, type SourceReference, type UiSurfaceV1 } from "@ag-os/agent";
 import type { Identity, OrgId, UserId, Workspace, WorkspaceId } from "@ag-os/protocol";
 import { chatIsSourced, mcpSource, recordRequirements } from "./data-requirements.ts";
 import { transaction } from "./migrations.ts";
@@ -27,6 +27,7 @@ export type ChatTurn = {
   state: TurnState;
   userMessage: string;
   assistantMessage: string | null;
+  displaySurfaces: UiSurfaceV1[];
   sourceIds: string[];
   createdAt: number;
   updatedAt: number;
@@ -102,6 +103,7 @@ function toTurn(row: Record<string, unknown>): ChatTurn {
     state: row.state as TurnState,
     userMessage: row.userMessage as string,
     assistantMessage: (row.assistantMessage as string | null) ?? null,
+    displaySurfaces: JSON.parse(row.displaySurfaces as string) as UiSurfaceV1[],
     sourceIds: row.sourceIds ? JSON.parse(row.sourceIds as string) : [],
     createdAt: Number(row.createdAt),
     updatedAt: Number(row.updatedAt),
@@ -122,7 +124,7 @@ function autoTitle(prompt: string): string {
 }
 
 const CHAT_SELECT = `id, org_id AS orgId, workspace_id AS workspaceId, owner_id AS ownerId, title, ${chatIsSourced("chat")} AS externallySourced, created_at AS createdAt, updated_at AS updatedAt`;
-const TURN_SELECT = `id, chat_id AS chatId, sequence, request_id AS requestId, state, user_message AS userMessage, assistant_message AS assistantMessage, source_ids AS sourceIds, created_at AS createdAt, updated_at AS updatedAt`;
+const TURN_SELECT = `id, chat_id AS chatId, sequence, request_id AS requestId, state, user_message AS userMessage, assistant_message AS assistantMessage, display_surfaces AS displaySurfaces, source_ids AS sourceIds, created_at AS createdAt, updated_at AS updatedAt`;
 
 export class ChatStore {
   #db: DatabaseSync;
@@ -446,6 +448,7 @@ export class ChatStore {
           state: "streaming",
           userMessage: prompt,
           assistantMessage: null,
+          displaySurfaces: [],
           sourceIds,
           createdAt: now,
           updatedAt: now,
@@ -462,15 +465,16 @@ export class ChatStore {
     turnId: string,
     state: TerminalTurnState,
     assistantMessage: string | null,
+    displaySurfaces: readonly UiSurfaceV1[] = [],
   ): boolean {
     return transaction(this.#db, () => {
       const now = Date.now();
       const result = this.#db
         .prepare(
-          `UPDATE chat_turn SET state = ?, assistant_message = ?, updated_at = ?
+          `UPDATE chat_turn SET state = ?, assistant_message = ?, display_surfaces = ?, updated_at = ?
            WHERE org_id = ? AND chat_id = ? AND id = ? AND state = 'streaming'`,
         )
-        .run(state, assistantMessage, now, orgId, chatId, turnId);
+        .run(state, assistantMessage, JSON.stringify(displaySurfaces), now, orgId, chatId, turnId);
       if (result.changes === 0) return false;
       this.#db.prepare("UPDATE chat SET updated_at = ? WHERE org_id = ? AND id = ?").run(now, orgId, chatId);
       return true;

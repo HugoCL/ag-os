@@ -1,8 +1,10 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
+export const surfaceOnlyPrompt = "Organiza una mudanza solo con tarjetas";
+
 function surfaceFor(prompt: string | undefined) {
-  if (prompt === "Organiza una mudanza en una lista de tareas") {
+  if (prompt === "Organiza una mudanza en una lista de tareas" || prompt === surfaceOnlyPrompt) {
     return {
       version: 1,
       blocks: [
@@ -139,7 +141,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
               : "No puedo calcular el total porque falta una fuente.",
         });
       } else if (payload) {
-        emit({ content: "Aquí tienes la propuesta." });
+        if (prompt !== surfaceOnlyPrompt) emit({ content: "Aquí tienes la propuesta." });
         emit({
           tool_calls: [
             {
