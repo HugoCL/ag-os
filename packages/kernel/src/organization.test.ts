@@ -29,9 +29,11 @@ import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
 import {
+  draftOnlyWithInvalidSurfacePrompt,
   draftWithInvalidSurfacePrompt,
   flowPrompt,
   inputFlowPrompt,
+  invalidSurfaceOnlyPrompt,
   startModelFixture,
   surfaceOnlyPrompt,
 } from "./test-model.ts";
@@ -903,6 +905,35 @@ test("an invalid Display UI call does not fail a turn with a valid app draft", a
   assert.equal(turns[0]?.state, "completed");
   assert.equal(turns[0]?.assistantMessage, "Aquí tienes la propuesta.");
   assert.deepEqual(turns[0]?.displaySurfaces, []);
+
+  const draftOnly = await post(`${path}/messages`, {
+    requestId: "draft-only",
+    prompt: draftOnlyWithInvalidSurfacePrompt,
+  });
+  assert.equal(draftOnly.status, 200);
+  const draftEvents = await draftOnly.text();
+  assert.match(draftEvents, /"type":"tool-input-error","toolCallId":"call_surface","toolName":"displayUi"/);
+  assert.match(draftEvents, /"type":"tool-output-available","toolCallId":"call_app","output":\{"draftId":/);
+
+  const invalidOnly = await post(`${path}/messages`, {
+    requestId: "invalid-only",
+    prompt: invalidSurfaceOnlyPrompt,
+  });
+  assert.equal(invalidOnly.status, 200);
+  const invalidEvents = await invalidOnly.text();
+  assert.match(invalidEvents, /"type":"tool-input-error","toolCallId":"call_surface","toolName":"displayUi"/);
+  assert.doesNotMatch(invalidEvents, /"type":"(?:text-delta|tool-output-available)"/);
+  const { turns: reopenedTurns } = (await (await app.request(path, { headers: { cookie } })).json()) as {
+    turns: { state: string; assistantMessage: string | null; displaySurfaces: unknown[] }[];
+  };
+  assert.deepEqual(
+    reopenedTurns.map(({ state, assistantMessage, displaySurfaces }) => ({ state, assistantMessage, displaySurfaces })),
+    [
+      { state: "completed", assistantMessage: "Aquí tienes la propuesta.", displaySurfaces: [] },
+      { state: "completed", assistantMessage: null, displaySurfaces: [] },
+      { state: "failed", assistantMessage: null, displaySurfaces: [] },
+    ],
+  );
 });
 
 test("a chat brief previews privately, cancels terminally, and confirms one persistent checklist", async (t) => {

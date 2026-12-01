@@ -3,6 +3,10 @@ import type { AddressInfo } from "node:net";
 
 export const surfaceOnlyPrompt = "Organiza una mudanza solo con tarjetas";
 export const draftWithInvalidSurfacePrompt = "Crea una app de lista para la mudanza con una vista no compatible";
+export const draftOnlyWithInvalidSurfacePrompt = "Propón una app de mudanza sin texto y con una vista no compatible";
+export const invalidSurfaceOnlyPrompt = "Muestra solo una vista no compatible";
+
+const draftsWithInvalidSurface = [draftWithInvalidSurfacePrompt, draftOnlyWithInvalidSurfacePrompt];
 
 function surfaceFor(prompt: string | undefined) {
   if (prompt === "Organiza una mudanza en una lista de tareas" || prompt === surfaceOnlyPrompt) {
@@ -18,7 +22,11 @@ function surfaceFor(prompt: string | undefined) {
       ],
     };
   }
-  if (prompt === "Muestra una vista no compatible" || prompt === draftWithInvalidSurfacePrompt) {
+  if (
+    prompt === "Muestra una vista no compatible" ||
+    (prompt !== undefined && draftsWithInvalidSurface.includes(prompt)) ||
+    prompt === invalidSurfaceOnlyPrompt
+  ) {
     return { version: 1, blocks: [{ kind: "iframe", title: "Contenido no admitido" }] };
   }
 }
@@ -74,7 +82,7 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
     const guided = body.messages[0]?.content.includes("<indicaciones_de_tarea>");
     const surface = surfaceFor(prompt);
     const spec =
-      (prompt === "Crea una app de lista para la mudanza" || prompt === draftWithInvalidSurfacePrompt) &&
+      (prompt === "Crea una app de lista para la mudanza" || draftsWithInvalidSurface.includes(prompt)) &&
       body.tools?.some((tool: { function: { name: string } }) => tool.function.name === "proposeApp")
         ? {
             version: 1,
@@ -148,7 +156,13 @@ export async function startModelFixture({ first = 40, second = 40, delayed = 10_
               : "No puedo calcular el total porque falta una fuente.",
         });
       } else if (toolCalls.length) {
-        if (prompt !== surfaceOnlyPrompt) emit({ content: "Aquí tienes la propuesta." });
+        if (
+          prompt !== surfaceOnlyPrompt &&
+          prompt !== invalidSurfaceOnlyPrompt &&
+          prompt !== draftOnlyWithInvalidSurfacePrompt
+        ) {
+          emit({ content: "Aquí tienes la propuesta." });
+        }
         emit({
           tool_calls: toolCalls.map(({ id, name }, index) => ({
             index,
