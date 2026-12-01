@@ -284,6 +284,14 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
     if (canvas) saveLayout(flowId, canvas.positions);
   }, [flowId, canvas]);
 
+  const unsaved = canvas !== undefined && JSON.stringify(canvas.spec) !== saved;
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsaved]);
+
   if (detail === "missing" || detail === "failed") {
     return (
       <section className="flows" aria-label="Flujo">
@@ -302,7 +310,7 @@ export function FlowEditor({ flowId, onBack }: { flowId: string; onBack: () => v
   }
 
   const { flow } = detail;
-  const dirty = JSON.stringify(canvas.spec) !== saved;
+  const dirty = unsaved;
   const trigger = canvas.spec.nodes.find((node) => isTriggerKind(node.kind));
   const staleVersion = flow.enabled && detail.latest > flow.version;
 
@@ -653,7 +661,9 @@ function FlowCanvas({
                     </span>
                     <span className="flow-node-text">
                       <span className="flow-node-kind">{info.label}</span>
-                      <span className="flow-node-id">{node.id}</span>
+                      <span className="flow-node-id" translate="no">
+                        {node.id}
+                      </span>
                       <span className="flow-node-summary">{nodeSummary(node, apps)}</span>
                     </span>
                     {error ? (
@@ -876,6 +886,9 @@ function NodeFields({
             <Input
               value={node.cron}
               className="flow-mono"
+              spellCheck={false}
+              autoComplete="off"
+              translate="no"
               onChange={(event) => onChange({ ...node, cron: event.target.value })}
             />
           </Field>
@@ -915,6 +928,9 @@ function NodeFields({
                 <Input
                   value={watch.resourceId}
                   className="flow-mono"
+                  spellCheck={false}
+                  autoComplete="off"
+                  translate="no"
                   onChange={(event) =>
                     onChange({ ...node, watch: { ...watch, resourceId: event.target.value.trim() } })
                   }
@@ -997,7 +1013,14 @@ function AppPicker({ apps, value, onChange }: { apps: FlowApp[]; value: string; 
   if (!apps.length) {
     return (
       <Field label="Id de la app" hint="Este workspace no tiene apps que puedas elegir de una lista.">
-        <Input value={value} className="flow-mono" onChange={(event) => onChange(event.target.value.trim())} />
+        <Input
+          value={value}
+          className="flow-mono"
+          spellCheck={false}
+          autoComplete="off"
+          translate="no"
+          onChange={(event) => onChange(event.target.value.trim())}
+        />
       </Field>
     );
   }
@@ -1063,6 +1086,9 @@ function InvokeFields({
           <Input
             value={node.method}
             className="flow-mono"
+            spellCheck={false}
+            autoComplete="off"
+            translate="no"
             onChange={(event) => onChange({ ...node, method: event.target.value.trim() })}
           />
         </Field>
@@ -1139,6 +1165,9 @@ function ReferenceEditor({
         <Input
           value={value.pointer}
           className="flow-mono"
+          spellCheck={false}
+          autoComplete="off"
+          translate="no"
           placeholder="/items/0"
           onChange={(event) => onChange({ ...value, pointer: event.target.value })}
         />
@@ -1208,7 +1237,7 @@ function ArgumentEditor({
   const constant = "constant" in value;
   return (
     <>
-      <Field label="Valor">
+      <Field label="Origen">
         <Select
           value={constant ? "constant" : "reference"}
           options={[

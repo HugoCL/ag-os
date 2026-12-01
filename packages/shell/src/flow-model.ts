@@ -482,6 +482,7 @@ export function blame(spec: FlowSpec, message: string, apps: ReadonlySet<string>
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 export function delayLabel(minutes: number): string {
+  if (!Number.isInteger(minutes) || minutes < 1) return plural(minutes, "minuto", "minutos");
   if (minutes % (24 * 60) === 0) return plural(minutes / (24 * 60), "día", "días");
   if (minutes % 60 === 0) return plural(minutes / 60, "hora", "horas");
   return plural(minutes, "minuto", "minutos");

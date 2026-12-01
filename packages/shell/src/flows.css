@@ -134,7 +134,6 @@
 }
 .flow-canvas svg {
   display: block;
-  touch-action: none;
 }
 
 .flow-edge path {
@@ -161,9 +160,11 @@
   white-space: nowrap;
 }
 
+/* A node takes the drag; the empty canvas still scrolls by touch. The ring is drawn on the box below. */
 .flow-node {
   cursor: grab;
   outline: none;
+  touch-action: none;
 }
 .flow-node:active {
   cursor: grabbing;
@@ -242,8 +243,13 @@
   flex: none;
   color: var(--destructive);
 }
+/* The message sits on the canvas's own colour, so an edge that passes behind it does not cross the words. */
 .flow-node-error {
   align-items: flex-start;
+  width: fit-content;
+  padding: 0.125rem 0.25rem;
+  border-radius: var(--radius-sm);
+  background: var(--muted);
   font-size: 0.75rem;
   line-height: 1.35;
 }

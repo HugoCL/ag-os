@@ -9,6 +9,7 @@ import {
   connect,
   constantDraft,
   constantValue,
+  delayLabel,
   disconnect,
   edgeLabel,
   emptySpec,
@@ -251,6 +252,7 @@ test("a constant keeps its type, a bad number or JSON is refused, and every step
     assert.ok(info.label && info.icon, state);
   }
   assert.equal(new Set(Object.values(stepStates).map(({ icon }) => icon)).size, 7, "no two states share an icon");
+  assert.deepEqual([1, 60, 1440, 0, 90].map(delayLabel), ["1 minuto", "1 hora", "1 día", "0 minutos", "90 minutos"]);
   assert.equal(edgeLabel(ticket09().spec, "bifurcacion", "espera"), "Caso 1");
   assert.equal(edgeLabel(ticket09().spec, "bifurcacion", "app-2"), "Si no");
   assert.equal(edgeLabel(ticket09().spec, "leer", "bifurcacion"), undefined);
