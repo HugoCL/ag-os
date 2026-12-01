@@ -874,16 +874,18 @@ test("only the owner lists a workspace's flows and reads a saved version, and th
   };
   store.flows.update(org, flow.id, second);
   assert.throws(() => store.flows.list(member, workspace.id), /no está disponible/);
-  assert.throws(() => store.flows.spec(member, flow.id), /no está disponible/);
+  assert.throws(() => store.flows.read(member, flow.id), /no está disponible/);
   const audit = store.listAudit(org).length;
   const versions = db.prepare("SELECT count(*) AS count FROM flow_version").get()?.count;
   assert.deepEqual(
     store.flows.list(org, workspace.id).map(({ id, name, version }) => ({ id, name, version })),
     [{ id: flow.id, name: "Cadena", version: 2 }],
   );
-  assert.deepEqual(store.flows.spec(org, flow.id), { version: 2, latest: 2, spec: second });
-  assert.deepEqual(store.flows.spec(org, flow.id, 1), { version: 1, latest: 2, spec: first });
-  assert.throws(() => store.flows.spec(org, flow.id, 3), /Esa versión no existe/);
+  const { flow: info, ...latest } = store.flows.read(org, flow.id);
+  assert.deepEqual(info, store.flows.list(org, workspace.id)[0]);
+  assert.deepEqual(latest, { version: 2, latest: 2, spec: second });
+  assert.deepEqual(store.flows.read(org, flow.id, 1), { flow: info, version: 1, latest: 2, spec: first });
+  assert.throws(() => store.flows.read(org, flow.id, 3), /Esa versión no existe/);
   assert.equal(store.listAudit(org).length, audit);
   assert.equal(db.prepare("SELECT count(*) AS count FROM flow_version").get()?.count, versions);
 });

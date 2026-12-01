@@ -569,12 +569,21 @@ export class Flows {
       .map((row) => this.#info(owned.org, row.id as string));
   }
 
-  /** One saved version of an owned flow, the latest by default, and that latest version's number. A read. */
-  spec(scope: Scope, flowId: unknown, version?: unknown): { version: number; latest: number; spec: FlowSpec } {
+  /** An owned flow and one saved version of it, the latest by default, with the latest version's number. A read. */
+  read(
+    scope: Scope,
+    flowId: unknown,
+    version?: unknown,
+  ): { flow: FlowInfo; version: number; latest: number; spec: FlowSpec } {
     const flow = this.#ownedFlow(scope, flowId);
     const latest = this.#nextVersion(flow.orgId, flow.id) - 1;
     const selected = this.#version(flow, version ?? latest);
-    return { version: selected.version, latest, spec: JSON.parse(selected.spec) as FlowSpec };
+    return {
+      flow: this.#info(flow.orgId, flow.id),
+      version: selected.version,
+      latest,
+      spec: JSON.parse(selected.spec) as FlowSpec,
+    };
   }
 
   show(scope: Scope, runId: unknown): FlowRunView {
