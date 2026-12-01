@@ -3,6 +3,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import {
   createUIMessageStream,
   createUIMessageStreamResponse,
+  InvalidToolInputError,
   isStepCount,
   streamText,
   tool,
@@ -298,9 +299,11 @@ export function createReply(config: NonNullable<ReturnType<typeof modelConfig>>)
     const uiOptions = {
       sendReasoning: false,
       sendSources: false,
-      onError: () => {
-        failed = true;
-        settle("failed", text);
+      onError: (error: unknown) => {
+        if (!(InvalidToolInputError.isInstance(error) && error.toolName === "displayUi")) {
+          failed = true;
+          settle("failed", text);
+        }
         return "No se pudo generar la respuesta.";
       },
       onFinish({ isAborted }: { isAborted: boolean }) {

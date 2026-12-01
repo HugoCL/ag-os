@@ -28,7 +28,13 @@ import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
 import { adminEmail, type BadClaim, clientId, clientSecret, startIssuer } from "./test-issuer.ts";
-import { flowPrompt, inputFlowPrompt, startModelFixture, surfaceOnlyPrompt } from "./test-model.ts";
+import {
+  draftWithInvalidSurfacePrompt,
+  flowPrompt,
+  inputFlowPrompt,
+  startModelFixture,
+  surfaceOnlyPrompt,
+} from "./test-model.ts";
 
 const live = process.env.AGOS_OIDC_LIVE === "1";
 const adminLive = live && process.env.AGOS_ADMIN_LIVE === "1";
@@ -860,6 +866,43 @@ test("reopening or replaying a completed chat preserves Display UI, even without
   assert.match(events, /"type":"tool-input-available".*"toolName":"displayUi"/);
   assert.match(events, /"type":"tool-output-available".*"title":"Antes de la mudanza"/);
   assert.equal(model.calls.length, 2, "idempotent replay does not ask the model again");
+});
+
+test("an invalid Display UI call does not fail a turn with a valid app draft", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const post = (path: string, body: object) =>
+    app.request(path, {
+      method: "POST",
+      headers: { cookie, origin: app.origin, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const { chat } = (await (await post("/shell/api/chats", {})).json()) as { chat: { id: string } };
+  const path = `/shell/api/chats/${chat.id}`;
+  const response = await post(`${path}/messages`, {
+    requestId: "mixed",
+    prompt: draftWithInvalidSurfacePrompt,
+  });
+  assert.equal(response.status, 200);
+  const events = await response.text();
+  assert.match(events, /"type":"tool-input-error","toolCallId":"call_surface","toolName":"displayUi"/);
+  assert.doesNotMatch(events, /"type":"tool-output-available","toolCallId":"call_surface"/);
+  assert.match(events, /"type":"tool-output-available","toolCallId":"call_app","output":\{"draftId":/);
+
+  const reopened = await app.request(path, { headers: { cookie } });
+  assert.equal(reopened.status, 200);
+  const { turns, drafts } = (await reopened.json()) as {
+    turns: { state: string; assistantMessage: string | null; displaySurfaces: unknown[] }[];
+    drafts: { state: string }[];
+  };
+  assert.equal(drafts[0]?.state, "previewed");
+  assert.equal(turns[0]?.state, "completed");
+  assert.equal(turns[0]?.assistantMessage, "Aquí tienes la propuesta.");
+  assert.deepEqual(turns[0]?.displaySurfaces, []);
 });
 
 test("a chat brief previews privately, cancels terminally, and confirms one persistent checklist", async (t) => {
