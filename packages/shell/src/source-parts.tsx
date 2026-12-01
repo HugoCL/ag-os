@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { AppDraft } from "./apps";
 import { Alert, Button, Checkbox, Dialog, Skeleton, Sources } from "./ui";
 import "./sources.css";
@@ -131,7 +132,11 @@ export function SourceCitations({
   const [selected, setSelected] = useState<number[]>([]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  /** Why the excerpt did not load: the kernel no longer offers it, or the request failed and can be sent again. */
+  const [failure, setFailure] = useState<"missing" | "transient">();
   const request = useRef<AbortController | undefined>(undefined);
+  const shown = useRef<SourceLabel>(undefined);
+  const excerpt = useRef<HTMLParagraphElement>(null);
 
   function close() {
     request.current?.abort();
@@ -142,6 +147,8 @@ export function SourceCitations({
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
+    shown.current = reference;
+    setFailure(undefined);
     setResult(undefined);
     setSelected([]);
     setError("");
@@ -152,16 +159,25 @@ export function SourceCitations({
       const response = await fetch(`/shell/api/source-results/${encodeURIComponent(reference.id)}`, {
         signal: controller.signal,
       });
+      if (response.status === 404) return setFailure("missing");
       if (!response.ok) throw new Error();
       const data = (await response.json()) as { label: string; excerpt: string; rows?: SourceRow[] };
       if (controller.signal.aborted) return;
       setDetail({ label: data.label, text: data.excerpt });
       if (data.rows?.length) setResult({ id: reference.id, rows: data.rows });
     } catch {
-      if (!controller.signal.aborted) setDetail({ label: reference.label, text: "Fuente no disponible." });
+      if (!controller.signal.aborted) setFailure("transient");
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
+  }
+
+  function retry() {
+    if (!shown.current) return;
+    // Reintentar goes away while the excerpt loads; focus waits on the excerpt, which then reads it out.
+    flushSync(() => setFailure(undefined));
+    excerpt.current?.focus();
+    void show(shown.current);
   }
 
   async function preview() {
@@ -220,9 +236,23 @@ export function SourceCitations({
           </>
         }
       >
-        <p className={loading ? "ag-hint source-text" : "source-text"} aria-live="polite">
-          {detail.text}
-        </p>
+        {failure ? (
+          <Alert
+            tone="destructive"
+            title={failure === "missing" ? "Fuente no disponible." : "No se pudo cargar el extracto."}
+            action={
+              failure === "transient" && (
+                <Button variant="outline" size="sm" onClick={retry}>
+                  Reintentar
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <p ref={excerpt} tabIndex={-1} className={loading ? "ag-hint source-text" : "source-text"} aria-live="polite">
+            {detail.text}
+          </p>
+        )}
         {result && chatId && (
           <fieldset className="ag-fieldset source-options">
             <legend className="ag-field-label">Elige las filas para tu app privada</legend>

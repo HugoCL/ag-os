@@ -8,3 +8,7 @@
 .source-options {
   gap: var(--space-1);
 }
+/* Focus rests on the excerpt only while Reintentar is replaced by it; the excerpt itself is not a control. */
+.source-text:focus {
+  outline: none;
+}
