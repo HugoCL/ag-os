@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import {
+  afterRun,
   afterSave,
   commitName,
   constantField,
@@ -323,4 +324,19 @@ test("a step name that is invalid when its sheet closes stays as an invalid draf
   assert.equal(renamed.id, "leer");
   assert.ok(renamed.canvas.spec.nodes.some((node) => node.id === "leer"));
   assert.equal(invalidDrafts(renamed.canvas).size, 0);
+});
+
+test("a started run closes its dialog and clears the input, and a refusal keeps both and says why", () => {
+  assert.deepEqual(afterRun({ ok: true }, '{"a": 1}'), { asking: false, input: "", error: undefined });
+  const refused = { ok: false as const, error: "La entrada del flujo supera 1 MiB." };
+  assert.deepEqual(afterRun(refused, '"grande"'), {
+    asking: true,
+    input: '"grande"',
+    error: "La entrada del flujo supera 1 MiB.",
+  });
+  assert.deepEqual(afterRun({ ok: false, error: undefined }, ""), {
+    asking: true,
+    input: "",
+    error: "No se pudo ejecutar el flujo.",
+  });
 });

@@ -172,6 +172,18 @@ export function parseRunInput(text: string): { ok: true; value: Json } | { ok: f
 }
 
 /**
+ * The run dialog once Ejecutar answers. A started run closes it and clears the input, so the next run starts empty.
+ * A refusal keeps the dialog and the input, and says why, such as an input over the engine's limit.
+ */
+export function afterRun(
+  result: { ok: true } | { ok: false; error: string | undefined },
+  input: string,
+): { asking: boolean; input: string; error: string | undefined } {
+  if (result.ok) return { asking: false, input: "", error: undefined };
+  return { asking: true, input, error: result.error ?? "No se pudo ejecutar el flujo." };
+}
+
+/**
  * Runs `action` unless the previous one is still pending. A button's loading state is too late for a second click in
  * the same frame, so the flag is a ref.
  */

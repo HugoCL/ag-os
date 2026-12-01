@@ -1,7 +1,7 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FlowInfo } from "../../protocol/src/store-api.ts";
 import { type Detail, type RunDetail, request } from "./flow-api.ts";
-import { afterSave, exclusive, parseRunInput, runTarget, unsaved, versionLines } from "./flow-editing.ts";
+import { afterRun, afterSave, exclusive, parseRunInput, runTarget, unsaved, versionLines } from "./flow-editing.ts";
 import {
   addNode,
   blame,
@@ -212,6 +212,7 @@ export function FlowEditor({
   const [asking, setAsking] = useState(false);
   const [input, setInput] = useState("");
   const [inputError, setInputError] = useState<string>();
+  const [runError, setRunError] = useState<string>();
   const running = useRef(false);
 
   const adopt = useCallback(
@@ -350,14 +351,14 @@ export function FlowEditor({
         return;
       }
       setBusy("run");
-      setFlowError(undefined);
+      setRunError(undefined);
       const result = await request<RunDetail>(`/shell/api/flows/${flowId}/run`, "POST", { input: parsed.value });
       setBusy(undefined);
-      setAsking(false);
-      if (!result.ok) {
-        setFlowError(result.error ?? "No se pudo ejecutar el flujo.");
-        return;
-      }
+      const after = afterRun(result, input);
+      setAsking(after.asking);
+      setInput(after.input);
+      setRunError(after.error);
+      if (!result.ok) return;
       setOpenRun(result.data.run.id);
       setRunsVersion((value) => value + 1);
       setTab("runs");
@@ -419,6 +420,7 @@ export function FlowEditor({
                   return;
                 }
                 setInputError(undefined);
+                setRunError(undefined);
                 setAsking(true);
               }}
             >
@@ -502,6 +504,7 @@ export function FlowEditor({
           </>
         }
       >
+        {runError ? <Alert tone="destructive">{runError}</Alert> : null}
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -519,6 +522,7 @@ export function FlowEditor({
               onChange={(event) => {
                 setInput(event.target.value);
                 setInputError(undefined);
+                setRunError(undefined);
               }}
             />
           </Field>
