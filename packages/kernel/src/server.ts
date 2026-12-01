@@ -435,7 +435,7 @@ export async function startOrganization(
         appServer.listen(port, LOCAL_HOST, () => resolve(appServer.address() as AddressInfo));
       });
     }
-    return { address: await listen(), appAddress, close };
+    return { address: await listen(), appAddress, close, store };
   } catch (error) {
     await close();
     throw error;

@@ -45,8 +45,11 @@ export type LiveSink = {
   sessionExpires?: number | undefined;
 };
 
-/** Who may use a stream: the session that opened it, the surface that serves it, and its origin. */
-export type LiveBinding = { session: string; surface: "shell" | "gateway"; origin: string };
+/**
+ * Who may use a stream: the session that opened it, the surface that serves it, and its origin.
+ * A Gateway stream also names its App, so one that has no view yet still ends with that App.
+ */
+export type LiveBinding = { session: string; surface: "shell" | "gateway"; origin: string; app?: AppId };
 
 /** The change sequences that a render of an App can depend on: its own and those of each resource it holds a grant to. */
 export type ChangeSequences = { app: number; resources: ReadonlyMap<string, number> };
@@ -186,7 +189,7 @@ const TOLD = { notify: true, close: true };
 const GONE = { notify: false, close: false };
 
 const sameBinding = (a: LiveBinding, b: LiveBinding) =>
-  a.session === b.session && a.surface === b.surface && a.origin === b.origin;
+  a.session === b.session && a.surface === b.surface && a.origin === b.origin && a.app === b.app;
 
 function sameSequences(before: ChangeSequences, after: ChangeSequences) {
   if (before.app !== after.app || before.resources.size !== after.resources.size) return false;
@@ -206,6 +209,15 @@ function reaches(write: ChangeSet, view: View) {
   if (write.appId === view.app) return meets(write, view.reads);
   const granted = write.entries.filter((entry) => "resourceId" in entry && view.granted.has(entry.resourceId));
   return granted.length > 0 && meets({ ...write, entries: granted }, view.reads);
+}
+
+/** A Gateway stream that serves this App for this person. An empty one matches on the App it was opened for. */
+function gatewayOf(stream: Stream, target: { org: OrgId; app: AppId; user?: UserId }) {
+  if (stream.binding.surface !== "gateway" || stream.user.orgId !== target.org) return false;
+  if (target.user !== undefined && stream.user.id !== target.user) return false;
+  if (stream.binding.app === target.app) return true;
+  for (const view of stream.views.values()) if (view.app === target.app) return true;
+  return false;
 }
 
 function reasonOf(decision: Extract<AccessDecision, { status: "denied" }>): LiveLossReason {
@@ -415,8 +427,10 @@ export class LiveHub {
 
   /**
    * Ends live views at once, with no wait for a write: those of an App, those of one person in an App, or those of one
-   * session. A revoke, the end of a share, a level change, a requirement bump, a publish, the end of a session, and a
-   * logout call it. It answers how many live views it ended.
+   * session. A Gateway stream of that App closes too, including one that has no view yet: the browser gets `ended`
+   * for each view, the connection closes, and the person's stream slot is released. A Shell stream stays open for the
+   * person's other Apps. A revoke, the end of a share, a level change, a requirement bump, a publish, the end of a
+   * session, a logout, and a change of workspace owner call it. It answers how many live views it ended.
    */
   end(target: LiveEndTarget, reason: LiveLossReason): number {
     let ended = 0;
@@ -427,6 +441,11 @@ export class LiveHub {
         this.#endStream(stream, reason, TOLD);
       }
       return ended;
+    }
+    for (const stream of [...this.#streams.values()]) {
+      if (!gatewayOf(stream, target)) continue;
+      ended += stream.views.size;
+      this.#endStream(stream, reason, TOLD);
     }
     for (const view of [...this.#views.values()]) {
       if (view.app !== target.app || view.stream.user.orgId !== target.org) continue;
@@ -473,13 +492,20 @@ export class LiveHub {
     view.timer.unref();
   }
 
-  /** Checks the session and the decision, and pushes `stale` or ends the live view. */
+  /**
+   * Checks the session and the decision, and pushes `stale` or ends the live view. A Gateway stream that lost access
+   * sends nothing here: the commit that took the access already ended it, and a change that landed out of band waits
+   * for the recheck. Sending `ended` from this push would tell the browser that a write just happened.
+   */
   #push(view: View) {
     this.#unmark(view);
     const stream = view.stream;
     if (!this.#sessionActive(stream)) return this.#endStream(stream, "session_ended", TOLD);
     const lapsed = this.#lapse(view);
-    if (lapsed) return this.#endView(view, lapsed, true);
+    if (lapsed) {
+      if (stream.binding.surface === "gateway") return;
+      return this.#endView(view, lapsed, true);
+    }
     this.#send(stream, { type: "stale", live: view.id });
   }
 
@@ -557,9 +583,13 @@ export class LiveHub {
     }, this.#options.sweepMs ?? LIVE_SESSION_SWEEP_MS).unref();
     this.#recheck ??= setInterval(() => {
       for (const view of [...this.#views.values()]) {
+        if (!this.#views.has(view.id)) continue;
         const lapsed = this.#sessionActive(view.stream) ? this.#lapse(view) : "session_ended";
-        if (lapsed === "session_ended") this.#endStream(view.stream, lapsed, TOLD);
-        else if (lapsed) this.#endView(view, lapsed, true);
+        if (!lapsed) continue;
+        // A Gateway stream is one App, so losing it closes the connection. A Shell stream keeps the person's other Apps.
+        if (lapsed === "session_ended" || view.stream.binding.surface === "gateway")
+          this.#endStream(view.stream, lapsed, TOLD);
+        else this.#endView(view, lapsed, true);
       }
     }, this.#options.recheckMs ?? LIVE_RECHECK_MS).unref();
   }
