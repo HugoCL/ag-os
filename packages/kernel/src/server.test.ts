@@ -12,7 +12,6 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ExitReason, FlowApi, JsonValue, ProcessApi, RuntimeDriver, StoreApi } from "@ag-os/protocol";
 import {
-  DriverInterrupted,
   GuestMethodNotFound,
   LOCAL_AUTH_NONCE,
   LOCAL_AUTH_PROOF,
@@ -22,7 +21,7 @@ import {
 } from "@ag-os/protocol";
 import { newWebSocketRpcSession } from "capnweb";
 import WebSocket from "ws";
-import { FLOW_DRAIN_MS, SAVE_BACKOFF_MS } from "./flows.ts";
+import { SAVE_BACKOFF_MS } from "./flows.ts";
 import { Kernel } from "./kernel.ts";
 import { appRunner, startLocalOwner } from "./server.ts";
 import { Store } from "./store.ts";
@@ -318,17 +317,7 @@ async function ownerApi(t: TestContext, driver: RuntimeDriver, nonce: string) {
     drivers: { container: () => driver },
     storeOptions: { freeDiskFraction: () => 1 },
   });
-  t.after(async () => {
-    const done = kernel.close().catch(() => {});
-    await setImmediate();
-    try {
-      // A start that never returns stays busy, so a second close waits on the mocked drain timer.
-      t.mock.timers.tick(FLOW_DRAIN_MS);
-    } catch {
-      // Timers are real unless this test mocked them.
-    }
-    await done;
-  });
+  t.after(() => kernel.close().catch(() => {}));
   const origin = `http://127.0.0.1:${kernel.address.port}`;
   const token = readFileSync(join(dir, "owner.token"), "utf8").trim();
   const challengeResponse = await fetch(`${origin}${LOCAL_CHALLENGE_PATH}`, {
@@ -372,129 +361,6 @@ const invokeSpec = (appId: string, nodeId: string, method: string, args: { const
     { id: nodeId, kind: "app.invoke" as const, appId, method, arguments: args },
   ],
   edges: [{ from: "start", to: nodeId }],
-});
-
-test("shutdown settles an in-flight flow step when the driver stops, before the store closes", {
-  timeout: 8_000,
-}, async (t) => {
-  const seen: string[] = [];
-  const driver: RuntimeDriver = {
-    runtime: "container",
-    async spawn(_spec, guest) {
-      const waiting = new Set<(error: Error) => void>();
-      const { promise, resolve } = Promise.withResolvers<ExitReason>();
-      return {
-        exited: promise,
-        stop: async () => {
-          for (const reject of waiting) reject(new DriverInterrupted());
-          waiting.clear();
-          resolve("stopped");
-        },
-        invoke: async (invocation, method, args) => {
-          if (method === "init") throw new GuestMethodNotFound();
-          if (method === "put") await guest.call(invocation, "NOTES", "put", args as JsonValue[]);
-          seen.push(method);
-          return new Promise((_resolve, reject) => {
-            waiting.add(reject);
-          });
-        },
-      };
-    },
-    async shutdown() {},
-  };
-  const { dir, kernel, api } = await ownerApi(t, driver, "c".repeat(64));
-  const workspace = await api.createWorkspace("Taller");
-  const bundle = await api.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
-  const markedApp = await api.createApp("Marca", workspace.id, bundle.id, "container");
-  const plainApp = await api.createApp("Limpia", workspace.id, bundle.id, "container");
-  const notes = await api.createResource(workspace.id, "kv");
-  await api.createGrant(markedApp.id, notes.id, "NOTES", ["put"]);
-  const marked = await api.flowCreate(
-    workspace.id,
-    "Marca",
-    invokeSpec(markedApp.id, "mark", "put", [{ constant: "k" }, { constant: "hola" }]),
-  );
-  const plain = await api.flowCreate(workspace.id, "Limpia", invokeSpec(plainApp.id, "plain", "look", []));
-  await api.flowEnable(marked.id);
-  await api.flowEnable(plain.id);
-  for (const flow of [marked, plain]) void api.flowRun(flow.id, null).catch(() => {});
-  for (let turn = 0; turn < 100 && seen.length < 2; turn++) await setImmediate();
-  assert.deepEqual(seen.toSorted(), ["look", "put"], "control: both steps are in the App before shutdown");
-  const startedAt = Date.now();
-  await kernel.close();
-  const elapsed = Date.now() - startedAt;
-  assert.ok(elapsed < 5_000, `shutdown took ${elapsed}ms, inside the invoke deadline`);
-  const steps = flowSteps(dir);
-  const mark = steps.find((step) => step.nodeId === "mark");
-  const plainStep = steps.find((step) => step.nodeId === "plain");
-  assert.equal(mark?.marker, 1, "control: the write was marked before the driver stopped");
-  assert.equal(mark?.state, "unknown");
-  assert.equal(mark?.runState, "blocked");
-  assert.equal(plainStep?.marker, 0);
-  assert.equal(plainStep?.state, "failed");
-  assert.equal(plainStep?.runState, "failed");
-});
-
-test("a flow step whose start never resolves is left for recovery when shutdown reaches the drain deadline", {
-  timeout: 8_000,
-}, async (t) => {
-  let starts = 0;
-  const methods = 0;
-  const driver: RuntimeDriver = {
-    runtime: "container",
-    spawn() {
-      starts += 1;
-      return new Promise(() => {});
-    },
-    async shutdown() {},
-  };
-  const { dir, kernel, api } = await ownerApi(t, driver, "d".repeat(64));
-  const workspace = await api.createWorkspace("Taller");
-  const bundle = await api.uploadBundle("main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
-  const created = await api.createApp("Notas", workspace.id, bundle.id, "container");
-  const flow = await api.flowCreate(workspace.id, "Cuelga", invokeSpec(created.id, "write", "put", []));
-  await api.flowEnable(flow.id);
-  void api.flowRun(flow.id, null).catch(() => {});
-  let started = false;
-  for (let turn = 0; turn < 50 && !started; turn++) {
-    const rows = flowSteps(dir);
-    started = rows.some((step) => step.nodeId === "write" && step.state === "started" && step.marker === 0);
-    if (!started) await setImmediate();
-  }
-  assert.equal(starts, 1, "control: the App is still starting");
-  assert.equal(started, true, "control: the step is started and unmarked");
-  assert.equal(methods, 0, "control: the method has not run");
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let closed = false;
-  const closing = kernel.close().then(() => {
-    closed = true;
-  });
-  await flushTurns(40);
-  assert.equal(closed, false, "control: the pending start holds shutdown open");
-  t.mock.timers.tick(FLOW_DRAIN_MS - 1);
-  await setImmediate();
-  assert.equal(closed, false, "shutdown waits for the drain deadline");
-  t.mock.timers.tick(1);
-  await flushTurns(40);
-  assert.equal(closed, true, "shutdown finishes at the drain deadline");
-  await closing;
-  assert.equal(methods, 0, "the App method is never invoked");
-  const restarted = new Store(join(dir, "control.sqlite"), { freeDiskFraction: () => 1 });
-  t.after(() => restarted.close());
-  const org = restarted.localOrg();
-  let recovered = 0;
-  restarted.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
-    recovered += 1;
-    onInvocation("recovered");
-    return { status: "done", value: method, unknownWrite: false, invocationId: "recovered" };
-  });
-  restarted.flows.recover();
-  const runId = restarted.flows.runs(org, flow.id)[0]?.id;
-  assert.ok(runId);
-  assert.equal(restarted.flows.show(org, runId).steps.find((step) => step.nodeId === "write")?.state, "ready");
-  await restarted.flows.pump();
-  assert.equal(recovered, 1, "recovery runs the unmarked step once");
-  assert.equal(restarted.flows.show(org, runId).state, "done");
 });
 
 test("a process start that resolves after shutdown begins is not invoked", { timeout: 8_000 }, async (t) => {
@@ -547,7 +413,7 @@ test("a process start that resolves after shutdown begins is not invoked", { tim
   await closing;
   assert.ok(Date.now() - startedAt < 5_000, "shutdown does not wait out an invoke");
   const step = flowSteps(dir).find((row) => row.nodeId === "write");
-  assert.equal(step?.state, "ready");
+  assert.equal(step?.state, "started", "a stop leaves the uninvoked step for recovery");
   assert.equal(step?.marker, 0);
   assert.equal(step?.runState, "active");
 });

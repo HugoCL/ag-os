@@ -22,7 +22,7 @@ import {
 } from "./flows.ts";
 import type { FlowAttempt } from "./kernel.ts";
 import { Kernel } from "./kernel.ts";
-import { Store } from "./store.ts";
+import { gateKey, Store } from "./store.ts";
 
 const chain = (read: string, add: string, extra?: { id: string; appId: string }) => ({
   version: 1,
@@ -1855,4 +1855,166 @@ test("a refused pause wakes the waiter and retries on the save backoff", async (
   assert.equal(stateOf(victim.id), "paused");
   assert.equal(held, 2, "the App is not invoked again to pause the run");
   await Promise.all([siblingRun, victimRun]);
+});
+
+test("a flow step waiting at the gate when close begins is never dispatched", async (t) => {
+  const { store, org, workspace, app } = fixture(t);
+  const local = app("Notas");
+  const methods: string[] = [];
+  let releaseHold: () => void = () => {};
+  const hold = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+  let holding = false;
+  const kernel = new Kernel(store, {
+    container: () => ({
+      runtime: "container",
+      async spawn() {
+        const { promise, resolve } = Promise.withResolvers<ExitReason>();
+        return {
+          exited: promise,
+          stop: async () => resolve("stopped"),
+          invoke: async (_invocation, method) => {
+            if (method === "init") throw new GuestMethodNotFound();
+            methods.push(method);
+            if (method === "hold") {
+              holding = true;
+              await hold;
+            }
+            return "ok";
+          },
+        };
+      },
+      shutdown: async () => {},
+    }),
+  });
+  store.flows.bind((scope, appId, method, args, actor, onInvocation) =>
+    kernel.runForFlow(scope, appId, method, args, actor, onInvocation),
+  );
+  const holder = kernel.runApp(org, local.id, "hold", []);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  for (let turn = 0; turn < 40 && !holding; turn++) await flush();
+  assert.equal(holding, true, "control: a write holds the App gate");
+  const flow = store.flows.create(org, workspace.id, "Espera", {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "write", kind: "app.invoke", appId: local.id, method: "put", arguments: [] },
+    ],
+    edges: [{ from: "start", to: "write" }],
+  });
+  await store.flows.enable(org, flow.id);
+  const pending = store.flows.run(org, flow.id, null).catch((error: unknown) => error);
+  for (let turn = 0; turn < 40 && store.gates.state(gateKey(org, local.id)).waiting < 1; turn++) await flush();
+  assert.equal(store.gates.state(gateKey(org, local.id)).waiting, 1, "control: the step is waiting at the gate");
+  assert.equal(methods.includes("put"), false, "control: the method is not dispatched yet");
+  kernel.close();
+  store.flows.close();
+  releaseHold();
+  await holder;
+  for (let turn = 0; turn < 20; turn++) await flush();
+  assert.equal(
+    methods.filter((method) => method === "put").length,
+    0,
+    "a step waiting at the gate is never dispatched",
+  );
+  await pending;
+  await kernel.shutdown();
+});
+
+test("a pump-owned step that answers after the store closed is recovered from its marker", async (t) => {
+  const dir = mkdtempSync(join(homedir(), ".agos-flow-stop-"));
+  const path = join(dir, "control.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(path, { freeDiskFraction: () => 1 });
+  const db = new DatabaseSync(path);
+  const org = store.createOrg();
+  const workspace = store.createWorkspace(org, "Taller");
+  const bundle = store.uploadBundle(org, "main.js", [{ path: "main.js", bytes: Uint8Array.of(1) }]);
+  const markedApp = store.createApp(org, "Marca", workspace.id, bundle.id, "container");
+  const plainApp = store.createApp(org, "Limpia", workspace.id, bundle.id, "container");
+  const spec = (appId: string, method: string) => ({
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" as const },
+      { id: "write", kind: "app.invoke" as const, appId, method, arguments: [] as [] },
+    ],
+    edges: [{ from: "start" as const, to: "write" as const }],
+  });
+  const marked = store.flows.create(org, workspace.id, "Marca", spec(markedApp.id, "put"));
+  const plain = store.flows.create(org, workspace.id, "Limpia", spec(plainApp.id, "look"));
+  await store.flows.enable(org, marked.id);
+  await store.flows.enable(org, plain.id);
+  const now = Date.now();
+  const insertRun = db.prepare(
+    `INSERT INTO flow_run (org_id, id, flow_id, version, workspace_id, state, input, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'active', 'null', ?, ?)`,
+  );
+  const insertStep = db.prepare(
+    `INSERT INTO flow_step (org_id, id, run_id, node_id, position, state) VALUES (?, ?, ?, ?, ?, 'ready')`,
+  );
+  const seed = (flow: { id: string; version: number }) => {
+    const runId = randomUUID();
+    insertRun.run(org, runId, flow.id, flow.version, workspace.id, now, now);
+    insertStep.run(org, randomUUID(), runId, "start", 0);
+    insertStep.run(org, randomUUID(), runId, "write", 1);
+    return runId;
+  };
+  const markedRun = seed(marked);
+  const plainRun = seed(plain);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const seen: string[] = [];
+  store.flows.bind(async (_scope, _appId, method, _args, actor, onInvocation) => {
+    const invocationId = `inv-${method}`;
+    onInvocation(invocationId);
+    if (method === "put" && actor.kind === "flow") markFlowEffect(db, org, actor.stepId);
+    seen.push(method);
+    await gate;
+    return done(method, invocationId);
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => {
+    unhandled.push(error);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const discarded = store.flows.pump().catch((error: unknown) => error);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  for (let turn = 0; turn < 40 && seen.length < 2; turn++) await flush();
+  assert.deepEqual(seen.toSorted(), ["look", "put"], "control: pump owns both steps");
+  db.close();
+  await store.close();
+  release();
+  for (let turn = 0; turn < 20; turn++) await flush();
+  const stopped = await discarded;
+  assert.deepEqual(
+    unhandled.map((error) => (error instanceof Error ? error.message : String(error))),
+    [],
+    "answering after close does not reject in the background",
+  );
+  assert.match(
+    stopped instanceof Error ? stopped.message : String(stopped),
+    /El kernel se está deteniendo/,
+    "pump rejects because the kernel is stopping",
+  );
+  const restarted = new Store(path, { freeDiskFraction: () => 1 });
+  t.after(() => restarted.close());
+  let recovered = 0;
+  restarted.flows.bind(async (_scope, _appId, method, _args, _actor, onInvocation) => {
+    recovered += 1;
+    onInvocation("again");
+    return done(method, "again");
+  });
+  restarted.flows.recover();
+  assert.equal(restarted.flows.show(org, markedRun).steps.find((step) => step.nodeId === "write")?.state, "unknown");
+  assert.equal(restarted.flows.show(org, markedRun).state, "blocked");
+  assert.equal(restarted.flows.show(org, plainRun).steps.find((step) => step.nodeId === "write")?.state, "ready");
+  await restarted.flows.pump();
+  assert.equal(recovered, 1, "recovery runs the unmarked step once and does not run the marked step");
+  assert.equal(restarted.flows.show(org, plainRun).state, "done");
+  await restarted.flows.pump();
+  assert.equal(recovered, 1, "the unmarked step is not run again");
 });

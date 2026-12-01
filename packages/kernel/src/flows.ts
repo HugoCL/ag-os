@@ -32,8 +32,18 @@ export const BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
 export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
 /** After that backoff, the terminal start-failure write keeps being retried at this steady interval. */
 export const FAILURE_RETRY_MS = 30_000;
-/** How long shutdown waits for an in-flight step to settle after its driver has stopped. */
-export const FLOW_DRAIN_MS = 10_000;
+/** What a waiter hears when the kernel closes. A caller that discards `pump` swallows this and nothing else. */
+export const KERNEL_STOPPING = "El kernel se está deteniendo.";
+
+const stopping = () => new StoreInputError(KERNEL_STOPPING);
+
+/** The startup and timer callers discard `pump`. Its stopping rejection must not surface as unhandled. */
+export function discardPump(work: Promise<void>): void {
+  void work.catch((error: unknown) => {
+    if (error instanceof StoreInputError && error.message === KERNEL_STOPPING) return;
+    throw error;
+  });
+}
 
 export type StepState = "ready" | "started" | "waiting" | "skipped" | "done" | "failed" | "unknown";
 
@@ -154,7 +164,7 @@ export class Flows {
   #busy = new Set<string>();
   /** A save the scheduler gave up on. The waiter of that run receives it. */
   #failures = new Map<string, Error>();
-  #waiters = new Map<string, Array<() => void>>();
+  #waiters = new Map<string, Array<{ resolve: () => void; reject: (error: StoreInputError) => void }>>();
   #timer: NodeJS.Timeout | undefined;
   #closed = false;
   /**
@@ -165,7 +175,6 @@ export class Flows {
   #retryCancels: Array<() => void> = [];
   /** Start-retry timers, keyed by run, so a pause or a drop can stop them. */
   #startAborts = new Map<string, Array<() => void>>();
-  #drainWaiters: Array<() => void> = [];
 
   constructor(db: DatabaseSync, audit: AuditWrite, now?: () => number) {
     this.#db = db;
@@ -179,32 +188,17 @@ export class Flows {
   }
 
   close() {
+    if (this.#closed) return;
     this.#closed = true;
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
     const cancel = this.#retryCancels;
     this.#retryCancels = [];
     for (const stop of cancel) stop();
-  }
-
-  /**
-   * Resolves when every step that was already in flight has finished, or when `timeoutMs` elapses.
-   * Shutdown stops drivers first, then waits here so a settlement can still be written.
-   */
-  drain(timeoutMs = FLOW_DRAIN_MS): Promise<void> {
-    if (this.#busy.size === 0) return Promise.resolve();
-    return new Promise((resolve) => {
-      let settled = false;
-      let timer: NodeJS.Timeout | undefined;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      timer = setTimeout(finish, timeoutMs);
-      this.#drainWaiters.push(finish);
-    });
+    const pending = [...this.#waiters.values()].flat();
+    this.#waiters.clear();
+    const error = stopping();
+    for (const waiter of pending) waiter.reject(error);
   }
 
   /** Startup only. Reads the effect marker on each `started` step and never reads the audit log or invokes an App. */
@@ -489,11 +483,21 @@ export class Flows {
   async pump(): Promise<void> {
     const watched = new Set<string>();
     for (;;) {
+      if (this.#closed) throw stopping();
       for (const id of this.#launch()) watched.add(id);
       const live = [...watched].filter((id) => !this.#settled(id));
       if (live.length === 0) return;
-      await new Promise<void>((resolve) => {
-        const cancel = live.map((id) => this.#listen(id, resolve));
+      await new Promise<void>((resolve, reject) => {
+        if (this.#closed) {
+          reject(stopping());
+          return;
+        }
+        const cancel = live.map((id) => this.#listen(id, resolve, reject));
+        if (this.#closed) {
+          for (const drop of cancel) drop();
+          reject(stopping());
+          return;
+        }
         if (live.every((id) => this.#settled(id))) {
           for (const drop of cancel) drop();
           resolve();
@@ -505,6 +509,7 @@ export class Flows {
   /** Waits until this run has no invocation in flight and no step that can run now. */
   async #untilSettled(runId: string): Promise<void> {
     for (;;) {
+      if (this.#closed) throw stopping();
       this.#launch();
       const failure = this.#failures.get(runId);
       if (failure) {
@@ -512,8 +517,17 @@ export class Flows {
         throw failure;
       }
       if (this.#settled(runId)) return;
-      await new Promise<void>((resolve) => {
-        const cancel = this.#listen(runId, resolve);
+      await new Promise<void>((resolve, reject) => {
+        if (this.#closed) {
+          reject(stopping());
+          return;
+        }
+        const cancel = this.#listen(runId, resolve, reject);
+        if (this.#closed) {
+          cancel();
+          reject(stopping());
+          return;
+        }
         if (this.#settled(runId)) {
           cancel();
           resolve();
@@ -522,14 +536,15 @@ export class Flows {
     }
   }
 
-  #listen(runId: string, resolve: () => void): () => void {
+  #listen(runId: string, resolve: () => void, reject: (error: StoreInputError) => void): () => void {
+    const entry = { resolve, reject };
     const list = this.#waiters.get(runId) ?? [];
-    list.push(resolve);
+    list.push(entry);
     this.#waiters.set(runId, list);
     return () => {
       const current = this.#waiters.get(runId);
       if (!current) return;
-      const next = current.filter((item) => item !== resolve);
+      const next = current.filter((item) => item !== entry);
       if (next.length === 0) this.#waiters.delete(runId);
       else this.#waiters.set(runId, next);
     };
@@ -538,10 +553,11 @@ export class Flows {
   #wake(runId: string) {
     const list = this.#waiters.get(runId);
     this.#waiters.delete(runId);
-    for (const resolve of list ?? []) resolve();
+    for (const waiter of list ?? []) waiter.resolve();
   }
 
   #settled(runId: string): boolean {
+    if (this.#closed) throw stopping();
     return !this.#busy.has(runId) && !this.#hasDueStep(runId);
   }
 
@@ -614,7 +630,7 @@ export class Flows {
     this.#timer = setTimeout(
       () => {
         this.#timer = undefined;
-        void this.pump();
+        discardPump(this.pump());
       },
       Math.max(0, ms),
     );
@@ -623,7 +639,7 @@ export class Flows {
 
   async #execute(job: Job) {
     const plan = await this.#claim(job);
-    if (!plan) return;
+    if (!plan || this.#closed) return;
     const runner = this.#run;
     if (!runner) throw new StoreInputError("El kernel no está listo para ejecutar el flujo.");
     const actor: InvocationActor = {
@@ -641,26 +657,9 @@ export class Flows {
     } catch {
       attempt = { status: "silent", unknownWrite: false, invocationId: "" };
     }
-    // Shutdown closed the scheduler before the App was called. Leave the step ready; if this write cannot land, the
-    // started row and its effect marker are what recovery reads.
-    if (this.#closed && attempt.status === "silent" && attempt.invocationId === "" && !attempt.unknownWrite) {
-      this.#restoreUninvoked(job, plan.stepId);
-      return;
-    }
+    // A stop is a crash. Leave the started row and its marker for recovery, and do not touch the store.
+    if (this.#closed) return;
     await this.#saveResult(job, plan.stepId, attempt);
-  }
-
-  #restoreUninvoked(job: Job, stepId: string) {
-    try {
-      transaction(this.#db, () => {
-        const step = this.#step(job.orgId, stepId);
-        if (step?.state !== "started") return;
-        transition("started", "ready");
-        this.#db.prepare("UPDATE flow_step SET state = 'ready' WHERE org_id = ? AND id = ?").run(job.orgId, stepId);
-      });
-    } catch {
-      // The store may already be closed.
-    }
   }
 
   /**
@@ -670,6 +669,7 @@ export class Flows {
    */
   async #claim(job: Job) {
     for (let attempt = 0; ; attempt++) {
+      if (this.#closed) return;
       try {
         const plan = transaction(this.#db, () => this.#plan(job));
         if (!plan) return;
@@ -685,10 +685,10 @@ export class Flows {
         if (!claimed) return;
         return plan;
       } catch (error) {
+        if (this.#closed) return;
         if (SAVE_BACKOFF_MS[attempt] === undefined) {
-          if (this.#closed) throw saveFailure(error);
           const persisted = await this.#persistStartFailure(job, error);
-          if (persisted === "aborted") return;
+          if (persisted === "aborted" || this.#closed) return;
           throw saveFailure(error);
         }
         const outcome = await this.#waitOrGiveUp(attempt, error, job.runId);
@@ -703,11 +703,13 @@ export class Flows {
    */
   async #saveResult(job: Job, stepId: string, attempt: FlowAttempt) {
     for (let index = 0; ; index++) {
+      if (this.#closed) return;
       try {
         this.#settle(job, stepId, attempt);
         return;
       } catch (error) {
-        await this.#waitOrGiveUp(index, error);
+        if (this.#closed) return;
+        if ((await this.#waitOrGiveUp(index, error)) === "aborted") return;
       }
     }
   }
@@ -719,7 +721,7 @@ export class Flows {
   async #persistStartFailure(job: Job, error: unknown): Promise<"saved" | "aborted"> {
     const message = saveFailure(error).message;
     for (let index = 0; ; index++) {
-      if (this.#closed) throw saveFailure(error);
+      if (this.#closed) return "aborted";
       try {
         const outcome = transaction(this.#db, () => {
           const step = this.#step(job.orgId, job.stepId);
@@ -740,10 +742,10 @@ export class Flows {
             throw unreachable;
           }
         }
-      } catch (writeError) {
+      } catch {
         this.#unstartable.add(job.runId);
         const delay = SAVE_BACKOFF_MS[index] ?? FAILURE_RETRY_MS;
-        if (await this.#delay(delay, writeError, job.runId)) {
+        if (await this.#delay(delay, job.runId)) {
           this.#unstartable.delete(job.runId);
           return "aborted";
         }
@@ -752,17 +754,18 @@ export class Flows {
   }
 
   async #waitOrGiveUp(index: number, error: unknown, runId?: string): Promise<"retry" | "aborted"> {
+    if (this.#closed) return "aborted";
     const delay = SAVE_BACKOFF_MS[index];
-    if (this.#closed || delay === undefined) throw saveFailure(error);
-    if (await this.#delay(delay, error, runId)) return "aborted";
-    if (this.#closed) throw saveFailure(error);
+    if (delay === undefined) throw saveFailure(error);
+    if (await this.#delay(delay, runId)) return "aborted";
+    if (this.#closed) return "aborted";
     return "retry";
   }
 
-  /** Waits out a save retry. Shutdown rejects it. Pausing or dropping `runId` resolves `true` and leaves the step. */
-  #delay(ms: number, error: unknown, runId?: string): Promise<boolean> {
-    if (this.#closed) throw saveFailure(error);
-    return new Promise((resolve, reject) => {
+  /** Waits out a save retry. Closing, pausing, or dropping resolves `true` and leaves the step. */
+  #delay(ms: number, runId?: string): Promise<boolean> {
+    if (this.#closed) return Promise.resolve(true);
+    return new Promise((resolve) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
       let abort: (() => void) | undefined;
@@ -774,10 +777,10 @@ export class Flows {
         clearTimeout(timer);
         fn();
       };
-      const cancel = () => finish(() => reject(saveFailure(error)));
-      abort = () => finish(() => resolve(true));
+      const cancel = () => finish(() => resolve(true));
+      abort = cancel;
       timer = setTimeout(() => {
-        finish(() => (this.#closed ? reject(saveFailure(error)) : resolve(false)));
+        finish(() => resolve(this.#closed));
       }, ms);
       timer.unref();
       this.#retryCancels.push(cancel);
@@ -799,10 +802,6 @@ export class Flows {
 
   #releaseBusy(runId: string) {
     this.#busy.delete(runId);
-    if (this.#busy.size > 0) return;
-    const waiters = this.#drainWaiters;
-    this.#drainWaiters = [];
-    for (const resolve of waiters) resolve();
   }
 
   /** Drops a start retry and the held-out mark so a later resume is scheduled normally. */
@@ -975,7 +974,7 @@ export class Flows {
     for (let index = 0; ; index++) {
       const delay = SAVE_BACKOFF_MS[index] ?? FAILURE_RETRY_MS;
       try {
-        if (await this.#delay(delay, error, job.runId)) return;
+        if (await this.#delay(delay, job.runId)) return;
       } catch {
         return;
       }
@@ -1016,6 +1015,7 @@ export class Flows {
   }
 
   #note(orgId: string, stepId: string, invocationId: string) {
+    if (this.#closed) return;
     transaction(this.#db, () => {
       this.#db
         .prepare(

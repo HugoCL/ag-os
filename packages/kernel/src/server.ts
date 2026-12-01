@@ -25,7 +25,7 @@ import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { type WebSocket, WebSocketServer } from "ws";
 import { type AppGatewayConfig, createAppGateway } from "./app-gateway.ts";
 import { createChatSources, type PolicySnapshot, policySnapshot, type sourcePolicy } from "./chat-sources.ts";
-import { FLOW_DRAIN_MS } from "./flows.ts";
+import { discardPump } from "./flows.ts";
 import { type Scope, scopeOf } from "./identity-store.ts";
 import { Kernel, type KernelOptions } from "./kernel.ts";
 import { type Credential, createOidc, type identityConfig } from "./oidc.ts";
@@ -286,11 +286,10 @@ function createControl(options: ServerOptions) {
         });
     } finally {
       try {
-        // Cancel scheduling before stopping drivers, so an in-flight invoke settles while SQLite is still open.
+        // Stop admitting steps. One already in flight is recovered on the next start, from its effect marker.
         store.flows.close();
         kernel.close();
         await kernel.shutdown();
-        await store.flows.drain(FLOW_DRAIN_MS);
       } finally {
         try {
           await store.close();
@@ -303,7 +302,7 @@ function createControl(options: ServerOptions) {
   async function listen() {
     await store.recoverActions();
     store.flows.recover();
-    void store.flows.pump();
+    discardPump(store.flows.pump());
     store.chats.recover();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

@@ -426,8 +426,9 @@ export class Kernel {
       throw error instanceof GateBusy ? new AppBusyError() : error;
     }
     try {
-      // The process may have ended while the invocation waited. The App has not been called, so nothing applied.
-      if (this.#running.get(running.info.id) !== running) throw new ProcessGoneError();
+      // The process may have ended, or the kernel may have closed, while the invocation waited at the gate.
+      // The App has not been called, so nothing applied.
+      if (this.#closed || this.#running.get(running.info.id) !== running) throw new ProcessGoneError();
       const decision = access?.();
       if (lapsed) throw lapsed;
       this.#requireSqlReconciled(org, running.info.appId);
@@ -437,9 +438,9 @@ export class Kernel {
       let result: JsonValue;
       try {
         if (!readOnly && mayRunInit(actor)) await this.#init(running, org, running.info.appId);
-        // Init can return after the process has exited. The method is not admitted yet, so this is the same case
-        // as a process that left the registry while the invocation waited: start another, and do not call this one.
-        if (this.#running.get(running.info.id) !== running) throw new ProcessGoneError();
+        // Init can return after the process has exited, or after close began. The method is not admitted yet, so
+        // this is the same case as a process that left the registry while the invocation waited: do not call it.
+        if (this.#closed || this.#running.get(running.info.id) !== running) throw new ProcessGoneError();
         result = await this.#guest(
           running,
           {
