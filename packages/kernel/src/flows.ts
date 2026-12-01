@@ -47,6 +47,7 @@ export const SAVE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as c
 export const FAILURE_RETRY_MS = 30_000;
 /** What a waiter hears when the kernel closes. */
 export const KERNEL_STOPPING = "El kernel se está deteniendo.";
+export const INPUT_TOO_LARGE = "La entrada del flujo supera 1 MiB.";
 
 const stopping = () => new StoreInputError(KERNEL_STOPPING);
 
@@ -480,7 +481,7 @@ export class Flows {
     const parsedInput = parseJsonValue(input);
     if (!parsedInput.ok) throw new StoreInputError("La entrada del flujo no es JSON.");
     const inputText = JSON.stringify(parsedInput.value);
-    if (exceedsOutputLimit(inputText)) throw new StoreInputError("La entrada del flujo supera 1 MiB.");
+    if (exceedsOutputLimit(inputText)) throw new StoreInputError(INPUT_TOO_LARGE);
     const version = this.#version(flow, flow.enabledVersion);
     const spec = this.#parseSpec(flow.orgId, flow.workspaceId, JSON.parse(version.spec));
     if (!spec.nodes.some((node) => node.kind === "trigger.manual")) {
@@ -558,6 +559,32 @@ export class Flows {
         )
         .all(flow.orgId, flow.id) as { id: string; flowId: string; version: number; state: string; createdAt: number }[]
     ).map((row) => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
+  }
+
+  /** The owner's flows in one workspace, newest change first. A read: it changes nothing. */
+  list(scope: Scope, workspaceId: unknown): FlowInfo[] {
+    const owned = this.#workspace(scope, workspaceId);
+    return this.#db
+      .prepare("SELECT id FROM flow WHERE org_id = ? AND workspace_id = ? ORDER BY updated_at DESC, id")
+      .all(owned.org, owned.workspaceId)
+      .map((row) => this.#info(owned.org, row.id as string));
+  }
+
+  /** An owned flow and one saved version of it, the latest by default, with the latest version's number. A read. */
+  read(
+    scope: Scope,
+    flowId: unknown,
+    version?: unknown,
+  ): { flow: FlowInfo; version: number; latest: number; spec: FlowSpec } {
+    const flow = this.#ownedFlow(scope, flowId);
+    const latest = this.#nextVersion(flow.orgId, flow.id) - 1;
+    const selected = this.#version(flow, version ?? latest);
+    return {
+      flow: this.#info(flow.orgId, flow.id),
+      version: selected.version,
+      latest,
+      spec: JSON.parse(selected.spec) as FlowSpec,
+    };
   }
 
   show(scope: Scope, runId: unknown): FlowRunView {

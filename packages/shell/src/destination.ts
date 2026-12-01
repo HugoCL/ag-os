@@ -4,15 +4,21 @@ export type Destination =
   | { kind: "chat"; chatId: string }
   | { kind: "agents" }
   | { kind: "apps" }
-  | { kind: "app"; appId: string };
+  | { kind: "app"; appId: string }
+  | { kind: "flows" }
+  | { kind: "flow"; flowId: string };
 
 const chatPath = /^\/shell\/chats\/([A-Za-z0-9-]+)$/;
 const appPath = /^\/shell\/apps\/([A-Za-z0-9-]+)$/;
+const flowPath = /^\/shell\/flows\/([A-Za-z0-9-]+)$/;
 
 /** Any other path under /shell is a new chat. */
 export function parseDestination(pathname: string, search: string): Destination {
   if (pathname === "/shell/agents") return { kind: "agents" };
   if (pathname === "/shell/apps") return { kind: "apps" };
+  if (pathname === "/shell/flows") return { kind: "flows" };
+  const flowId = pathname.match(flowPath)?.[1];
+  if (flowId) return { kind: "flow", flowId };
   const appId = pathname.match(appPath)?.[1];
   if (appId) return { kind: "app", appId };
   const chatId = pathname.match(chatPath)?.[1];
@@ -50,6 +56,10 @@ export function destinationPath(destination: Destination): string {
       return "/shell/apps";
     case "app":
       return `/shell/apps/${destination.appId}`;
+    case "flows":
+      return "/shell/flows";
+    case "flow":
+      return `/shell/flows/${destination.flowId}`;
   }
 }
 
@@ -80,6 +90,9 @@ export function destinationTitle(
         apps?.find(({ id }) => id === destination.appId)?.title ??
         "App"
       );
+    case "flows":
+    case "flow":
+      return "Flujos";
   }
 }
 
@@ -92,9 +105,88 @@ export function railCurrent(destination: Destination): { row: string | undefined
       return { row: destination.appId, appList: false };
     case "agents":
       return { row: "agents", appList: false };
+    case "flows":
+    case "flow":
+      return { row: "flows", appList: false };
     case "apps":
       return { row: undefined, appList: true };
     case "new-chat":
       return { row: undefined, appList: false };
   }
+}
+
+export const LEAVE_UNSAVED_FLOW = "Este flujo tiene cambios sin guardar. ¿Quieres salir y descartarlos?";
+
+/** Whether the Shell may leave the current view: always, unless a flow has unsaved changes and the person stays. */
+export const mayLeave = (unsaved: boolean, ask: (message: string) => boolean) => !unsaved || ask(LEAVE_UNSAVED_FLOW);
+
+/** The part of `window.history` the guard uses. */
+export type ShellHistory = {
+  readonly state: unknown;
+  readonly length: number;
+  pushState(state: unknown, unused: string, url: string): void;
+  replaceState(state: unknown, unused: string): void;
+  go(delta: number): void;
+};
+
+const indexOf = (state: unknown) =>
+  typeof state === "object" && state !== null && "index" in state && typeof state.index === "number"
+    ? state.index
+    : undefined;
+
+/**
+ * The Shell's guard for a flow with unsaved changes. Each entry the Shell pushes carries its index, so Cancelar on
+ * Back or Forward returns to the entry it left with `go` and the forward entries stay. A sign-out asks before its
+ * request; once the session is gone nothing can be saved, so the reload after it does not ask again.
+ */
+export function leaveGuard(history: ShellHistory, ask: (message: string) => boolean, here: () => string) {
+  // A load with no state, such as a plain link, adds the last entry. A reload or a traversal keeps the entry's index.
+  let shown = indexOf(history.state) ?? history.length - 1;
+  let shownAt = here();
+  if (indexOf(history.state) === undefined) history.replaceState({ index: shown }, "");
+  let unsaved = false;
+  let signedOut = false;
+  let undoing = false;
+  const mayLeaveNow = () => signedOut || mayLeave(unsaved, ask);
+  const push = (url: string) => {
+    shown += 1;
+    shownAt = url;
+    history.pushState({ index: shown }, "", url);
+  };
+  return {
+    mark(next: boolean) {
+      unsaved = next;
+    },
+    mayLeave: mayLeaveNow,
+    push,
+    /** After a popstate: whether the Shell shows the new location. The popstate of an undo shows nothing. */
+    popped(state: unknown): boolean {
+      const index = indexOf(state);
+      if (undoing && index === shown) {
+        undoing = false;
+        return false;
+      }
+      undoing = false;
+      if (mayLeaveNow()) {
+        if (index !== undefined) shown = index;
+        shownAt = here();
+        return true;
+      }
+      if (index === undefined) {
+        // Only an entry made outside the Shell, such as a typed fragment, has no index for `go`: push the shown address.
+        push(shownAt);
+      } else {
+        undoing = true;
+        history.go(shown - index);
+      }
+      return false;
+    },
+    warnsOnUnload: () => unsaved && !signedOut,
+    async signOut(logout: () => Promise<boolean>): Promise<"stayed" | "failed" | "signed-out"> {
+      if (!mayLeaveNow()) return "stayed";
+      if (!(await logout())) return "failed";
+      signedOut = true;
+      return "signed-out";
+    },
+  };
 }

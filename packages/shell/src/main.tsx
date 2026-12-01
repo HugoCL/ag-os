@@ -1,13 +1,21 @@
 import { defaultPreset, presets } from "virtual:ag-os-theme";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AgentList } from "./agents";
 import { type AppDraft, AppDraftPanel, AppList, type AppSummary, RunningApp } from "./apps";
 import { ShareDialog, SharedBlueprint, SharedChat, type ShareTarget } from "./chat-sharing";
-import { destinationPath, destinationTitle, type Named, promoteDraft, railCurrent, viewAt } from "./destination.ts";
+import {
+  destinationPath,
+  destinationTitle,
+  leaveGuard,
+  type Named,
+  promoteDraft,
+  railCurrent,
+  viewAt,
+} from "./destination.ts";
 import { draftFocus, rejectedPrompt } from "./draft.ts";
 import { SourceCitations, type SourceLabel, type SourceParts, SourcePicker } from "./source-parts";
 import { type SourceSelection, scopeSourceSelection, sourcesForRetry } from "./source-selection.ts";
@@ -82,6 +90,10 @@ type ShellMessage = UIMessage<unknown, { sources: SourceParts }>;
 const textOf = (message: ShellMessage) => message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 
 const agentsPath = destinationPath({ kind: "agents" });
+const flowsPath = destinationPath({ kind: "flows" });
+// Flujos loads on its first visit, so the chat does not download the canvas.
+const FlowList = lazy(() => import("./flows").then((module) => ({ default: module.FlowList })));
+const FlowEditor = lazy(() => import("./flows").then((module) => ({ default: module.FlowEditor })));
 const createAppPath = destinationPath({ kind: "new-chat", appBrief: true });
 
 const viewHere = (navigation: number) => viewAt(window.location.pathname, window.location.search, navigation);
@@ -685,21 +697,57 @@ function Shell() {
     if (viewRef.current.destination.kind === "apps") loadApps();
   }, [loadApps]);
 
+  // A flow with unsaved changes asks before any in-Shell navigation, the browser's back and forward, a reload, and a
+  // sign-out included. Every history entry the Shell adds goes through the guard, which numbers it.
+  const [guard] = useState(() =>
+    leaveGuard(
+      window.history,
+      (message) => window.confirm(message),
+      () => window.location.pathname + window.location.search,
+    ),
+  );
+  const markUnsavedFlow = useCallback((unsaved: boolean) => guard.mark(unsaved), [guard]);
+
   useEffect(() => {
-    window.addEventListener("popstate", showLocation);
-    return () => window.removeEventListener("popstate", showLocation);
-  }, [showLocation]);
+    const popped = (event: PopStateEvent) => {
+      if (guard.popped(event.state)) showLocation();
+    };
+    const warn = (event: BeforeUnloadEvent) => {
+      if (guard.warnsOnUnload()) event.preventDefault();
+    };
+    window.addEventListener("popstate", popped);
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      window.removeEventListener("popstate", popped);
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [guard, showLocation]);
+
+  /** A chat or flow created with no workspace selected landed in the personal one, which the Shell now selects. */
+  function adoptWorkspace(id: string) {
+    if (workspaceId !== null) return;
+    setWorkspaceId(id);
+    if (workspaces.some((workspace) => workspace.id === id)) return;
+    void fetch("/shell/api/workspaces")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { workspaces: Workspace[] } | null) => {
+        if (data) setWorkspaces(data.workspaces);
+      })
+      .catch(() => {});
+  }
 
   function go(path: string) {
-    if (window.location.pathname + window.location.search !== path) window.history.pushState(null, "", path);
+    if (window.location.pathname + window.location.search !== path && !guard.mayLeave()) return;
+    if (window.location.pathname + window.location.search !== path) guard.push(path);
     showLocation();
   }
 
   /** A new chat's first message created it. While its draft is still the view, its URL replaces the draft's. */
   function showCreatedChat(thread: string, chat: ChatSummary) {
+    adoptWorkspace(chat.workspaceId);
     const promoted = promoteDraft(viewRef.current, thread, chat.id);
     if (!promoted) return;
-    window.history.pushState(null, "", destinationPath(promoted.destination));
+    guard.push(destinationPath(promoted.destination));
     viewRef.current = promoted;
     setView(promoted);
     setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
@@ -715,6 +763,7 @@ function Shell() {
       });
       if (!response.ok) return false;
       const { chat } = (await response.json()) as { chat: ChatSummary };
+      adoptWorkspace(chat.workspaceId);
       // The person moved on while the chat was created, so it waits in its workspace's list.
       if (navigation.current !== started) return true;
       setChats((prev) => [chat, ...prev]);
@@ -732,14 +781,18 @@ function Shell() {
     setRailOpen(false);
   }
 
+  // An unsaved flow asks before the request: Cancelar keeps the session, so Guardar still works.
   async function signOut() {
-    try {
-      const response = await fetch("/auth/logout", { method: "POST" });
-      if (response.ok || response.status === 401) window.location.replace("/shell");
-      else failSignOut();
-    } catch {
-      failSignOut();
-    }
+    const outcome = await guard.signOut(async () => {
+      try {
+        const response = await fetch("/auth/logout", { method: "POST" });
+        return response.ok || response.status === 401;
+      } catch {
+        return false;
+      }
+    });
+    if (outcome === "signed-out") window.location.replace("/shell");
+    else if (outcome === "failed") failSignOut();
   }
 
   const workspaceName = workspaces.find(({ id }) => id === workspaceId)?.name ?? workspaces[0]?.name ?? "Personal";
@@ -830,7 +883,10 @@ function Shell() {
               ) : undefined
             }
             logo={brand.logo}
-            views={[{ id: "agents", title: "Agentes", href: agentsPath }]}
+            views={[
+              { id: "agents", title: "Agentes", href: agentsPath },
+              { id: "flows", title: "Flujos", href: flowsPath },
+            ]}
             chats={railChats}
             apps={railApps}
             current={current.row}
@@ -861,6 +917,32 @@ function Shell() {
         {logoutAlert}
         {destination.kind === "agents" ? (
           <AgentList key={workspaceId ?? ""} workspaceId={workspaceId} onStart={startAgentChat} />
+        ) : destination.kind === "flows" || destination.kind === "flow" ? (
+          <Suspense
+            fallback={
+              <p role="status" className="ag-hint">
+                Cargando Flujos…
+              </p>
+            }
+          >
+            {destination.kind === "flows" ? (
+              <FlowList
+                key={workspaceId ?? ""}
+                workspaceId={workspaceId}
+                onOpen={(id, flowWorkspace) => {
+                  adoptWorkspace(flowWorkspace);
+                  go(`${flowsPath}/${id}`);
+                }}
+              />
+            ) : (
+              <FlowEditor
+                key={destination.flowId}
+                flowId={destination.flowId}
+                onBack={() => go(flowsPath)}
+                onUnsavedChange={markUnsavedFlow}
+              />
+            )}
+          </Suspense>
         ) : destination.kind === "apps" ? (
           <AppList
             apps={apps}

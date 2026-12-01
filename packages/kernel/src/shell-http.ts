@@ -3,10 +3,19 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type AgentProfile, type createReply, defaultAgentProfileId, replayReply } from "@ag-os/agent";
-import { type AppId, type Identity, StoreInputError, sha256, type WorkspaceId } from "@ag-os/protocol";
+import {
+  type AppId,
+  type FlowRunView,
+  type Identity,
+  StoreInputError,
+  sha256,
+  type WorkspaceId,
+} from "@ag-os/protocol";
 import type { ChangeSet } from "./change-sets.ts";
 import { type createChatSources, parseSourceIds } from "./chat-sources.ts";
 import { normalizeTitle, type PinnedProfile } from "./chat-store.ts";
+import { isTrigger } from "./flow-spec.ts";
+import { INPUT_TOO_LARGE, MAX_OUTPUT_BYTES } from "./flows.ts";
 import { AccessDeniedError, AppBusyError, RefusedError } from "./kernel.ts";
 import { LIVE_VIEW_ID, type LiveBinding, type LiveRender, STREAM_ID, serveLiveStream } from "./live-hub.ts";
 import type { createOidc } from "./oidc.ts";
@@ -25,14 +34,28 @@ const maxRequestIdLength = 128;
 const maxActive = 16;
 const maxDuration = 60_000;
 const csp = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'";
+/** A FlowSpec of 50 nodes with its arguments fits; the chat routes keep the smaller limit. */
+const maxFlowBytes = 262_144;
+const FLOW_UNAVAILABLE = "Ese flujo no está disponible.";
+/** A manual run's body: the engine's largest input inside `{"input":…}`. The other flow actions keep `maxBytes`. */
+const maxRunBytes = MAX_OUTPUT_BYTES + '{"input":}'.length;
+/** The methods of the checklist template, which every App made in the Shell runs. Other Apps name their own. */
+const checklistMethods = [
+  { name: "view", params: [] },
+  { name: "add", params: ["texto"] },
+  { name: "toggle", params: ["índice", "hecho"] },
+];
 
-async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown> | 400 | 413 | 415> {
+async function readJsonObject(
+  request: IncomingMessage,
+  limit = maxBytes,
+): Promise<Record<string, unknown> | 400 | 413 | 415> {
   if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") return 415;
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
-    if (bytes > maxBytes) {
+    if (bytes > limit) {
       request.resume();
       return 413;
     }
@@ -160,6 +183,8 @@ export function createShell(
     | "blueprints"
     | "agentProfiles"
     | "isAgentProfileOff"
+    | "flows"
+    | "listApps"
     | "live"
     | "identity"
   >,
@@ -194,6 +219,137 @@ export function createShell(
     response.writeHead(200, { "Content-Type": `${contentType}${charset}` }).end(file);
   }
 
+  /** A flow route answers a refusal of the kernel with its Spanish message. Every call names the person, so the kernel checks the owner. */
+  async function flowRoute(
+    request: IncomingMessage,
+    response: ServerResponse,
+    path: string,
+    url: URL,
+    user: Identity,
+    sessionActive: () => boolean,
+  ) {
+    const { flows } = store;
+    /** `tooLarge` is the refusal of a body over `limit`, for a route whose limit a person can reach. */
+    const write = async (limit = maxBytes, tooLarge?: string) => {
+      const body = await readJsonObject(request, limit);
+      const refusal = body === 413 && tooLarge;
+      if (typeof body === "number" && !refusal) {
+        response.writeHead(body).end();
+        return undefined;
+      }
+      if (!sessionActive()) {
+        response.writeHead(401).end();
+        return undefined;
+      }
+      if (typeof body === "number") {
+        sendJson(response, 413, { error: tooLarge });
+        return undefined;
+      }
+      return body;
+    };
+    const runView = (run: FlowRunView) => ({ run, spec: flows.read(user, run.flowId, run.version).spec });
+    try {
+      if (path === "/shell/api/flows") {
+        const workspaceId = url.searchParams.get("workspaceId") ?? chats.listWorkspaces(user)[0]?.id;
+        if (request.method === "GET") {
+          if (!workspaceId) return sendJson(response, 200, { flows: [], apps: [] });
+          const shellApps = new Set(appDrafts.apps(user).map(({ id }) => id as string));
+          const apps = store
+            .listApps(user)
+            .filter((app) => app.workspaceId === workspaceId)
+            .map(({ id, name }) => ({ id, name, ...(shellApps.has(id) ? { methods: checklistMethods } : {}) }));
+          return sendJson(response, 200, { flows: flows.list(user, workspaceId), apps });
+        }
+        if (request.method === "POST") {
+          const body = await write(maxFlowBytes);
+          if (!body) return;
+          const keys = Object.keys(body).length - ("workspaceId" in body ? 1 : 0);
+          if (keys !== 2 || !("name" in body) || !("spec" in body)) return response.writeHead(400).end();
+          // A first flow, like a first chat, provisions the owner's personal workspace.
+          const target = "workspaceId" in body ? body.workspaceId : chats.ensureWorkspace(user).id;
+          const flow = flows.create(user, target, body.name, body.spec);
+          return sendJson(response, 201, flows.read(user, flow.id));
+        }
+        return response.writeHead(405).end();
+      }
+      const flowMatch = path.match(/^\/shell\/api\/flows\/([0-9a-f-]{36})(?:\/(enable|disable|run|runs))?$/u);
+      if (flowMatch?.[1]) {
+        const [, flowId, action] = flowMatch;
+        if (!action && request.method === "GET") {
+          const version = url.searchParams.get("version");
+          const selected =
+            version === null ? undefined : /^[1-9][0-9]{0,8}$/u.test(version) ? Number(version) : version;
+          return sendJson(response, 200, flows.read(user, flowId, selected));
+        }
+        if (!action && request.method === "PATCH") {
+          const body = await write(maxFlowBytes);
+          if (!body) return;
+          if (Object.keys(body).length !== 1 || !("spec" in body)) return response.writeHead(400).end();
+          flows.update(user, flowId, body.spec);
+          return sendJson(response, 200, flows.read(user, flowId));
+        }
+        if (action === "runs" && request.method === "GET") {
+          const triggers = new Map<number, string | undefined>();
+          const trigger = (version: number) => {
+            if (!triggers.has(version)) {
+              triggers.set(version, flows.read(user, flowId, version).spec.nodes.find(isTrigger)?.kind);
+            }
+            return triggers.get(version);
+          };
+          const runs = flows.runs(user, flowId).map((run) => ({ ...run, trigger: trigger(run.version) }));
+          return sendJson(response, 200, { runs });
+        }
+        if (action && action !== "runs" && request.method === "POST") {
+          const body = action === "run" ? await write(maxRunBytes, INPUT_TOO_LARGE) : await write();
+          if (!body) return;
+          if (action === "run") {
+            if (Object.keys(body).some((key) => key !== "input")) return response.writeHead(400).end();
+            const ran = await flows.run(user, flowId, body.input ?? null);
+            if (!sessionActive()) return response.writeHead(401).end();
+            return sendJson(response, 200, runView(ran));
+          }
+          if (Object.keys(body).length !== 0) return response.writeHead(400).end();
+          if (action === "enable") await flows.enable(user, flowId);
+          else flows.disable(user, flowId);
+          if (!sessionActive()) return response.writeHead(401).end();
+          return sendJson(response, 200, flows.read(user, flowId));
+        }
+        return response.writeHead(405).end();
+      }
+      const runMatch = path.match(
+        /^\/shell\/api\/flow-runs\/([0-9a-f-]{36})(?:\/(retry|drop)|\/steps\/([0-9a-f-]{36})\/(approve|deny))?$/u,
+      );
+      if (runMatch?.[1]) {
+        const [, runId, runAction, stepId, decision] = runMatch;
+        if (!runAction && !decision) {
+          if (request.method !== "GET") return response.writeHead(405).end();
+          return sendJson(response, 200, runView(flows.show(user, runId)));
+        }
+        if (request.method !== "POST") return response.writeHead(405).end();
+        const body = await write();
+        if (!body) return;
+        if (Object.keys(body).length !== 0) return response.writeHead(400).end();
+        const run =
+          runAction === "retry"
+            ? await flows.retry(user, runId)
+            : runAction === "drop"
+              ? flows.drop(user, runId)
+              : decision === "approve"
+                ? await flows.approve(user, runId, stepId)
+                : await flows.deny(user, runId, stepId);
+        if (!sessionActive()) return response.writeHead(401).end();
+        return sendJson(response, 200, runView(run));
+      }
+      return response.writeHead(404).end();
+    } catch (error) {
+      // An action can end after the session did. Ask again before any other answer, as the Shell App route does.
+      if (!sessionActive()) return response.writeHead(401).end();
+      if (!(error instanceof StoreInputError)) throw error;
+      if (error.message === FLOW_UNAVAILABLE) return sendJson(response, 404, { error: FLOW_UNAVAILABLE });
+      return sendJson(response, 409, { error: error.message });
+    }
+  }
+
   return {
     signOut(session: string) {
       for (const entry of active.values()) {
@@ -222,7 +378,8 @@ export function createShell(
           path === "/shell" ||
           path === "/shell/apps" ||
           path === "/shell/agents" ||
-          /^\/shell\/(chats|apps)\/[A-Za-z0-9-]+$/.test(path) ||
+          path === "/shell/flows" ||
+          /^\/shell\/(chats|apps|flows)\/[A-Za-z0-9-]+$/.test(path) ||
           sharedPagePath.test(path)
         ) {
           return serveStatic(response, "index.html", "text/html");
@@ -575,6 +732,14 @@ export function createShell(
           // A render that did not finish keeps the read set of its live view.
           seen.render?.fail();
         }
+      }
+
+      if (
+        path === "/shell/api/flows" ||
+        path.startsWith("/shell/api/flows/") ||
+        path.startsWith("/shell/api/flow-runs/")
+      ) {
+        return flowRoute(request, response, path, url, user, () => oidc.sessionActive(session));
       }
 
       if (request.method === "GET" && path === "/shell/api/sources") {

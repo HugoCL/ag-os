@@ -481,7 +481,8 @@ function AccessPanel({
   useEffect(() => {
     const code = new URLSearchParams(window.location.hash.slice(1)).get("link");
     if (!code) return;
-    window.history.replaceState(null, "", window.location.pathname);
+    // The entry keeps its state, which numbers it for the Shell's history guard.
+    window.history.replaceState(window.history.state, "", window.location.pathname);
     const [providerId, binding] = (sessionStorage.getItem(browserKey) ?? "").split(":");
     sessionStorage.removeItem(browserKey);
     setPending(true);

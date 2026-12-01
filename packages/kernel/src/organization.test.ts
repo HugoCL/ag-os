@@ -23,6 +23,7 @@ import WebSocket from "ws";
 import { AppDrafts } from "./app-drafts.ts";
 import { key, sourcePolicy } from "./chat-sources.ts";
 import { ChatStore } from "./chat-store.ts";
+import { MAX_OUTPUT_BYTES } from "./flows.ts";
 import { identityConfig } from "./oidc.ts";
 import { policyBounds } from "./policy.ts";
 import { startOrganization } from "./server.ts";
@@ -902,6 +903,255 @@ test("a chat brief previews privately, cancels terminally, and confirms one pers
     assert.deepEqual(await (await get(appPath)).json(), added);
     assert.deepEqual(await decide(), first);
   }
+});
+
+test("only the owner reaches the flow routes, and the owner builds, runs, approves, drops, and reads a flow", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const model = await startModelFixture();
+  t.after(model.close);
+  const app = await kernel(t, issuer.issuer, 3600, undefined, model.endpoint);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const get = (path: string, user = cookie) => call("GET", path, undefined, user);
+  const post = (path: string, body: unknown = {}, user = cookie) => call("POST", path, body, user);
+  const { chat } = (await (await post("chats")).json()) as { chat: { id: string; workspaceId: string } };
+  const stream = await post(`chats/${chat.id}/messages`, {
+    prompt: "Crea una app de lista para la mudanza",
+    requestId: "a",
+  });
+  assert.match(await stream.text(), /"toolCallId":"call_app"/);
+  const { drafts } = (await (await get(`chats/${chat.id}`)).json()) as { drafts: { id: string }[] };
+  const confirmed = await post(`drafts/${drafts[0]?.id}/confirm`);
+  const { appId } = (await confirmed.json()) as { appId: string };
+  const listPath = `flows?workspaceId=${chat.workspaceId}`;
+
+  assert.equal((await get(listPath, foreign)).status, 404);
+  assert.deepEqual(await (await get(listPath)).json(), {
+    flows: [],
+    apps: [
+      {
+        id: appId,
+        name: "Lista de mudanza",
+        methods: [
+          { name: "view", params: [] },
+          { name: "add", params: ["texto"] },
+          { name: "toggle", params: ["índice", "hecho"] },
+        ],
+      },
+    ],
+  });
+  const spec = {
+    version: 1,
+    nodes: [
+      { id: "start", kind: "trigger.manual" },
+      { id: "read", kind: "app.invoke", appId, method: "view", arguments: [] },
+      {
+        id: "gate",
+        kind: "branch",
+        cases: [{ read: { source: "node", node: "read", pointer: "/items/1" }, compare: "exists", to: "ask" }],
+      },
+      { id: "ask", kind: "approval" },
+      { id: "close", kind: "app.invoke", appId, method: "add", arguments: [{ constant: "Entregar llaves" }] },
+    ],
+    edges: [
+      { from: "start", to: "read" },
+      { from: "read", to: "gate" },
+      { from: "gate", to: "ask" },
+      { from: "ask", to: "close" },
+    ],
+  };
+  const create = { workspaceId: chat.workspaceId, name: "Mudanza", spec };
+  assert.equal((await post("flows", create, foreign)).status, 404);
+  const refused = await post("flows", { ...create, spec: { ...spec, edges: spec.edges.slice(0, 3) } });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: "Hay un nodo que el disparador no alcanza." });
+  const created = await post("flows", create);
+  assert.equal(created.status, 201);
+  const { flow } = (await created.json()) as { flow: { id: string } };
+  const flowPath = `flows/${flow.id}`;
+  for (const refusal of [
+    get(flowPath, foreign),
+    call("PATCH", flowPath, { spec }, foreign),
+    post(`${flowPath}/enable`, {}, foreign),
+    post(`${flowPath}/run`, {}, foreign),
+    get(`${flowPath}/runs`, foreign),
+  ]) {
+    assert.deepEqual(await (await refusal).json(), { error: "Ese flujo no está disponible." });
+  }
+  assert.equal((await post(`${flowPath}/enable`)).status, 200);
+  const ran = (await (await post(`${flowPath}/run`)).json()) as {
+    run: { id: string; state: string; steps: { id: string; nodeId: string; state: string }[] };
+    spec: unknown;
+  };
+  assert.equal(ran.run.state, "waiting");
+  assert.deepEqual(ran.spec, spec);
+  const ask = ran.run.steps.find(({ nodeId }) => nodeId === "ask");
+  assert.equal(ask?.state, "waiting");
+  const runPath = `flow-runs/${ran.run.id}`;
+  for (const refusal of [
+    get(runPath, foreign),
+    post(`${runPath}/steps/${ask?.id}/approve`, {}, foreign),
+    post(`${runPath}/steps/${ask?.id}/deny`, {}, foreign),
+    post(`${runPath}/retry`, {}, foreign),
+    post(`${runPath}/drop`, {}, foreign),
+  ]) {
+    const refused = await refusal;
+    assert.equal(refused.status, 404);
+    assert.deepEqual(await refused.json(), { error: "Ese flujo no está disponible." });
+  }
+  assert.equal(((await (await get(runPath)).json()) as { run: { state: string } }).run.state, "waiting");
+  const approved = (await (await post(`${runPath}/steps/${ask?.id}/approve`)).json()) as {
+    run: { state: string; steps: { nodeId: string; state: string }[] };
+  };
+  assert.equal(approved.run.state, "done");
+  assert.deepEqual(
+    approved.run.steps.map(({ nodeId, state }) => [nodeId, state]),
+    [
+      ["start", "done"],
+      ["read", "done"],
+      ["gate", "done"],
+      ["ask", "done"],
+      ["close", "done"],
+    ],
+  );
+  const { runs } = (await (await get(`${flowPath}/runs`)).json()) as { runs: { trigger: string; state: string }[] };
+  assert.deepEqual(
+    runs.map(({ trigger, state }) => ({ trigger, state })),
+    [{ trigger: "trigger.manual", state: "done" }],
+  );
+  const view = (await (await get(`apps/${appId}`)).json()) as { items: { text: string }[] };
+  assert.equal(view.items.at(-1)?.text, "Entregar llaves");
+  const listed = (await (await get(listPath)).json()) as { flows: { id: string; enabled: boolean }[] };
+  assert.deepEqual(
+    listed.flows.map(({ id, enabled }) => ({ id, enabled })),
+    [{ id: flow.id, enabled: true }],
+  );
+
+  // The owner reaches retry and drop: a waiting run has no unknown step to retry, and a paused run can be dropped.
+  const second = (await (await post(`${flowPath}/run`)).json()) as { run: { id: string; state: string } };
+  assert.equal(second.run.state, "waiting");
+  const secondPath = `flow-runs/${second.run.id}`;
+  const retried = await post(`${secondPath}/retry`);
+  assert.equal(retried.status, 409);
+  assert.deepEqual(await retried.json(), { error: "El paso no está en un estado desconocido." });
+  assert.equal((await post(`${flowPath}/disable`)).status, 200);
+  assert.equal((await post(`${secondPath}/drop`, {}, foreign)).status, 404);
+  const dropped = await post(`${secondPath}/drop`);
+  assert.equal(dropped.status, 200);
+  assert.equal(((await dropped.json()) as { run: { state: string } }).run.state, "failed");
+});
+
+test("only the owner reads an older version of a flow through the Shell", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const manual = { version: 1, nodes: [{ id: "start", kind: "trigger.manual" }], edges: [] };
+  const schedule = { version: 1, nodes: [{ id: "start", kind: "trigger.schedule", cron: "0 9 * * 1-5" }], edges: [] };
+  const { chat } = (await (await call("POST", "chats", {})).json()) as { chat: { workspaceId: string } };
+  const created = await call("POST", "flows", { workspaceId: chat.workspaceId, name: "Versiones", spec: manual });
+  const { flow } = (await created.json()) as { flow: { id: string } };
+  assert.equal((await call("PATCH", `flows/${flow.id}`, { spec: schedule })).status, 200);
+  const older = await call("GET", `flows/${flow.id}?version=1`);
+  assert.equal(older.status, 200);
+  const { version, latest, spec } = (await older.json()) as { version: number; latest: number; spec: unknown };
+  assert.deepEqual({ version, latest, spec }, { version: 1, latest: 2, spec: manual });
+  // Control: without a version the route answers the latest one.
+  assert.equal(((await (await call("GET", `flows/${flow.id}`)).json()) as { version: number }).version, 2);
+  assert.deepEqual(await (await call("GET", `flows/${flow.id}?version=1`, undefined, foreign)).json(), {
+    error: "Ese flujo no está disponible.",
+  });
+  for (const missing of ["3", "0", "uno"]) {
+    const refused = await call("GET", `flows/${flow.id}?version=${missing}`);
+    assert.equal(refused.status, 409);
+    assert.deepEqual(await refused.json(), { error: "Esa versión no existe." });
+  }
+});
+
+test("a manual run takes an input up to the engine's limit, and a larger one gets its Spanish refusal", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const cookie = await app.signIn("owner@example.test");
+  const call = (method: string, path: string, body?: unknown) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const spec = { version: 1, nodes: [{ id: "start", kind: "trigger.manual" }], edges: [] };
+  const created = await call("POST", "flows", { name: "Entrada", spec });
+  const { flow } = (await created.json()) as { flow: { id: string } };
+  assert.equal((await call("POST", `flows/${flow.id}/enable`, {})).status, 200);
+
+  const input = { notas: "x".repeat(20 * 1024) };
+  const ran = await call("POST", `flows/${flow.id}/run`, { input });
+  assert.equal(ran.status, 200, "a 20 KiB input runs");
+  const { run } = (await ran.json()) as { run: { state: string; steps: { output: unknown }[] } };
+  assert.equal(run.state, "done");
+  assert.deepEqual(run.steps[0]?.output, input);
+
+  // Control: an input over the engine's 1 MiB gets the refusal the run dialog shows.
+  const over = await call("POST", `flows/${flow.id}/run`, { input: "x".repeat(MAX_OUTPUT_BYTES) });
+  assert.equal(over.status, 413);
+  assert.deepEqual(await over.json(), { error: "La entrada del flujo supera 1 MiB." });
+  // The other actions keep their small limit.
+  const enable = await call("POST", `flows/${flow.id}/enable`, { relleno: "x".repeat(20 * 1024) });
+  assert.equal(enable.status, 413);
+});
+
+test("a first flow without a workspace lands in the owner's personal workspace", async (t) => {
+  const issuer = await startIssuer();
+  t.after(issuer.close);
+  const app = await kernel(t, issuer.issuer);
+  const cookie = await app.signIn("owner@example.test");
+  const foreign = await app.signIn("other@example.test");
+  const call = (method: string, path: string, body?: unknown, user = cookie) =>
+    app.request(`/shell/api/${path}`, {
+      method,
+      headers: { cookie: user, origin: app.origin, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const workspaces = async (user: string) =>
+    ((await (await call("GET", "workspaces", undefined, user)).json()) as { workspaces: { id: string }[] }).workspaces;
+  const spec = { version: 1, nodes: [{ id: "start", kind: "trigger.manual" }], edges: [] };
+  assert.deepEqual(await workspaces(cookie), []);
+  const created = await call("POST", "flows", { name: "Primero", spec });
+  assert.equal(created.status, 201);
+  const { flow } = (await created.json()) as { flow: { id: string; workspaceId: string } };
+  assert.deepEqual(
+    (await workspaces(cookie)).map(({ id }) => id),
+    [flow.workspaceId],
+  );
+  // The next flow, and the first chat, use the same workspace: the one the chat route provisions.
+  const second = (await (await call("POST", "flows", { name: "Segundo", spec })).json()) as {
+    flow: { workspaceId: string };
+  };
+  assert.equal(second.flow.workspaceId, flow.workspaceId);
+  const { chat } = (await (await call("POST", "chats", {})).json()) as { chat: { workspaceId: string } };
+  assert.equal(chat.workspaceId, flow.workspaceId);
+  // Another person's first flow lands in their own workspace, and they cannot read this one.
+  const theirs = (await (await call("POST", "flows", { name: "Ajeno", spec }, foreign)).json()) as {
+    flow: { workspaceId: string };
+  };
+  assert.notEqual(theirs.flow.workspaceId, flow.workspaceId);
+  assert.equal((await call("GET", `flows/${flow.id}`, undefined, foreign)).status, 404);
+  assert.equal((await call("GET", `flows/${flow.id}`)).status, 200);
+  assert.equal((await call("POST", "flows", { name: "Ajeno", spec, other: 1 }, foreign)).status, 400);
 });
 
 test("a chat that recorded a source cannot create or confirm app drafts after restart", async (t) => {

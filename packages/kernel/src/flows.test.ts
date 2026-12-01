@@ -861,6 +861,35 @@ test("a non-owner cannot show, list, retry, or drop a run, and the owner can", a
   assert.equal(store.flows.drop(org, again.id).state, "failed");
 });
 
+test("only the owner lists a workspace's flows and reads a saved version, and the reads change nothing", async (t) => {
+  const { store, db, org, workspace, otherWorkspace, app, member } = fixture(t);
+  const local = app("Lista");
+  const first = chain(local.id, local.id);
+  const flow = store.flows.create(org, workspace.id, "Cadena", first);
+  const foreign = app("Ajena", otherWorkspace.id);
+  store.flows.create(org, otherWorkspace.id, "Otra", chain(foreign.id, foreign.id));
+  const second = {
+    ...first,
+    nodes: first.nodes.map((node) => (node.id === "add" ? { ...node, method: "put" } : node)),
+  };
+  store.flows.update(org, flow.id, second);
+  assert.throws(() => store.flows.list(member, workspace.id), /no está disponible/);
+  assert.throws(() => store.flows.read(member, flow.id), /no está disponible/);
+  const audit = store.listAudit(org).length;
+  const versions = db.prepare("SELECT count(*) AS count FROM flow_version").get()?.count;
+  assert.deepEqual(
+    store.flows.list(org, workspace.id).map(({ id, name, version }) => ({ id, name, version })),
+    [{ id: flow.id, name: "Cadena", version: 2 }],
+  );
+  const { flow: info, ...latest } = store.flows.read(org, flow.id);
+  assert.deepEqual(info, store.flows.list(org, workspace.id)[0]);
+  assert.deepEqual(latest, { version: 2, latest: 2, spec: second });
+  assert.deepEqual(store.flows.read(org, flow.id, 1), { flow: info, version: 1, latest: 2, spec: first });
+  assert.throws(() => store.flows.read(org, flow.id, 3), /Esa versión no existe/);
+  assert.equal(store.listAudit(org).length, audit);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM flow_version").get()?.count, versions);
+});
+
 test("a manual approval returns pending through dispatch, and an automatic write is applied", async (t) => {
   const { store, db, org, workspace, app } = fixture(t);
   const local = app("Notas");
