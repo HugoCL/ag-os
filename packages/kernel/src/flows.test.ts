@@ -4101,3 +4101,52 @@ test("with 99 waiting runs the second admission is flow_busy while the first can
   );
   assert.equal(parked(), 100);
 });
+
+test("a failing delay wake does not starve a later due delay, and the oldest wakes once the write succeeds", async (t) => {
+  const { store, db, org, workspace, app, calls } = fixture(t, Date.now, { timers: true });
+  const target = app("Destino");
+  const flow = store.flows.create(org, workspace.id, "Espera", delayed(target.id));
+  await store.flows.enable(org, flow.id);
+  const older = await store.flows.run(org, flow.id, null);
+  const middle = await store.flows.run(org, flow.id, null);
+  const later = await store.flows.run(org, flow.id, null);
+  const olderStep = stepOf(older, "wait");
+  const middleStep = stepOf(middle, "wait");
+  const laterStep = stepOf(later, "wait");
+  assert.ok(olderStep && middleStep && laterStep);
+  db.prepare("UPDATE flow_step SET wake_at = ? WHERE id = ?").run(1, olderStep.id);
+  db.prepare("UPDATE flow_step SET wake_at = ? WHERE id = ?").run(2, middleStep.id);
+  db.prepare("UPDATE flow_step SET wake_at = ? WHERE id = ?").run(3, laterStep.id);
+  const prepare = DatabaseSync.prototype.prepare;
+  let refuse = true;
+  const failing = new Set([olderStep.id, middleStep.id]);
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (!sql.startsWith("UPDATE") || !sql.includes("wake_at <= ?")) return statement;
+    const run = statement.run;
+    statement.run = (...args: unknown[]) => {
+      if (refuse && failing.has(args[1])) throw new Error("wake write refused");
+      return Reflect.apply(run, statement, args);
+    };
+    return statement;
+  });
+  const logs = t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await store.flows.pump().catch(() => {});
+  assert.equal(store.flows.show(org, later.id).state, "done", "a later due delay still wakes");
+  assert.equal(store.flows.show(org, older.id).state, "waiting", "the oldest wake is still failing");
+  assert.equal(store.flows.show(org, middle.id).state, "waiting");
+  assert.equal(logs.mock.calls.length, 1, "one scan reports the failure once, not once per step");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after"],
+  );
+  refuse = false;
+  await store.flows.pump();
+  assert.equal(store.flows.show(org, older.id).state, "done", "control: the oldest wakes once the write succeeds");
+  assert.equal(store.flows.show(org, middle.id).state, "done");
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ["after", "after", "after"],
+  );
+});

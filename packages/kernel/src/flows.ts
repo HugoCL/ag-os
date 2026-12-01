@@ -648,12 +648,7 @@ export class Flows {
    * and the node is an approval, so a retry of an earlier step cannot decide the next one. A step that is no longer
    * waiting is refused the same way every time.
    */
-  async #decide(
-    scope: Scope,
-    runId: unknown,
-    stepId: unknown,
-    decision: "approved" | "denied",
-  ): Promise<FlowRunView> {
+  async #decide(scope: Scope, runId: unknown, stepId: unknown, decision: "approved" | "denied"): Promise<FlowRunView> {
     if (this.#closed) throw stopping();
     const run = this.#ownedRun(scope, runId);
     const refused = () => new StoreInputError("Ese paso no espera una aprobación.");
@@ -705,7 +700,10 @@ export class Flows {
     return this.show(scope, run.id);
   }
 
-  /** Wakes each delay whose time has come. One transaction per step, so a failed write leaves the others woken. */
+  /**
+   * Wakes each delay whose time has come, one transaction per step. A failed write is reported once for the scan
+   * and retried on the pump backoff. The scan continues, so that failure cannot starve a later due delay.
+   */
   #wakeDelays(): void {
     if (this.#closed) return;
     const due = this.#db
@@ -717,9 +715,15 @@ export class Flows {
          ORDER BY s.wake_at, s.id`,
       )
       .all(this.#now()) as { orgId: string; stepId: string }[];
+    let failed = false;
     for (const row of due) {
       if (this.#closed) return;
-      transaction(this.#db, () => this.#wakeOne(row.orgId, row.stepId));
+      try {
+        transaction(this.#db, () => this.#wakeOne(row.orgId, row.stepId));
+      } catch (error) {
+        if (!failed) this.#failPump(error);
+        failed = true;
+      }
     }
   }
 
