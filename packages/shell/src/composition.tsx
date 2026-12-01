@@ -1,4 +1,4 @@
-import { type CSSProperties, useState } from "react";
+import { type CSSProperties, type ReactNode, useState } from "react";
 import {
   type AppBlock,
   type AppState,
@@ -10,6 +10,15 @@ import { Badge, Button, Card, Field, Input, Select, UiSurface } from "./ui";
 
 export type CompositionView = { spec: CompositionSpec; snapshot?: SalesSnapshot | null; state?: AppState };
 type Action = (action: "add" | "toggle", body: Record<string, unknown>) => Promise<boolean>;
+
+function TableScroll({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    // biome-ignore lint/a11y/noNoninteractiveTabindex lint/a11y/noRedundantRoles: Expose a named region that Safari keyboard users can scroll.
+    <section className="composition-table" tabIndex={0} role="region" aria-label={title}>
+      {children}
+    </section>
+  );
+}
 
 const integers = new Intl.NumberFormat("es");
 const money = new Intl.NumberFormat("es", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
@@ -169,7 +178,7 @@ export function Composition({
     if (block.kind === "table" && block.binding === "sales")
       return (
         <Card title={block.title}>
-          <div className="composition-table">
+          <TableScroll title={block.title}>
             <table aria-label={block.title}>
               <thead>
                 <tr>
@@ -196,7 +205,7 @@ export function Composition({
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         </Card>
       );
     const collection = block.collection;
@@ -220,7 +229,7 @@ export function Composition({
         {!rows.length && !(block.kind === "table" && columns) ? (
           <p className="ag-muted">Todavía no hay registros.</p>
         ) : block.kind === "table" ? (
-          <div className="composition-table">
+          <TableScroll title={block.title}>
             <table aria-label={block.title}>
               <thead>
                 <tr>
@@ -256,7 +265,7 @@ export function Composition({
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         ) : (
           <ul>
             {rows.map((row, index) => (

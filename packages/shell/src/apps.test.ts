@@ -60,6 +60,7 @@ test("a form draft previews read-only fields and matching table headers", () => 
     },
   });
   assert.match(markup, /Incidencia · Servicio · Impacto/);
+  assert.match(markup, /<section class="composition-table" tabindex="0" role="region" aria-label="Incidencias">/);
   assert.match(markup, /<th scope="col">Incidencia<\/th><th scope="col">Servicio<\/th><th scope="col">Impacto<\/th>/);
   assert.doesNotMatch(markup, /<input|role="combobox"/);
 });

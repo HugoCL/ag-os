@@ -66,6 +66,10 @@
   overflow-x: auto;
   overflow-wrap: normal;
 }
+.composition-table:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
 .composition-table table {
   width: 100%;
   border-collapse: collapse;
