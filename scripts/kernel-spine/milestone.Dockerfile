@@ -9,15 +9,9 @@ RUN apt-get update \
 WORKDIR /agos
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/ packages/
-RUN node --input-type=module -e '\
-  import { readFileSync, writeFileSync } from "node:fs"; \
-  const version = JSON.parse(readFileSync("package.json")).packageManager.split("@")[1]; \
-  const response = await fetch(`https://registry.npmjs.org/pnpm/-/pnpm-${version}.tgz`); \
-  if (!response.ok) throw new Error(`pnpm: ${response.status}`); \
-  writeFileSync("/tmp/pnpm.tgz", Buffer.from(await response.arrayBuffer()));' \
-  && mkdir /opt/pnpm \
-  && tar -xzf /tmp/pnpm.tgz -C /opt/pnpm --strip-components=1 \
-  && rm /tmp/pnpm.tgz \
-  && node /opt/pnpm/bin/pnpm.mjs install --frozen-lockfile
+# pnpm 12 ships a native binary through platform packages, so unpacking the registry
+# tarball no longer yields bin/pnpm.mjs. Install the pinned version with npm instead.
+RUN npm install --global "pnpm@$(node -p 'require("./package.json").packageManager.split("@")[1]')" \
+  && pnpm install --frozen-lockfile
 COPY spikes/runtime/harness/app/ spikes/runtime/harness/app/
 COPY scripts/kernel-spine/ scripts/kernel-spine/

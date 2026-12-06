@@ -23,5 +23,5 @@
     "skills": "1.9.0",
     "typescript": "7.0.2"
   },
-  "packageManager": "pnpm@11.28.12"
+  "packageManager": "pnpm@12.26.0"
 }
